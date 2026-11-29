@@ -59,7 +59,7 @@ Windows 安装与卸载提示通过 `windows.installerLanguage=ChineseSimplified
 
 Android 需要 `ANDROID_HOME`、`ANDROID_NDK_HOME`（兼容 `NDK_HOME`）、JDK 和 SDK 37。NDK 必须匹配认证媒体 SDK 的 `30.0.16248370`。应用最低 API 28，`android.abis` 默认 arm64-v8a；未配置的 ABI 明确失败。NSH 负责 AAPT2、zipalign、APK/AAB 和签名，不依赖 Gradle。默认用调试签名；正式签名使用 `--keystore`、`--key-alias` 和环境变量 `NSH_KEYSTORE_PASSWORD`，不将密码放入命令历史或日志。
 
-`NSH_DISTRIBUTION` 必须指向校验后的 embedding SDK 安装目录，其中包含 `embed/android/nsh.aar`。从同版本 [官方发布页](https://github.com/longbridge/nsh/releases/tag/v0.7.0) 下载 `nsh-embed-android.zip` 及 `.sha256`，验证 SHA-256 后提取 AAR。Java 层从 vendor 源码构建，原生库只取本项目宿主的 `libnsh.so`。最终链接拒绝未解析符号，ELF 审计拒绝静态 C++ 运行库残留的动态导入。HTTP 明文只允许回环媒体供数。
+`NSH_DISTRIBUTION` 必须指向校验后的 embedding SDK 安装目录，其中包含 `embed/android/nsh.aar`。从与 vendor 固定版本一致的 [官方发布页](https://github.com/longbridge/nsh/releases/tag/v0.7.2) 下载 `nsh-embed-android.zip` 及 `.sha256`，验证 SHA-256 后将归档内的 `nsh-embed-android/nsh.aar` 提取到上述位置。Java 层从 vendor 源码构建，原生库只取本项目宿主的 `libnsh.so`。最终链接拒绝未解析符号，ELF 审计拒绝静态 C++ 运行库残留的动态导入。HTTP 明文只允许回环媒体供数。
 
 iOS 需要完整 Xcode，最低 16.0。设备签名通过 NSH `--sign` 与 `--profile`，profile 必须授权 `com.guava.app`；缺少参数时 NSH 保留未签名 `.app` 并警告，不能报告为可安装包。模拟器由 NSH ad hoc 签名。凭证通过安全文件、环境或 CI secrets 注入，不入库。
 
