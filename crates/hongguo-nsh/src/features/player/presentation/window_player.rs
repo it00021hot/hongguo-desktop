@@ -22,6 +22,7 @@ pub(crate) struct WindowCaption {
 
 #[derive(Clone, Copy)]
 pub(crate) struct WindowPlayerState {
+    pub display_duration: Memo<f64>,
     pub portrait: Memo<bool>,
     pub caption: Memo<WindowCaption>,
     pub paused: Memo<bool>,
@@ -216,7 +217,11 @@ pub(crate) fn window_player_controls(
                 .child(
                     text(move || {
                         let p = state.position.get();
-                        format!("{} / {}", format_duration(p.0), format_duration(p.1))
+                        format!(
+                            "{} / {}",
+                            format_duration(p.0),
+                            format_duration(state.display_duration.get())
+                        )
                     })
                     .text_size(px(10.0))
                     .line_height(px(15.0))

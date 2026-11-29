@@ -481,6 +481,29 @@ fn content(
             && !use_context::<crate::navigation::AccountPrompt>()
                 .is_some_and(|prompt| prompt.open())
     }));
+    let preloaded_duration = signal(None::<native::PreloadedDuration>);
+    let display_duration = computed(move || {
+        let (_, live_duration) = position.get();
+        if live_duration.is_finite() && live_duration > 0.0 {
+            return live_duration;
+        }
+        let (series, episode) = selection.get();
+        preloaded_duration
+            .with(|preloaded| {
+                preloaded
+                    .as_ref()
+                    .and_then(|entry| entry.for_episode(&series, episode))
+            })
+            .or_else(|| {
+                source.with(|playback| {
+                    let playback = playback?;
+                    (playback.history.series_id == series && playback.history.vid_index == episode)
+                        .then_some(playback.expected_duration)
+                        .flatten()
+                })
+            })
+            .unwrap_or(0.0)
+    });
     let video = native::mount(
         native::State {
             session,
@@ -504,6 +527,7 @@ fn content(
             download_open,
             has_surface,
             staged: staging.layer,
+            preloaded_duration,
         },
         move || danmaku.overlay(),
         auto_next,
@@ -526,6 +550,7 @@ fn content(
         paused,
         rate,
         position,
+        display_duration,
         quality: computed(move || {
             source.with(|source| {
                 source.map_or_else(
