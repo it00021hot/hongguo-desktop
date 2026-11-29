@@ -15,9 +15,9 @@ use hongguo_store::Store;
 /// 共享业务状态，由宿主启动时装配。
 pub struct AppStateInner {
     /// 持久化数据（Turso 内嵌库，DB 线程串行执行）
-    pub store: Store,
+    pub(crate) store: Store,
     /// 当前设置（改后立即生效，无需重启）
-    pub settings: RwLock<Settings>,
+    pub(crate) settings: RwLock<Settings>,
     /// 当前设备档案（设备注册成功后被整体替换）
     device: RwLock<hongguo_signer::device::DeviceProfile>,
     /// 设备代次：每次 `replace_device` 递增。壳的视图用它感知「注册换档已发生」，
@@ -43,14 +43,18 @@ pub struct AppStateInner {
 pub type AppState = Arc<AppStateInner>;
 
 impl AppStateInner {
-    /// 使用宿主打开的数据库与已装载的设备档案。
-    pub fn with_device(store: Store, device: hongguo_signer::device::DeviceProfile) -> Self {
+    pub(crate) fn new(
+        store: Store,
+        device: hongguo_signer::device::DeviceProfile,
+        settings: Settings,
+        queue: DownloadQueue,
+    ) -> Self {
         if store.db_path() != std::path::Path::new(":memory:") {
             hongguo_api::metasec::configure_app(Arc::new(SdkSessionStore(store.clone())));
         }
         Self {
             store,
-            settings: RwLock::new(Settings::default()),
+            settings: RwLock::new(settings),
             device: RwLock::new(device),
             device_generation: AtomicU64::new(0),
             registration: Default::default(),
@@ -58,7 +62,7 @@ impl AppStateInner {
             playback_resolution: Default::default(),
             login_csrf: RwLock::new(None),
             login_mfa: RwLock::new(None),
-            queue: RwLock::new(Arc::new(DownloadQueue::new())),
+            queue: RwLock::new(Arc::new(queue)),
             scheduler: RwLock::new(Arc::new(DownloadScheduler::new())),
             events: ServiceEvents::new(),
         }
@@ -103,11 +107,6 @@ impl AppStateInner {
         self.queue.read().clone()
     }
 
-    /// 替换下载队列（启动时从持久化数据恢复）。
-    pub fn replace_queue(&self, queue: DownloadQueue) {
-        *self.queue.write() = Arc::new(queue);
-    }
-
     /// 取调度器句柄。
     pub fn scheduler(&self) -> Arc<DownloadScheduler> {
         self.scheduler.read().clone()
@@ -121,12 +120,6 @@ impl AppStateInner {
     /// 取当前设置快照。
     pub fn settings(&self) -> Settings {
         self.settings.read().clone()
-    }
-
-    /// 覆盖当前设置，返回旧值供代理 client 重建使用。
-    pub fn replace_settings(&self, next: Settings) -> Settings {
-        let mut guard = self.settings.write();
-        std::mem::replace(&mut *guard, next)
     }
 
     /// 当前设备档案快照。
@@ -148,7 +141,7 @@ impl AppStateInner {
     /// 一次 API 调用所需的完整环境快照（代理 + 设备 + 会话 Cookie），快照语义刻意：
     /// 一次调用链内环境不变，避免「签名用 A 设备、请求带 B Cookie」的半新半旧。
     /// Cookie 组成是「账号字段优先、匿名兜底补缺」：reading 系接口按 `install_id` 风控，未登录不能裸奔。
-    pub fn api_env(&self) -> hongguo_api::client::ApiEnv {
+    pub(crate) fn api_env(&self) -> hongguo_api::client::ApiEnv {
         self.api_env_from_settings(self.settings())
     }
 

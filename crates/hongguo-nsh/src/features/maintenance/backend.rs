@@ -20,7 +20,7 @@ pub(super) fn candidates(
 }
 
 pub(super) fn tasks(state: AppState) -> bridge::Request<Vec<hongguo_common::model::MergeTask>> {
-    blocking(move || state.store.merge_tasks())
+    blocking(move || merge_service::tasks(&state))
 }
 
 pub(super) fn storage(state: AppState) -> bridge::Request<StorageSnapshot> {
@@ -43,15 +43,5 @@ pub(super) fn storage(state: AppState) -> bridge::Request<StorageSnapshot> {
 }
 
 pub(super) fn output_path(state: AppState, id: String) -> bridge::Request<std::path::PathBuf> {
-    blocking(move || {
-        state
-            .store
-            .merge_tasks()?
-            .into_iter()
-            .find(|task| task.id == id)
-            .map(|task| task.output_path)
-            .filter(|path| !path.trim().is_empty())
-            .map(std::path::PathBuf::from)
-            .ok_or_else(|| AppError::NotFound(format!("合并任务 {id} 没有产物路径")))
-    })
+    blocking(move || merge_service::task_output_path(&state, &id))
 }

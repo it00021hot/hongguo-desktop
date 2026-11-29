@@ -148,11 +148,8 @@ pub(super) fn loader(session: SessionHandle) -> Loader {
         Box::pin(bridge::request(async move {
             let (id, episode) =
                 super::super::resolve_feed_start(state.clone(), id, None, None).await?;
-            let store = state.state.store.clone();
-            let key = id.clone();
-            let series = hongguo_service::runtime::spawn_blocking(move || store.series_by_id(&key))
-                .await
-                .map_err(|error| AppError::Internal(error.to_string()))??
+            let series = hongguo_service::series_service::registry::cached(&state.state, &id)
+                .await?
                 .ok_or(AppError::NotFound(id))?;
             Ok((series, episode))
         }))

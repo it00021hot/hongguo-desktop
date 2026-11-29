@@ -6,7 +6,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use hongguo_common::{AppError, AppResult};
-use hongguo_video::r#box::parse_boxes;
+use hongguo_video::r#box::{parse_boxes, read_moov_at};
 use hongguo_video::sample_table::{TrackInfo, collect_tracks};
 
 use crate::{CONFIG_BOX, is_bytevc2};
@@ -55,53 +55,6 @@ fn read_moov(path: &Path) -> AppResult<Vec<u8>> {
         reader.read_into(offset, size, bytes)
     })
     .map(|(_, moov)| moov)
-}
-
-/// 用回调逐个读顶层 box 头，找到 `moov` 后整块读入，返回 `(moov 的文件偏移, moov 字节)`。
-/// `moov` 在文件头或尾都能找到；不依赖数据来源，也不依赖编码。
-pub fn read_moov_at(
-    file_size: u64,
-    mut read: impl FnMut(u64, u64, &mut Vec<u8>) -> AppResult<()>,
-) -> AppResult<(u64, Vec<u8>)> {
-    let mut pos = 0u64;
-    let mut header = Vec::with_capacity(16);
-    while file_size.saturating_sub(pos) >= 8 {
-        read(pos, 8, &mut header)?;
-        if header.len() != 8 {
-            return Err(AppError::Media("MP4 box 头不完整".into()));
-        }
-        let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-        let is_moov = &header[4..8] == b"moov";
-        let (box_size, header_len) = match size32 {
-            1 => {
-                if file_size - pos < 16 {
-                    return Err(AppError::Media("MP4 扩展头长度越界".into()));
-                }
-                read(pos + 8, 8, &mut header)?;
-                if header.len() != 8 {
-                    return Err(AppError::Media("MP4 扩展头不完整".into()));
-                }
-                (
-                    u64::from_be_bytes(header[..8].try_into().expect("8 字节")),
-                    16u64,
-                )
-            }
-            0 => (file_size - pos, 8u64),
-            n => (u64::from(n), 8u64),
-        };
-        if box_size < header_len || box_size > file_size - pos {
-            return Err(AppError::Media("MP4 box 长度越界".into()));
-        }
-        if is_moov {
-            read(pos, box_size, &mut header)?;
-            if header.len() as u64 != box_size {
-                return Err(AppError::Media("MP4 moov 不完整".into()));
-            }
-            return Ok((pos, header));
-        }
-        pos += box_size;
-    }
-    Err(AppError::Media("找不到 moov".into()))
 }
 
 fn config_in_moov(moov: &[u8]) -> AppResult<Vec<u8>> {

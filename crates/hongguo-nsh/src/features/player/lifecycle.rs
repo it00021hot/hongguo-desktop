@@ -2,6 +2,47 @@ use crate::{bridge, features::SessionHandle, i18n::tr};
 use nsh_core::platform::Lifecycle;
 use nsh_core::prelude::*;
 
+pub(super) fn bind_diagnostics_and_display_awake(
+    play_allowed: Memo<bool>,
+    routed: Memo<bool>,
+    window_modes: Option<crate::window_modes::WindowModes>,
+    paused: Signal<bool>,
+    selection: Signal<(String, u32)>,
+) {
+    let last_gate = stored(None::<(bool, nsh_core::platform::Lifecycle, bool, bool, bool, bool)>);
+    effect(move || {
+        let snapshot = (
+            play_allowed.get(),
+            lifecycle(),
+            routed.get(),
+            window_modes.is_none_or(|modes| modes.exposed()),
+            window_modes.is_none_or(|modes| modes.can_play()),
+            crate::boss_key::hidden(),
+        );
+        if last_gate.replace(Some(snapshot)) != Some(snapshot) {
+            let (allowed, life, routed, exposed, can_play, boss_hidden) = snapshot;
+            log::info!(
+                "[Player] gate playAllowed={allowed} lifecycle={life:?} routed={routed} exposed={exposed} canPlay={can_play} bossHidden={boss_hidden}"
+            );
+        }
+    });
+    let last_paused = stored(None::<bool>);
+    effect(move || {
+        let now = paused.get();
+        if last_paused.replace(Some(now)) != Some(now) {
+            let (series, episode) = selection.get_untracked();
+            log::info!("[Player] paused={now} series={series} episode={episode}");
+        }
+    });
+    super::display_sleep::bind(move || {
+        let covering_display = window_modes.is_some_and(|modes| {
+            let state = modes.state();
+            state.fullscreen || state.landscape
+        });
+        play_allowed.get() && !paused.get() && covering_display
+    });
+}
+
 pub(super) fn may_play(
     desktop: bool,
     lifecycle: Lifecycle,

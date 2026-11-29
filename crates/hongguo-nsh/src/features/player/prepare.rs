@@ -70,10 +70,8 @@ pub(super) async fn prepare(
     )
     .await?;
     check_response(&response)?;
-    let series = session
-        .state
-        .store
-        .series_by_id(&id)?
+    let series = hongguo_service::series_service::registry::cached(&session.state, &id)
+        .await?
         .ok_or_else(|| AppError::NotFound(id.clone()))?;
     let current = series
         .episodes

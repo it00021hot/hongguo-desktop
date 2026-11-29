@@ -38,7 +38,7 @@ enum SourceKind {
 impl Source {
     pub(super) fn prepare(mut self) -> Result<(Self, String), String> {
         let length = self.len().ok_or("media length is unavailable")?;
-        let (offset, moov) = hongguo_bytevc2::read_moov_at(length, |offset, count, bytes| {
+        let (offset, moov) = hongguo_video::r#box::read_moov_at(length, |offset, count, bytes| {
             *bytes = self
                 .read_with(offset, count, &|| false)
                 .map_err(hongguo_common::AppError::Media)?;

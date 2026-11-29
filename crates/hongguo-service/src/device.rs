@@ -249,7 +249,7 @@ fn write_meta_strict(store: &Store, meta: &BootstrapMeta) -> hongguo_common::App
 }
 
 /// 只初始化新设备库或可识别的匿名档案，保留既有注册限制。
-pub fn open_application_store(path: &std::path::Path) -> hongguo_common::AppResult<Store> {
+pub(crate) fn open_application_store(path: &std::path::Path) -> hongguo_common::AppResult<Store> {
     let first_install = is_new_device_db(path);
     let store = Store::open_with_lock_retry(path)?;
     if reuse_json_path().is_some() {
@@ -334,7 +334,7 @@ fn is_new_device_db(path: &std::path::Path) -> bool {
 }
 
 /// 本地装载档案并对齐当前版本，已有设备身份保持稳定。
-pub fn adopt_sync(store: &Store) -> (DeviceProfile, &'static str) {
+pub(crate) fn adopt_sync(store: &Store) -> (DeviceProfile, &'static str) {
     match store.device_profile() {
         Ok(Some(p)) => {
             if hongguo_api::register::has_registered_ids(&p) {

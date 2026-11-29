@@ -110,8 +110,7 @@ impl Log for AppLogger {
 /// Initializes desktop stderr + rotating file logging (`app.log`) and panic
 /// capture (`crash.log`) under the application data directory.
 pub fn init() {
-    hongguo_store::paths::set_shell_data_root("guava");
-    let data_dir = hongguo_store::paths::data_dir();
+    let data_dir = hongguo_service::application::data_dir();
     let filter = Builder::from_env(Env::default().default_filter_or(DEFAULT_FILTER)).build();
     let max_level = filter.filter();
     let sink = LogSink::open(&data_dir).map(Mutex::new);
@@ -169,11 +168,11 @@ fn install_panic_hook(crash_path: PathBuf) {
 }
 
 pub(crate) fn app_log_path() -> PathBuf {
-    hongguo_store::paths::data_dir().join(APP_LOG_FILE)
+    hongguo_service::application::data_dir().join(APP_LOG_FILE)
 }
 
 pub(crate) fn crash_log_path() -> PathBuf {
-    hongguo_store::paths::data_dir().join(CRASH_LOG_FILE)
+    hongguo_service::application::data_dir().join(CRASH_LOG_FILE)
 }
 
 /// Collects a bounded, redacted diagnostic snippet from `app.log` and `crash.log`

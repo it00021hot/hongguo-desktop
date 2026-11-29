@@ -1827,7 +1827,6 @@ dependencies = [
  "embed-resource",
  "env_logger",
  "futures-util",
- "hongguo-bytevc2",
  "hongguo-common",
  "hongguo-media-types",
  "hongguo-native-clock",

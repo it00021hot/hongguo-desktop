@@ -1,3 +1,4 @@
+mod active_source;
 mod buffering;
 mod chrome;
 mod completion;
@@ -18,6 +19,7 @@ mod lifecycle;
 
 mod native;
 pub(crate) mod navigation;
+mod next_episode;
 mod preferences;
 mod prepare;
 pub(crate) use preferences::PreferenceSignals;
@@ -36,15 +38,12 @@ pub(crate) use start::start_episode;
 pub(crate) use start::{resolve_feed_start, resolve_history_start, resolve_start};
 
 use crate::{
-    bridge,
     features::SessionHandle,
     i18n::tr,
     navigation::{Navigation, Route},
     ui,
 };
 use nsh_core::prelude::*;
-
-const PREFETCH_RECHECK_REMAINING_SECS: f64 = 15.0;
 
 pub(crate) fn page(session: SessionHandle, nav: Navigation, id: String, episode: u32) -> Screen {
     let owner = Route::Player(id.clone(), episode);
@@ -125,42 +124,18 @@ fn content(
     let failure = signal(SharedString::default());
     let notice = signal(SharedString::default());
     let relay_notice = signal(SharedString::default());
-    let staged_playback = stored(None::<(String, u32, prepare::Playback)>);
-    let staged_layer = signal(None::<native::VideoSource>);
-    let stage_key = stored(None::<(String, u32)>);
-    let stage_task = stored(None::<nsh_core::element::Spawned<()>>);
-    let source = resource(
-        move || Some((selection.get(), definition.get(), reset_definition.get())),
-        move |((id, episode), definition, reset_definition), _| {
-            let session = session.with(|session| session.clone());
-            let start_position = pending_seek.get_untracked();
-            let reused = staged_playback.with(|slot| {
-                slot.take_if(|(series, staged_episode, _)| {
-                    transport::reuse_staged(Some((series.as_str(), *staged_episode)), &id, episode)
-                })
-                .map(|(_, _, playback)| playback)
-            });
-            if reused.is_some() {
-                staged_layer.set(None);
-            }
-            if let Some(playback) = reused.filter(|playback| playback.lease.is_current()) {
-                playback.activate_staged(&session);
-                return bridge::request(async move { Ok(playback) });
-            }
-            bridge::request(async move {
-                prepare::prepare(
-                    session,
-                    id,
-                    episode,
-                    definition,
-                    reset_definition,
-                    start_position,
-                    prepare::PlaybackIntent::Active,
-                )
-                .await
-            })
+    let staging = next_episode::Staging::new();
+    let active_source = active_source::ActiveSource::new(
+        session,
+        active_source::Request {
+            selection,
+            definition,
+            reset_definition,
+            pending_seek,
         },
+        staging,
     );
+    let source = active_source.resource;
     let routed = computed(move || {
         nav.routes()
             .with(|routes| routes.last() == Some(&page_route))
@@ -171,24 +146,7 @@ fn content(
             buffering.set(false);
         }
     });
-    let retry = move || {
-        error_state::retry(source.error().as_ref(), || {
-            if let Some((vid, active_def)) = source.with(|source| {
-                let (id, episode) = selection.get_untracked();
-                source
-                    .filter(|playback| {
-                        playback.history.series_id == id && playback.history.vid_index == episode
-                    })
-                    .map(|playback| (playback.history.vid.clone(), playback.active_definition))
-            }) {
-                hongguo_service::play_service::online::invalidate_stream(&vid, active_def);
-                pending_seek.set(Some(position.get_untracked().0));
-            } else {
-                pending_seek.set(None);
-            }
-            source.refetch();
-        });
-    };
+    let retry = move || active_source.retry(position);
     let visible =
         computed(move || lifecycle() == nsh_core::platform::Lifecycle::Active && routed.get());
     crate::shell::PlayerOverlay::bind(
@@ -207,85 +165,14 @@ fn content(
         ) && !crate::boss_key::hidden()
             && window_modes.is_none_or(|modes| modes.can_play())
     });
-    let last_reacquired = stored(None::<String>);
-    let reacquire_expired = move || {
-        if !play_allowed.get_untracked() || source.loading() || source.error().is_some() {
-            return false;
-        }
-        let (series, episode) = selection.get_untracked();
-        let expired_url = source.with(|ready| {
-            ready
-                .filter(|playback| {
-                    playback.history.series_id == series
-                        && playback.history.vid_index == episode
-                        && !playback.lease.is_current()
-                })
-                .map(|playback| playback.lease.url().to_owned())
-        });
-        let Some(url) = expired_url else {
-            return false;
-        };
-        if last_reacquired.replace(Some(url.clone())).as_deref() == Some(url.as_str()) {
-            return false;
-        }
-        log::info!("[Player] reacquiring expired media source episode={episode}");
-        // The checkpoint lookup is keyed to this episode, unlike the clock
-        // still shown for a previous card during a handoff.
-        pending_seek.set(None);
-        source.refetch();
-        true
-    };
-    effect(move || {
-        if !play_allowed.get() {
-            return;
-        }
-        let _ = source.state();
-        untracked(|| {
-            if reacquire_expired() || source.loading() || source.error().is_some() {
-                return;
-            }
-            let (series, episode) = selection.get_untracked();
-            source.with(|ready| {
-                if let Some(playback) = ready.filter(|playback| {
-                    playback.history.series_id == series && playback.history.vid_index == episode
-                }) {
-                    session.with(|session| playback.resume_retained_stream(session));
-                }
-            });
-        });
-    });
-    let last_gate = stored(None::<(bool, nsh_core::platform::Lifecycle, bool, bool, bool, bool)>);
-    effect(move || {
-        let snapshot = (
-            play_allowed.get(),
-            lifecycle(),
-            routed.get(),
-            window_modes.is_none_or(|modes| modes.exposed()),
-            window_modes.is_none_or(|modes| modes.can_play()),
-            crate::boss_key::hidden(),
-        );
-        if last_gate.replace(Some(snapshot)) != Some(snapshot) {
-            let (allowed, life, routed, exposed, can_play, boss_hidden) = snapshot;
-            log::info!(
-                "[Player] gate playAllowed={allowed} lifecycle={life:?} routed={routed} exposed={exposed} canPlay={can_play} bossHidden={boss_hidden}"
-            );
-        }
-    });
-    let last_paused = stored(None::<bool>);
-    effect(move || {
-        let now = paused.get();
-        if last_paused.replace(Some(now)) != Some(now) {
-            let (series, episode) = selection.get_untracked();
-            log::info!("[Player] paused={now} series={series} episode={episode}");
-        }
-    });
-    display_sleep::bind(move || {
-        let covering_display = window_modes.is_some_and(|modes| {
-            let state = modes.state();
-            state.fullscreen || state.landscape
-        });
-        play_allowed.get() && !paused.get() && covering_display
-    });
+    let reacquire_expired = active_source.bind_resume(session, play_allowed);
+    lifecycle::bind_diagnostics_and_display_awake(
+        play_allowed,
+        routed,
+        window_modes,
+        paused,
+        selection,
+    );
     let danmaku = interaction::danmaku::observe(
         session,
         move || {
@@ -344,7 +231,7 @@ fn content(
         }
         chrome.begin_handoff();
         chrome.arm_status_grace();
-        adopt_staged_playback(session, staged_playback, staged_layer, source, &id, episode);
+        staging.promote(session, source, &id, episode);
         let reset_position = label.is_none();
         batch(|| {
             manual_label.set(label);
@@ -410,14 +297,7 @@ fn content(
             chrome.begin_handoff();
             chrome.arm_status_grace();
             let series = selection.get_untracked().0;
-            adopt_staged_playback(
-                session,
-                staged_playback,
-                staged_layer,
-                source,
-                &series,
-                next,
-            );
+            staging.promote(session, source, &series, next);
             batch(|| {
                 manual_label.set(None);
                 selection.update(|(_, episode)| *episode = next);
@@ -464,144 +344,24 @@ fn content(
             manual_label.set(None);
         }
     });
-    let prefetch_armed = stored(None::<(String, u32)>);
-    effect(move || {
-        let (series, episode) = selection.get();
-        let (at, duration) = position.get();
-        if source.loading()
-            || paused.get()
-            || duration <= 0.0
-            || duration - at > PREFETCH_RECHECK_REMAINING_SECS
-        {
-            return;
-        }
-        let Some(next_episode) =
-            source.with(|source| source.and_then(|source| source.next_episode))
-        else {
-            return;
-        };
-        let key = (series.clone(), next_episode);
-        if prefetch_armed.with(|armed| armed.as_ref() == Some(&key)) {
-            return;
-        }
-        prefetch_armed.replace(Some(key));
-        let state = session.with(|session| session.state.clone());
-        hongguo_service::play_service::schedule_following_episodes(&state, &series, episode);
-    });
-    let player_owner = Owner::current();
-    effect(move || {
-        if chrome.silent_handoff()
-            || source.loading()
-            || paused.get()
-            || pending_seek.get().is_some()
-            || comments_open.get()
-            || download_open.get()
-            || !play_allowed.get()
-            || !session.with(|session| session.state.settings().auto_next_episode)
-        {
-            return;
-        }
-        let (series, episode) = selection.get();
-        let (at, duration) = position.get();
-        let remaining = duration - at;
-        let Some(next_episode) =
-            source.with(|source| source.and_then(|source| source.next_episode))
-        else {
-            return;
-        };
-        let key = (series.clone(), next_episode);
-        let already = stage_key.with(|armed| armed.as_ref() == Some(&key));
-        if !transport::should_stage_next(remaining, true, already) {
-            return;
-        }
-        stage_key.replace(Some(key));
-        if let Some(task) = stage_task.replace(None) {
-            task.cancel();
-        }
-        let origin = (series.clone(), episode);
-        let definition = definition.get();
-        let session = session.with(|session| session.clone());
-        log::info!(
-            "[Player] stageNext series={} current={} next={} remaining={remaining:.2}s",
-            origin.0,
-            origin.1,
-            next_episode
-        );
-        let task = player_owner.run(move || {
-            spawn(async move {
-                let prepared = bridge::request(prepare::prepare(
-                    session,
-                    origin.0.clone(),
-                    next_episode,
-                    definition,
-                    false,
-                    None,
-                    prepare::PlaybackIntent::StageNext,
-                ))
-                .await;
-                if selection.get_untracked() != origin {
-                    log::info!(
-                        "[Player] stageNext discarded series={} next={} reason=selectionChanged",
-                        origin.0,
-                        next_episode
-                    );
-                    return;
-                }
-                match prepared {
-                    Ok(playback) => {
-                        log::info!(
-                            "[Player] stageNext ready series={} next={}",
-                            origin.0,
-                            next_episode
-                        );
-                        staged_playback.replace(Some((origin.0, next_episode, playback.clone())));
-                        let layer = native::VideoSource::from_playback(&playback);
-                        let settings = enhancement.settings.get_untracked();
-                        staged_layer.set(
-                            layer
-                                .can_overlap_picture(settings.anime4k_on || settings.sharpen_on)
-                                .then_some(layer),
-                        );
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            "[Player] stageNext failed series={} next={}: {error}",
-                            origin.0,
-                            next_episode
-                        );
-                    }
-                }
-            })
-        });
-        stage_task.replace(Some(task));
-    });
-    effect(move || {
-        if chrome.silent_handoff()
-            || source.loading()
-            || paused.get()
-            || pending_seek.get().is_some()
-            || comments_open.get()
-            || download_open.get()
-            || !play_allowed.get()
-            || !session.with(|session| session.state.settings().auto_next_episode)
-        {
-            return;
-        }
-        let (at, duration) = position.get();
-        if !transport::should_hold_outgoing(duration - at, duration, true) {
-            return;
-        }
-        if staged_layer.with(|layer| layer.is_none()) {
-            return;
-        }
-        if source
-            .with(|source| source.and_then(|source| source.next_episode))
-            .is_none()
-        {
-            return;
-        }
-        auto_next();
-    });
+    next_episode::bind(
+        next_episode::Context {
+            session,
+            source,
+            selection,
+            position,
+            definition,
+            paused,
+            pending_seek,
+            comments_open,
+            download_open,
+            play_allowed,
+            chrome,
+            enhancement,
+        },
+        staging,
+        auto_next,
+    );
     let seasons = season_menu::observe(
         session,
         selection,
@@ -658,14 +418,7 @@ fn content(
         chrome.begin_handoff();
         chrome.arm_status_grace();
         let series = selection.get_untracked().0;
-        adopt_staged_playback(
-            session,
-            staged_playback,
-            staged_layer,
-            source,
-            &series,
-            episode,
-        );
+        staging.promote(session, source, &series, episode);
         batch(|| {
             manual_label.set(Some(
                 tr("player.episodeNo")
@@ -710,81 +463,24 @@ fn content(
             }
         },
     );
-    effect(move || {
-        if !is_desktop()
-            && visible.get()
-            && !panels_open.get()
-            && (in_binge.get() || window_modes.is_some_and(|modes| modes.state().landscape))
-        {
-            on_back_press(move || {
-                chrome.wake();
-                if let Some(modes) = window_modes.filter(|modes| modes.state().landscape) {
-                    modes.set_landscape(false);
-                } else {
-                    gestures.exit_binge();
-                }
-                true
-            });
-        }
-    });
-    effect(move || {
-        if !visible.get()
-            || panels_open.get()
-            || crate::shortcuts::Shortcuts::current().is_some_and(|keys| keys.is_capturing())
-            || (!in_binge.get() && !window_modes.is_some_and(|modes| modes.immersive()))
-        {
-            return;
-        }
-        on_key_with(
-            "escape",
-            KeyOptions {
-                when: nsh_core::keymap::When::NotEditing,
-                repeat: false,
-                ..Default::default()
-            },
-            move |_| {
-                chrome.wake();
-                if let Some(modes) = window_modes.filter(|modes| modes.immersive()) {
-                    modes.exit();
-                } else {
-                    gestures.exit_binge();
-                }
-            },
-        );
-    });
-    keyboard::bind(
-        &crate::shortcuts::Action::ALL,
-        computed(move || {
-            visible.get()
-                && !relay_pending.get()
-                && menu_open.get().is_none()
-                && !danmaku.settings().open.get()
-                && !download_open.get()
-                && !use_context::<crate::navigation::AccountPrompt>()
-                    .is_some_and(|prompt| prompt.open())
-        }),
-        move |action| {
-            chrome.wake();
-            match action {
-                crate::shortcuts::Action::PlayPause if !busy.get() => {
-                    paused.update(|paused| *paused = !*paused);
-                }
-                crate::shortcuts::Action::PlayPause => {}
-                crate::shortcuts::Action::SeekBack | crate::shortcuts::Action::SeekForward => {
-                    if busy.get() || pending_seek.get_untracked().is_some() {
-                        return;
-                    }
-                    let (at, duration) = position.get_untracked();
-                    let forward = action == crate::shortcuts::Action::SeekForward;
-                    if let Some(target) = transport::skip_target(at, duration, forward) {
-                        pending_seek.set(Some(target));
-                    }
-                }
-                crate::shortcuts::Action::StepNext => gestures.step_keyboard(1),
-                crate::shortcuts::Action::StepPrev => gestures.step_keyboard(-1),
-            }
-        },
-    );
+    keyboard::bind_immersive_exit(visible, panels_open, gestures, window_modes, chrome);
+    keyboard::PlaybackKeys {
+        chrome,
+        gestures,
+        paused,
+        busy,
+        position,
+        pending_seek,
+    }
+    .bind(computed(move || {
+        visible.get()
+            && !relay_pending.get()
+            && menu_open.get().is_none()
+            && !danmaku.settings().open.get()
+            && !download_open.get()
+            && !use_context::<crate::navigation::AccountPrompt>()
+                .is_some_and(|prompt| prompt.open())
+    }));
     let video = native::mount(
         native::State {
             session,
@@ -807,7 +503,7 @@ fn content(
             comments_open,
             download_open,
             has_surface,
-            staged: staged_layer,
+            staged: staging.layer,
         },
         move || danmaku.overlay(),
         auto_next,
@@ -1135,27 +831,4 @@ fn content(
         .then_some(label)
     })))
     .child(download::sheet(session, nav, download_open, source))
-}
-
-fn adopt_staged_playback(
-    session: SessionHandle,
-    staged_playback: Stored<Option<(String, u32, prepare::Playback)>>,
-    staged_layer: Signal<Option<native::VideoSource>>,
-    source: Resource<prepare::Playback, bridge::Failure>,
-    series: &str,
-    episode: u32,
-) {
-    let reused = staged_playback.with(|slot| {
-        slot.as_ref().and_then(|(sid, ep, playback)| {
-            transport::reuse_staged(Some((sid.as_str(), *ep)), series, episode)
-                .then(|| playback.clone())
-        })
-    });
-    if let Some(playback) = reused.filter(|playback| playback.lease.is_current()) {
-        session.with(|session| playback.activate_staged(session));
-        source.mutate(playback);
-        return;
-    }
-    staged_playback.replace(None);
-    staged_layer.set(None);
 }

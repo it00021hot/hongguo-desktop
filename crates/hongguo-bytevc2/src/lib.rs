@@ -20,7 +20,7 @@ mod sample;
 #[cfg(feature = "vvdec")]
 mod vvdec;
 
-pub use container::{Bytevc2Track, read_moov_at, track_from_moov};
+pub use container::{Bytevc2Track, track_from_moov};
 pub use decode::{
     DecodedFrame, FramePool, Plaintext, active_decoder_name, open_plaintext, presentation_tick,
 };

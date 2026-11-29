@@ -1,5 +1,5 @@
 use crate::{bridge, events::SessionHandle};
-use hongguo_common::{AppError, model::Series};
+use hongguo_common::model::Series;
 use hongguo_service::contracts::detail::RelatedSeries;
 use nsh_core::prelude::*;
 
@@ -28,12 +28,8 @@ pub(super) fn observe(
             let state = session.with(|session| session.state.clone());
             bridge::request(async move {
                 let related = hongguo_service::catalog_service::related(&id, &state).await?;
-                let store = state.store.clone();
-                let key = id.clone();
                 let current =
-                    hongguo_service::runtime::spawn_blocking(move || store.series_by_id(&key))
-                        .await
-                        .map_err(|error| AppError::Internal(error.to_string()))??;
+                    hongguo_service::series_service::registry::cached(&state, &id).await?;
                 Ok(Snapshot {
                     id,
                     identity,

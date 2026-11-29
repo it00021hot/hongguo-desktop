@@ -38,7 +38,7 @@ pub(super) fn section(status: Signal<SharedString>) -> View {
         let target = if app_log.exists() {
             app_log
         } else {
-            hongguo_store::paths::data_dir()
+            hongguo_service::application::data_dir()
         };
         owner.run(move || {
             spawn(async move {

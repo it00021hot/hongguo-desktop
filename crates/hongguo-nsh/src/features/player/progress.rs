@@ -284,14 +284,12 @@ async fn persist_local(
 ) -> AppResult<()> {
     let identity = (history.series_id.clone(), history.vid_index);
     let result = hongguo_service::runtime::spawn_blocking(move || {
-        hongguo_service::play_service::position::save_store(
-            &state.store,
-            &history.series_id,
-            history.vid_index,
+        hongguo_service::play_service::position::save_local_history(
+            &state,
+            &history,
             position.at,
             position.duration,
         )
-        .and_then(|()| state.store.upsert_local_history(&history))
     })
     .await
     .map_err(|error| AppError::Internal(format!("NSH progress writer: {error}")))

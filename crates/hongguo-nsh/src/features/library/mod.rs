@@ -15,6 +15,7 @@ mod notices;
 mod posters;
 pub(crate) mod presentation;
 mod rows;
+mod selection;
 mod toolbar;
 
 use crate::{
@@ -24,7 +25,7 @@ use crate::{
     navigation::{Navigation, Route},
     ui::{self, ButtonVariant},
 };
-use hongguo_service::library_service::{BookshelfFolder, FolderMembership, RemovalMode};
+use hongguo_service::library_service::{BookshelfFolder, FolderMembership};
 use model::{Entry, Query};
 pub(crate) use notices::NoticePreferences;
 use nsh_core::prelude::*;
@@ -184,10 +185,14 @@ fn content(
             CollectionFolder::All
         }
     });
-    let busy = signal(false);
-    let managing = signal(false);
-    let selected = signal(HashSet::<String>::new());
-    let feedback = signal(SharedString::default());
+    let batch_manage = selection::Batch::new(query, result, context);
+    let selection::Batch {
+        busy,
+        managing,
+        selected,
+        feedback,
+        ..
+    } = batch_manage;
     let membership = folder_membership::Membership {
         session,
         context,
@@ -235,114 +240,9 @@ fn content(
             }
         });
     }
-    effect(move || {
-        result.with(|page| {
-            if selected.with_untracked(HashSet::is_empty) {
-                return;
-            }
-            selected.update(|selected| {
-                selected.retain(|key| page.is_some_and(|page| page.items.contains_key(key)));
-            });
-        });
-    });
-    let remove = move |entries: Vec<Entry>| {
-        if busy.get_untracked() || result.loading() || entries.is_empty() {
-            return;
-        }
-        busy.set(true);
-        feedback.set(SharedString::default());
-        let requested = entries.len();
-        let identity = session.identity();
-        let state = session.with(|session| session.state.clone());
-        let mode = if managing.get_untracked() {
-            RemovalMode::Selection {
-                online: query.with(|query| query.online),
-            }
-        } else {
-            RemovalMode::Row
-        };
-        spawn(async move {
-            let outcome = bridge::request(hongguo_service::library_service::remove(
-                state,
-                kind.into(),
-                entries,
-                mode,
-            ))
-            .await;
-            if session.identity() != identity {
-                busy.set(false);
-                return;
-            }
-            match outcome {
-                Ok(outcome) => {
-                    let page_offsets_changed = matches!(kind, Kind::Reservations | Kind::Liked)
-                        && !outcome.removed.is_empty();
-                    let removed: HashSet<&str> =
-                        outcome.removed.iter().map(String::as_str).collect();
-                    if !removed.is_empty() {
-                        if let Some(mut page) = result.get() {
-                            page.items
-                                .retain(|item| !removed.contains(item.key.as_str()));
-                            result.mutate(page);
-                        }
-                        selected.update(|keys| keys.retain(|key| !removed.contains(key.as_str())));
-                    }
-                    if !outcome.errors.is_empty() {
-                        let mut messages = Vec::new();
-                        for error in &outcome.errors {
-                            let message = bridge::Failure::from(error.clone()).text();
-                            if !messages.contains(&message) {
-                                messages.push(message);
-                            }
-                        }
-                        feedback.set(
-                            tr("batch.partialFail")
-                                .replace(
-                                    "{error}",
-                                    &format!(
-                                        "{}/{requested}: {}",
-                                        outcome.errors.len(),
-                                        messages.join("; ")
-                                    ),
-                                )
-                                .into(),
-                        );
-                    } else {
-                        managing.set(false);
-                        feedback.set(
-                            tr("batch.done")
-                                .replace("{count}", &outcome.removed.len().to_string())
-                                .into(),
-                        );
-                    }
-                    if page_offsets_changed {
-                        let online = query.with(|query| query.online);
-                        query.set(Query {
-                            identity: Some(identity),
-                            online,
-                            ..Default::default()
-                        });
-                        session.notify_library();
-                    }
-                }
-                Err(error) => feedback.set(error.text()),
-            }
-            busy.set(false);
-        });
-    };
-    let reset = move || {
-        let current = query
-            .get_untracked()
-            .for_identity(context.identity.get_untracked());
-        query.set(Query {
-            identity: current.identity,
-            folder_id: current.folder_id,
-            online: current.online,
-            ..Default::default()
-        });
-        selected.update(HashSet::clear);
-        result.refetch();
-    };
+    batch_manage.reconcile_selection();
+    let remove = move |entries: Vec<Entry>| batch_manage.remove(session, kind, entries);
+    let reset = move || batch_manage.reset();
     let play = move |entry| {
         if busy.get_untracked() {
             return;
