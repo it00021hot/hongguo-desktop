@@ -9,6 +9,16 @@
 - 只写用户可感知的变化：新功能、行为改进、修掉的问题。重构、依赖升级、纯文档不进这里
   （对用户有可感影响才提一句）。
 
+## [0.9.3] - 2026-11-29
+
+### 🐛 修复
+
+- 自动切集时显示下一集已知总时长，避免进度短暂显示为 `00:00 / 00:00`。
+- 本地历史不会再被空封面覆盖；本地剧集档案仍有封面时，可补回历史里的空封面。
+- 取消收藏后会回查结果，区分已移除、未移除和待核实，不把回查失败直接报成删除失败。
+
+English: Episode transitions show the next episode’s known duration. Local watch history preserves known covers and recovers missing ones from local series data. Removing favorites now distinguishes confirmed removals, retained items, and results that could not be verified.
+
 ## [0.9.2] - 2026-11-28
 
 ### ✨ 新增
