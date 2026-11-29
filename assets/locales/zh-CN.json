@@ -618,6 +618,8 @@
     "signer": "暂时准备不了这次请求，请稍后重试",
     "playbackMaterials": "无法验证在线播放组件，请更新应用后重试。",
     "reservationVerification": "暂时无法核实是否已取消预约。请刷新预约列表后再试。",
+    "collectionVerification": "暂时无法核实是否已取消收藏。请先刷新收藏列表。",
+    "collectionStillListed": "此条目仍在收藏列表中，未确认取消收藏。",
     "reservationStillListed": "该预约仍在列表中，未确认取消。",
     "storeCorrupt": "本地记录读取失败，请重启应用后再试",
     "io": "文件读写失败，请检查磁盘剩余空间",
@@ -645,7 +647,8 @@
     "deleting": "删除中…",
     "confirmBody": "将删除选中的 {count} 项，删除后不可恢复。",
     "done": "已删除 {count} 项",
-    "partialFail": "部分删除失败：{error}"
+    "partialFail": "部分删除失败：{error}",
+    "unconfirmed": "已确认移除 {confirmed}/{requested} 项；{unconfirmed} 项待核实，{failed} 项未移除。{error}"
   },
   "common": {
     "copied": "已复制",

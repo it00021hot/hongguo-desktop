@@ -284,3 +284,33 @@ pub use upcoming::{
     UpcomingAudience, UpcomingFilters, UpcomingItem, UpcomingPage, fetch_upcoming,
     fetch_upcoming_panel,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_delete_keeps_the_exact_record_ids_as_strings_for_each_tab() {
+        let ids = ["7708022468123839512".into(), "7708022468270623768".into()];
+        for is_online in [false, true] {
+            let request = serde_json::to_value(DeleteSelection {
+                item_id: &ids,
+                not_del_item_id: &[],
+                all_select: false,
+                is_online,
+                tab_type: MY_SUBSCRIBED_CLIENT,
+            })
+            .unwrap();
+            assert_eq!(
+                request,
+                serde_json::json!({
+                    "item_id": ids,
+                    "not_del_item_id": [],
+                    "all_select": false,
+                    "is_online": is_online,
+                    "tab_type": 13,
+                })
+            );
+        }
+    }
+}

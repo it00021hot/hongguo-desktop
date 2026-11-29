@@ -114,19 +114,36 @@ impl Batch {
 
     fn show_partial_failure(self, outcome: Removal, requested: usize) {
         let mut messages = Vec::new();
-        let failures = outcome.errors.len();
+        let confirmed = outcome.removed.len();
+        let mut failures = 0;
+        let mut unconfirmed = 0;
         for error in outcome.errors {
+            if matches!(error, hongguo_common::AppError::CollectionVerification(_)) {
+                unconfirmed += 1;
+            } else {
+                failures += 1;
+            }
             let message = bridge::Failure::from(error).text();
             if !messages.contains(&message) {
                 messages.push(message);
             }
         }
+        let details = messages.join("; ");
+        if unconfirmed != 0 {
+            self.feedback.set(
+                tr("batch.unconfirmed")
+                    .replace("{confirmed}", &confirmed.to_string())
+                    .replace("{requested}", &requested.to_string())
+                    .replace("{unconfirmed}", &unconfirmed.to_string())
+                    .replace("{failed}", &failures.to_string())
+                    .replace("{error}", &details)
+                    .into(),
+            );
+            return;
+        }
         self.feedback.set(
             tr("batch.partialFail")
-                .replace(
-                    "{error}",
-                    &format!("{failures}/{requested}: {}", messages.join("; ")),
-                )
+                .replace("{error}", &format!("{failures}/{requested}: {details}"))
                 .into(),
         );
     }

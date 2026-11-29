@@ -47,6 +47,12 @@ pub enum AppError {
     #[error("该预约仍在列表中")]
     ReservationStillListed,
 
+    #[error("取消收藏结果未能核实: {0}")]
+    CollectionVerification(String),
+
+    #[error("该条目仍在收藏列表中")]
+    CollectionStillListed,
+
     /// 取流未命中：有响应但挑不出可播流，或 base 族错误信封显式拒绝。
     /// 与 [`AppError::EmptyResponse`]（全程 200+0 空字节）分开——空响应由
     /// service 层匿名换档恢复；本变体只记账不换设备。
@@ -103,6 +109,8 @@ impl AppError {
             AppError::Rejected(_) => "error.rejected",
             AppError::ReservationVerification(_) => "error.reservationVerification",
             AppError::ReservationStillListed => "error.reservationStillListed",
+            AppError::CollectionVerification(_) => "error.collectionVerification",
+            AppError::CollectionStillListed => "error.collectionStillListed",
             AppError::StreamMiss(_) => "error.streamMiss",
             AppError::ContentTypeUnknown(_) => "error.contentTypeUnknown",
             AppError::InvalidArgs(_) => "error.invalidArgs",

@@ -75,12 +75,23 @@ pub async fn upsert_series(db: &Db, s: &Series) -> AppResult<()> {
     db.execute(
         "INSERT INTO series (series_id, dismissed, json, updated_at)
          VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(series_id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at",
+         ON CONFLICT(series_id) DO UPDATE SET
+             json = CASE
+                 WHEN ?5 AND json_valid(series.json)
+                     THEN CASE
+                         WHEN json_type(series.json, '$.cover') = 'text'
+                             THEN json_set(excluded.json, '$.cover', json_extract(series.json, '$.cover'))
+                         ELSE excluded.json
+                     END
+                 ELSE excluded.json
+             END,
+             updated_at = excluded.updated_at",
         [
             Value::Text(s.series_id.clone()),
             Value::Integer(i64::from(s.dismissed)),
             Value::Text(json),
             Value::Integer(now),
+            Value::Integer(i64::from(s.cover.trim().is_empty())),
         ],
     )
     .await?;
