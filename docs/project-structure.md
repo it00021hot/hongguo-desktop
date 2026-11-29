@@ -1,6 +1,6 @@
 # 项目结构 / Project structure
 
-当前主线使用 NSH 0.7.0 与纯 Rust 业务内核。旧 Tauri、GPUI 和 WebView 专用代码仅保留在备份分支。
+当前主线使用 NSH 0.7.2 与纯 Rust 业务内核。旧 Tauri、GPUI 和 WebView 专用代码仅保留在备份分支。
 
 ## 分层
 
@@ -17,6 +17,8 @@
 | 媒体能力 | `hongguo-media-*`、`hongguo-video*`、解码 crate | 容器、媒体类型、GPU、增强与编解码 |
 
 功能目录包含 `browse`、`catalog`、`creator`、`detail`、`downloads`、`emoji`、`history`、`library`、`maintenance`、`new_drama`、`player`、`rank` 和 `settings`。
+播放器的当前媒体源和下一集准备分别由 `player/active_source.rs`、`player/next_episode.rs` 负责；`player/keyboard.rs` 绑定快捷键与退出沉浸模式。
+个人片库的已选集合、批量结果及页重置由 `library/selection.rs` 管理。
 历史与下载各有独立入口；个人片库负责追更、收藏、点赞及预约列表。共用的内容流呈现位于 `features/series_feed.rs`。
 窗口、顶栏与导航装配归 `shell/`，不由共享控件反向引用功能页。
 
@@ -35,6 +37,8 @@ macOS、Android和iOS未在本轮构建或运行，Windows宿主的移动crate�
 
 NSH 不直接依赖 `hongguo-api`，不构造 `ApiEnv`。页面只调用 service，service 从应用状态生成请求环境。
 `hongguo-service::contracts` 仅公开 UI 消费的数据类型，不公开底层请求函数。
+`hongguo-service::application` 打开数据库并恢复设置、设备与下载队列；壳只选择数据目录、启动服务并装配媒体服务器。
+壳的生产目标不依赖 `hongguo-store`；档案读取、播放历史写入和合并任务查询分别通过其所属服务完成。
 
 - `catalog_service`：推荐、找剧、搜索、榜单、上新、详情、作者与弹幕读取。
 - `library_service`：片库分页、元数据补齐、批量删除和失败汇总。
@@ -50,6 +54,7 @@ UI 保留 signal、owner、来源代次、焦点、滚动、乐观反馈和错�
 ## 编码与增强
 
 ByteVC2 编码识别常量及函数归 `hongguo-media-types::codec`；API 的选流判断不引入解码实现。
+通用 MP4 `moov` 定位归 `hongguo-video::box`；NSH 不直接依赖 ByteVC2 解码器，实际解码仍由播放层调用。
 `hongguo-bytevc2` 保留完整解码能力，并复用这些识别定义；VVdeC 与 oxideav 配置保持原样。
 720p 等规格实际下发的 ByteVC2 流继续经 `hongguo-playback → hongguo-bytevc2` 解码。
 
@@ -92,11 +97,14 @@ The NSH root assembles services and the application shell. Each feature owns its
 History, downloads and personal libraries have separate feature entries. Window and navigation composition lives in `shell/`.
 
 NSH consumes services and typed service contracts, without a direct dependency on `hongguo-api` or request-environment construction.
+`hongguo-service::application` opens the database and restores settings, the device profile and the download queue. The shell only chooses the data root and assembles its UI and media server.
+Production shell code does not depend directly on the store; series archives, playback history and merge tasks use their owning services.
 Services own network operations, authentication and business orchestration. Reactive ownership, focus, scrolling and optimistic feedback remain in the UI.
 
 ByteVC2 recognition lives in `hongguo-media-types`; decoding remains in `hongguo-bytevc2` with VVdeC and oxideav unchanged.
 The workspace contains 30 crates, including the independent `hongguo-build` build and distribution tool under `tools/build`, which is not part of the app runtime. Encoding contracts live in `hongguo-media-types::encoding`, and HEVC container helpers live in `hongguo-video::hevc`.
 Playback consumes container helpers directly without depending on the archival media layer.
+Container-only `moov` lookup lives in `hongguo-video::box`; the shell does not depend directly on the ByteVC2 decoder.
 The enhancement pipeline lives in `hongguo-video-gpu::enhancement`; platform adapters convert the unchanged NSH wire contract.
 Shared color conversion remains in `hongguo-video-color`; enhancement shaders and licenses are preserved under `hongguo-video-gpu/shaders/enhancement/`.
 

@@ -107,6 +107,3 @@ plain content outside it. macOS returns the responder to the current window's
 root, and Windows clears the focus recorded for that window. Text selection and
 hosted editors retain their pointer handling.
 
-On macOS, live text alignment changes apply to the field editor while editing.
-The field's cell takes the new alignment after the edit commits so AppKit cannot
-restore the old cell contents over the active input.

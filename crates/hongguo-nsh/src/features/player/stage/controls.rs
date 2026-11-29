@@ -24,6 +24,7 @@ pub(crate) struct ControlState {
     pub(crate) paused: Signal<bool>,
     pub(crate) rate: Signal<f32>,
     pub(crate) position: Signal<(f64, f64)>,
+    pub(crate) display_duration: Memo<f64>,
     pub(crate) quality: Memo<SharedString>,
     pub(crate) busy: Memo<bool>,
     pub(crate) episode_busy: Memo<bool>,
@@ -298,7 +299,7 @@ pub(crate) fn controls<E: IntoElement>(
                                 duration(state.position.get().0)
                             }))
                             .child(crate::features::player::presentation::player_phone_time(move || {
-                                duration(state.position.get().1)
+                                duration(state.display_duration.get())
                             }))
                     },
                 ))
@@ -376,7 +377,7 @@ pub(crate) fn controls<E: IntoElement>(
                                     format!(
                                         "{} / {}",
                                         duration(state.position.get().0),
-                                        duration(state.position.get().1)
+                                        duration(state.display_duration.get())
                                     )
                                 })
                                 .font_family(move || {

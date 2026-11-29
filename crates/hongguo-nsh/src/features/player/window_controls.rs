@@ -26,6 +26,7 @@ pub(super) fn controls(
             rate: computed(move || state.rate.get()),
             muted: computed(move || state.menus.muted.get()),
             position: computed(move || state.position.get()),
+            display_duration: state.display_duration,
             busy: state.busy,
             seek_pending: state.seek_pending,
             has_next: state.has_next,

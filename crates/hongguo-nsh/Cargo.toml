@@ -19,7 +19,6 @@ nsh-core.workspace = true
 nsh-base = { workspace = true, features = ["rich-editor"] }
 nsh-updater.workspace = true
 env_logger = "0.11"
-hongguo-bytevc2 = { path = "../hongguo-bytevc2", default-features = false }
 hongguo-nsh-video-api = { path = "../hongguo-nsh-video-api" }
 hongguo-common = { path = "../hongguo-common" }
 hongguo-video = { path = "../hongguo-video" }
@@ -27,7 +26,6 @@ hongguo-service = { path = "../hongguo-service" }
 hongguo-playback = { path = "../hongguo-playback" }
 hongguo-native-clock = { path = "../hongguo-native-clock" }
 hongguo-media-types = { path = "../hongguo-media-types" }
-hongguo-store = { path = "../hongguo-store" }
 hongguo-stream = { path = "../hongguo-stream" }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
@@ -37,6 +35,9 @@ tokio = { version = "1", features = ["sync", "net", "macros"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 futures-util = "0.3"
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+hongguo-store = { path = "../hongguo-store" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 hongguo-nsh-video-macos = { path = "../hongguo-nsh-video-macos" }

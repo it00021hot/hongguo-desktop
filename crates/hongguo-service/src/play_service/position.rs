@@ -2,22 +2,20 @@
 //! 保存是单行 UPSERT，历史是「每部剧最新一集」的聚合查询 + 档案表取剧名封面。
 
 use crate::app_state::AppState;
-use hongguo_common::model::PlaybackPosition;
+use hongguo_common::model::{LocalHistoryItem, PlaybackPosition};
 
-/// 保存播放位置（Store 直连版：同步 command 占主线程，高频保存不该在那里排队）。
-/// `duration` 由前端回传——后端拿到流的时候还不知道总时长。
-pub fn save_store(
-    store: &hongguo_store::Store,
-    series_id: &str,
-    vid_index: u32,
+pub fn save_local_history(
+    state: &AppState,
+    history: &LocalHistoryItem,
     current_time: f64,
     duration: f64,
 ) -> hongguo_common::AppResult<()> {
-    store.save_playback_position(
-        series_id,
-        vid_index,
+    state.store.save_playback_position(
+        &history.series_id,
+        history.vid_index,
         &PlaybackPosition::new(current_time, duration),
-    )
+    )?;
+    state.store.upsert_local_history(history)
 }
 
 /// 读取未完成集的有效断点，已完成的集从头播放。

@@ -42,6 +42,23 @@ impl VideoSource {
     }
 }
 
+#[derive(Clone, PartialEq)]
+pub(super) struct PreloadedDuration {
+    series: String,
+    episode: u32,
+    seconds: f64,
+}
+
+impl PreloadedDuration {
+    pub(super) fn for_episode(&self, series: &str, episode: u32) -> Option<f64> {
+        (self.series == series
+            && self.episode == episode
+            && self.seconds.is_finite()
+            && self.seconds > 0.0)
+            .then_some(self.seconds)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct State {
     pub session: SessionHandle,
@@ -65,6 +82,7 @@ pub(super) struct State {
     pub download_open: Signal<bool>,
     pub has_surface: Signal<bool>,
     pub staged: Signal<Option<VideoSource>>,
+    pub preloaded_duration: Signal<Option<PreloadedDuration>>,
 }
 
 pub(super) fn mount<E: IntoElement>(
@@ -95,6 +113,7 @@ pub(super) fn mount<E: IntoElement>(
         download_open,
         has_surface,
         staged,
+        preloaded_duration,
     } = state;
     let enhancement = super::enhancement::Controller::current();
     let shown = signal(None::<VideoSource>);
@@ -494,6 +513,11 @@ pub(super) fn mount<E: IntoElement>(
                                 is_incoming.get_untracked()
                             );
                             if is_incoming.get_untracked() {
+                                preloaded_duration.set(Some(PreloadedDuration {
+                                    series: finished_series.get(),
+                                    episode: finished_episode,
+                                    seconds: duration,
+                                }));
                                 if let Some(at) = initial_load.with(|load| {
                                     load.seek(incoming_seek.get(), mounted.resume_at, duration)
                                 }) {

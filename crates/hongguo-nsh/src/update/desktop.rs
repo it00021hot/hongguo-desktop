@@ -39,7 +39,7 @@ pub(super) async fn download(update: Available) -> Result<PathBuf, String> {
     verification.finish().map_err(|error| error.to_string())?;
     blocking(move || {
         use std::io::Write;
-        let directory = hongguo_store::paths::data_dir().join("updates");
+        let directory = hongguo_service::application::data_dir().join("updates");
         std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         let path = directory.join(format!("{}.archive", uuid::Uuid::new_v4()));
         let mut file = std::fs::OpenOptions::new()

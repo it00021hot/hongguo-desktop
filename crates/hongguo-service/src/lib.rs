@@ -2,6 +2,7 @@
 //! 业务事件走 [`events`]。本 crate **不依赖任何 UI 框架**，与壳的 commands 同名同构。
 
 pub mod app_state;
+pub mod application;
 pub mod capability_service;
 pub mod catalog_service;
 mod cold_start;

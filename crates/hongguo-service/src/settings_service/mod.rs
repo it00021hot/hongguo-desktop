@@ -39,7 +39,7 @@ pub fn update(
 
 /// 启动装载后把持久化的缓存根应用到 `hongguo_store::paths`（两壳各调一次，
 /// 与 [`update`] 走同一映射，别在壳里各写一份 trim/判空）。
-pub fn apply_cache_root(settings: &Settings) {
+pub(crate) fn apply_cache_root(settings: &Settings) {
     hongguo_store::paths::set_cache_root_override(
         settings.cache_override().map(std::path::PathBuf::from),
     );
@@ -53,7 +53,7 @@ pub fn default_cache_dir() -> String {
 
 /// 归一化并校验设置，两步是一体的：校验的是**归一化之后**的结果，
 /// 拆成两个函数会留下「先校验再归一化」顺序写反的窗口。
-pub fn normalize(settings: Settings) -> AppResult<Settings> {
+pub(crate) fn normalize(settings: Settings) -> AppResult<Settings> {
     let mut settings = settings;
     settings.clamp_concurrency();
     settings.download_dir = settings.download_dir.trim().to_string();

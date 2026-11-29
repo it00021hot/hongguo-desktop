@@ -43,7 +43,7 @@ async fn resolve_entry(
     let working = state.clone();
     let (id, episode, at) = runtime::spawn_blocking(move || {
         let (preferred, at) = hongguo_service::play_service::resume::resolve_recent_entry(
-            &working.store,
+            &working,
             &series.series_id,
             &snapshot.history,
         )?;
@@ -95,11 +95,7 @@ pub(super) async fn resolve_archive(
     id: String,
 ) -> AppResult<Series> {
     let state = &session.state;
-    let store = state.store.clone();
-    let key = id.clone();
-    let cached = runtime::spawn_blocking(move || store.series_by_id(&key))
-        .await
-        .map_err(|error| AppError::Internal(error.to_string()))??;
+    let cached = registry::cached(state, &id).await?;
     match cached.filter(|series| !series.episodes.is_empty()) {
         Some(series) => Ok(series),
         None => hongguo_service::series_service::resolve(&id, state).await,

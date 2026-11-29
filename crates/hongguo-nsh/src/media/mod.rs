@@ -178,7 +178,7 @@ impl MediaLease {
                 || source
                     .codec
                     .as_deref()
-                    .is_some_and(hongguo_bytevc2::is_bytevc2)
+                    .is_some_and(hongguo_media_types::codec::is_bytevc2)
         };
         if needs_extension {
             self.enable_codec_extension(position_secs)?;
@@ -214,7 +214,7 @@ impl MediaLease {
             .cloned()
             .ok_or("media source is no longer registered")?;
         if !source.codec.as_deref().is_some_and(|codec| {
-            hongguo_bytevc2::is_bytevc2(codec) || matches!(codec, "hvc1" | "hev1")
+            hongguo_media_types::codec::is_bytevc2(codec) || matches!(codec, "hvc1" | "hev1")
         }) {
             return Err("no codec extension for this native video format".into());
         }

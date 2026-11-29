@@ -21,7 +21,7 @@ pub async fn prefetch(
         let recent = history.clone();
         let episode = runtime::spawn_blocking(move || {
             let (preferred, _) =
-                super::resume::resolve_recent_entry(&working.store, &series.series_id, &recent)?;
+                super::resume::resolve_recent_entry(&working, &series.series_id, &recent)?;
             let episode = series
                 .episodes
                 .iter()

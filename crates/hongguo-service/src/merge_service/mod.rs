@@ -11,8 +11,22 @@ pub mod start;
 use std::path::{Path, PathBuf};
 
 use crate::app_state::AppState;
-use hongguo_common::model::MergeCandidate;
+use hongguo_common::model::{MergeCandidate, MergeTask};
 use hongguo_common::{AppError, AppResult};
+
+pub fn tasks(state: &AppState) -> AppResult<Vec<MergeTask>> {
+    state.store.merge_tasks()
+}
+
+pub fn task_output_path(state: &AppState, id: &str) -> AppResult<PathBuf> {
+    tasks(state)?
+        .into_iter()
+        .find(|task| task.id == id)
+        .map(|task| task.output_path)
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| AppError::NotFound(format!("合并任务 {id} 没有产物路径")))
+}
 
 /// 某剧可参与合并的分集，按集号升序。「已完成」与「文件存在」必须同时成立：
 /// 用户在系统里删过文件时任务记录仍留着 completed，只看状态就会把不存在的路径交给拼接器。

@@ -10,11 +10,11 @@ use hongguo_store::Store;
 /// 起点决策，返回 `(集号, 起播秒)`；无断点时 `(1, 0.0)`。云端行的 vid_index 0/1 基混杂
 ///（早期客户端上报 0 基），按既有口径对 0 钳 1。
 pub fn resolve_recent_entry(
-    store: &Store,
+    state: &crate::AppState,
     series_id: &str,
     history: &[WatchHistoryItem],
 ) -> AppResult<(u32, f64)> {
-    recent_entry(store, series_id, history).map(|(index, at, _)| (index, at))
+    recent_entry(&state.store, series_id, history).map(|(index, at, _)| (index, at))
 }
 
 fn recent_entry(

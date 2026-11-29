@@ -25,13 +25,21 @@ pub(crate) struct SearchSuggestion {
 pub(crate) struct SearchPopup {
     pub open: Memo<bool>,
     pub session_open: Signal<bool>,
+    pub show_placeholder: Memo<bool>,
     pub composing: Signal<bool>,
     pub selected: Signal<usize>,
     pub options: Memo<Vec<SearchSuggestion>>,
 }
 
 pub(crate) fn search_field(label: impl IntoReactive<SharedString>) -> nsh_base::Input {
-    field(label)
+    let input = field(label);
+    // AppKit alone needs a separate hint so editing never realigns its native editor.
+    let input = if cfg!(target_os = "macos") {
+        input.placeholder_color(color(nsh_core::Color::TRANSPARENT))
+    } else {
+        input
+    };
+    input
         .style_when(is_desktop, |style| style.h_8().min_h_8().px_8().py_1())
         .style_when(move || !is_desktop(), |style| style.px_12())
         .role(nsh_core::AccessibilityRole::Combobox)
@@ -68,6 +76,7 @@ pub(crate) fn search_suggestions(
             .close_on_press_outside(is_desktop())
             .trigger(
                 view()
+                    .relative()
                     .w_full()
                     .focusable(false)
                     .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width.0))
@@ -79,7 +88,11 @@ pub(crate) fn search_suggestions(
                                 expanded: Some(popup.open.get()),
                                 ..Default::default()
                             }),
-                    ),
+                    )
+                    .child(when(
+                        move || cfg!(target_os = "macos") && popup.show_placeholder.get(),
+                        search_placeholder,
+                    )),
             )
             .on_open_change(move |event: &PopoverEvent| {
                 if let PopoverEvent::OpenChange(false, reason) = event
@@ -222,6 +235,21 @@ pub(crate) fn search_suggestions(
                 },
             )),
     )
+}
+
+fn search_placeholder() -> View {
+    view()
+        .absolute()
+        .inset_0()
+        .items_center()
+        .justify_center()
+        .pointer_events(PointerEvents::None)
+        .child(
+            text(move || crate::i18n::tr("search.placeholder"))
+                .accessible(false)
+                .text_sm()
+                .text_color(move || theme().muted_foreground),
+        )
 }
 
 fn suggestion(option: Memo<SearchSuggestion>, selected: impl Fn() -> bool + 'static) -> View {

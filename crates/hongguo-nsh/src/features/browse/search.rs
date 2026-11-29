@@ -142,6 +142,9 @@ impl Search {
         crate::features::browse::presentation::SearchPopup {
             open: computed(move || self.visible()),
             session_open: self.opened,
+            show_placeholder: computed(move || {
+                !self.composing.get() && self.draft.with(String::is_empty)
+            }),
             composing: self.composing,
             selected: self.selected,
             options: computed(move || {
@@ -237,7 +240,7 @@ pub(super) fn field(
         })
         .value(search.draft)
         .style_when(
-            move || search.draft.with(String::is_empty),
+            move || !cfg!(target_os = "macos") && search.draft.with(String::is_empty),
             |style| style.text_center(),
         )
         .on_change(move |next: &str| search.change(next))

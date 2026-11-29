@@ -46,7 +46,7 @@ impl IndexedSource {
         length: u64,
         read: impl FnMut(u64, u64, &mut Vec<u8>) -> AppResult<()>,
     ) -> AppResult<Self> {
-        let (_, moov) = hongguo_bytevc2::read_moov_at(length, read)?;
+        let (_, moov) = hongguo_video::r#box::read_moov_at(length, read)?;
         let source = Self::from_moov(&moov)?;
         for track in std::iter::once(&source.video).chain(source.audio.as_ref()) {
             if track

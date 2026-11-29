@@ -1,6 +1,55 @@
 //! MP4 box 树解析：每个 box 是 `[4 字节长度][4 字节类型][载荷]`；
 //! 长度为 1 表示真实长度是 64 位（largesize）、为 0 表示「到文件末尾」，两种都必须正确处理否则解析错位。
 
+use hongguo_common::{AppError, AppResult};
+
+/// 用回调逐个读顶层 box 头，找到 `moov` 后整块读入，返回 `(moov 的文件偏移, moov 字节)`。
+/// `moov` 在文件头或尾都能找到；不依赖数据来源，也不依赖编码。
+pub fn read_moov_at(
+    file_size: u64,
+    mut read: impl FnMut(u64, u64, &mut Vec<u8>) -> AppResult<()>,
+) -> AppResult<(u64, Vec<u8>)> {
+    let mut pos = 0u64;
+    let mut header = Vec::with_capacity(16);
+    while file_size.saturating_sub(pos) >= 8 {
+        read(pos, 8, &mut header)?;
+        if header.len() != 8 {
+            return Err(AppError::Media("MP4 box 头不完整".into()));
+        }
+        let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let is_moov = &header[4..8] == b"moov";
+        let (box_size, header_len) = match size32 {
+            1 => {
+                if file_size - pos < 16 {
+                    return Err(AppError::Media("MP4 扩展头长度越界".into()));
+                }
+                read(pos + 8, 8, &mut header)?;
+                if header.len() != 8 {
+                    return Err(AppError::Media("MP4 扩展头不完整".into()));
+                }
+                (
+                    u64::from_be_bytes(header[..8].try_into().expect("8 字节")),
+                    16u64,
+                )
+            }
+            0 => (file_size - pos, 8u64),
+            n => (u64::from(n), 8u64),
+        };
+        if box_size < header_len || box_size > file_size - pos {
+            return Err(AppError::Media("MP4 box 长度越界".into()));
+        }
+        if is_moov {
+            read(pos, box_size, &mut header)?;
+            if header.len() as u64 != box_size {
+                return Err(AppError::Media("MP4 moov 不完整".into()));
+            }
+            return Ok((pos, header));
+        }
+        pos += box_size;
+    }
+    Err(AppError::Media("找不到 moov".into()))
+}
+
 /// 一个 box 的头部。
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoxHeader {
@@ -107,4 +156,46 @@ pub fn build_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(kind);
     out.extend_from_slice(payload);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn from_bytes(file: &[u8]) -> AppResult<(u64, Vec<u8>)> {
+        read_moov_at(file.len() as u64, |offset, size, bytes| {
+            bytes.clear();
+            bytes.extend_from_slice(&file[offset as usize..(offset + size) as usize]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn moov_can_precede_or_follow_media_data() {
+        let moov = build_box(b"moov", b"metadata");
+        let mdat = build_box(b"mdat", b"not read into memory");
+        let leading = [moov.as_slice(), mdat.as_slice()].concat();
+        let trailing = [mdat.as_slice(), moov.as_slice()].concat();
+        assert_eq!(from_bytes(&leading).unwrap(), (0, moov.clone()));
+        assert_eq!(from_bytes(&trailing).unwrap(), (mdat.len() as u64, moov));
+    }
+
+    #[test]
+    fn moov_accepts_extended_and_end_of_file_sizes() {
+        let extended = [b"\0\0\0\x01moov".as_slice(), &17_u64.to_be_bytes(), b"x"].concat();
+        let until_eof = b"\0\0\0\0moovx";
+        assert_eq!(from_bytes(&extended).unwrap(), (0, extended));
+        assert_eq!(from_bytes(until_eof).unwrap(), (0, until_eof.to_vec()));
+    }
+
+    #[test]
+    fn moov_rejects_missing_invalid_and_incomplete_boxes() {
+        for input in [b"".as_slice(), b"\0\0\0\x10moov", b"\0\0\0\x01moov"] {
+            assert!(matches!(from_bytes(input), Err(AppError::Media(_))));
+        }
+        assert!(matches!(
+            read_moov_at(8, |_, _, _| Ok(())),
+            Err(AppError::Media(_))
+        ));
+    }
 }

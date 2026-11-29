@@ -1,5 +1,8 @@
 use hongguo_common::{AppError, AppResult};
-use hongguo_service::{AppState, AppStateInner};
+use hongguo_service::{
+    AppState,
+    application::{self, DataRoot},
+};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
@@ -62,40 +65,15 @@ pub(crate) async fn open() -> AppResult<Arc<Session>> {
 }
 
 fn open_state() -> AppResult<AppState> {
-    if cfg!(any(target_os = "android", target_os = "ios")) {
+    let data_root = if cfg!(any(target_os = "android", target_os = "ios")) {
         let root = MOBILE_ROOT.get().ok_or_else(|| {
             AppError::Internal("NSH mobile host did not configure its data directory".into())
         })?;
-        hongguo_store::paths::set_absolute_data_root(root);
+        DataRoot::Mobile(root)
     } else {
-        hongguo_store::paths::set_shell_data_root("guava");
-    }
-    let store = hongguo_service::device::open_application_store(&hongguo_store::paths::db_file())?;
-    let settings = match store.settings()? {
-        Some(settings) => hongguo_service::settings_service::normalize(settings)?,
-        None => {
-            let mut settings = hongguo_common::model::Settings::default();
-            if cfg!(any(target_os = "android", target_os = "ios")) {
-                settings.download_dir = hongguo_store::paths::data_dir()
-                    .join("downloads")
-                    .to_string_lossy()
-                    .into_owned();
-            }
-            settings
-        }
+        DataRoot::Desktop
     };
-    let tasks = store.tasks()?;
-    let (device, _) = hongguo_service::device::adopt_sync(&store);
-    let state = Arc::new(AppStateInner::with_device(store, device));
-    hongguo_service::settings_service::apply_cache_root(&settings);
-    state.replace_queue(
-        hongguo_service::download_service::queue::DownloadQueue::restore(
-            tasks,
-            settings.max_concurrency,
-        ),
-    );
-    state.replace_settings(settings);
-    Ok(state)
+    application::open(data_root)
 }
 
 impl Session {
