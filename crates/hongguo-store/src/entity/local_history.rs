@@ -23,7 +23,10 @@ pub async fn upsert_local_history(db: &Db, item: &LocalHistoryItem) -> AppResult
                  vid_index = excluded.vid_index,
                  vid = excluded.vid,
                  title = excluded.title,
-                 cover = excluded.cover,
+                 cover = CASE
+                     WHEN trim(excluded.cover) <> '' THEN excluded.cover
+                     ELSE local_history.cover
+                 END,
                  episode_count = excluded.episode_count,
                  position_ms = excluded.position_ms,
                  duration_ms = excluded.duration_ms,
@@ -51,9 +54,19 @@ pub async fn local_history_list(db: &Db) -> AppResult<Vec<LocalHistoryItem>> {
     let mut rows = db
         .conn()
         .query(
-            "SELECT series_id, title, cover, vid_index, vid, position_ms,
-                    duration_ms, episode_count, updated_at
-             FROM local_history ORDER BY updated_at DESC",
+            "SELECT history.series_id, history.title,
+                    CASE
+                        WHEN trim(history.cover) <> '' THEN history.cover
+                        WHEN json_valid(archive.json)
+                            THEN coalesce(json_extract(archive.json, '$.cover'), '')
+                        ELSE ''
+                    END,
+                    history.vid_index, history.vid, history.position_ms,
+                    history.duration_ms, history.episode_count, history.updated_at
+             FROM local_history AS history
+             LEFT JOIN series AS archive
+                 ON archive.series_id = history.series_id AND trim(history.cover) = ''
+             ORDER BY history.updated_at DESC",
             (),
         )
         .await
@@ -130,4 +143,80 @@ pub async fn mark_local_history_reported(db: &Db, series_id: &str) -> AppResult<
         .await
         .map_err(map_db_err)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hongguo_common::model::Series;
+
+    #[test]
+    fn history_preserves_existing_cover_and_recovers_blank_cover_from_matching_archive() {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let db = Db::open(":memory:").await.unwrap();
+                assert!(local_history_list(&db).await.unwrap().is_empty());
+
+                let mut history = LocalHistoryItem {
+                    series_id: "saved-cover".into(),
+                    title: "Saved cover".into(),
+                    cover: "https://example.test/saved.jpg".into(),
+                    vid_index: 1,
+                    vid: "episode-one".into(),
+                    position_ms: 0,
+                    duration_ms: 120_000,
+                    episode_cnt: 2,
+                    updated_at_ms: 0,
+                };
+                upsert_local_history(&db, &history).await.unwrap();
+                history.cover = " ".into();
+                history.vid_index = 2;
+                history.position_ms = 12_000;
+                upsert_local_history(&db, &history).await.unwrap();
+
+                let archived_cover = "https://example.test/archived.heic?x-signature=abc";
+                let archive = Series {
+                    series_id: "archived-cover".into(),
+                    title: "Archived cover".into(),
+                    cover: archived_cover.into(),
+                    ..Default::default()
+                };
+                crate::entity::upsert_series(&db, &archive).await.unwrap();
+                let refreshed_archive = Series {
+                    cover: String::new(),
+                    title: "Refreshed title without cover".into(),
+                    ..archive.clone()
+                };
+                crate::entity::upsert_series(&db, &refreshed_archive)
+                    .await
+                    .unwrap();
+                let saved_archive = crate::entity::series_by_id(&db, &archive.series_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(saved_archive.title, refreshed_archive.title);
+                assert_eq!(saved_archive.cover, archived_cover);
+                history.series_id = archive.series_id.clone();
+                history.updated_at_ms = 1;
+                upsert_local_history(&db, &history).await.unwrap();
+
+                history.series_id = "no-archive".into();
+                history.cover.clear();
+                history.updated_at_ms = 2;
+                upsert_local_history(&db, &history).await.unwrap();
+
+                let rows = local_history_list(&db).await.unwrap();
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[0].series_id, "no-archive");
+                assert!(rows[0].cover.is_empty());
+                assert_eq!(rows[1].series_id, archive.series_id);
+                assert_eq!(rows[1].cover, archived_cover);
+                assert_eq!(rows[2].series_id, "saved-cover");
+                assert_eq!(rows[2].cover, "https://example.test/saved.jpg");
+                assert_eq!(rows[2].vid_index, 2);
+                assert_eq!(rows[2].position_ms, 12_000);
+            });
+    }
 }

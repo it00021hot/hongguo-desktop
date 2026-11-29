@@ -16,11 +16,16 @@ pub(super) struct HistoryItem {
 
 impl From<hongguo_service::contracts::history::WatchHistoryItem> for HistoryItem {
     fn from(item: hongguo_service::contracts::history::WatchHistoryItem) -> Self {
+        let cover = if item.cover.contains('?') {
+            item.cover
+        } else {
+            crate::image_url::cdn_image_url(&item.cover)
+        };
         Self {
             id: item.series_id,
             vid: item.vid,
             title: item.title,
-            cover: ImageSrc::from(item.cover),
+            cover: ImageSrc::from(cover),
             episode: item.vid_index.max(1).min(i64::from(u32::MAX)) as u32,
             episodes: item.episode_cnt.max(0).min(i64::from(u32::MAX)) as u32,
             position_ms: item.position_ms,
