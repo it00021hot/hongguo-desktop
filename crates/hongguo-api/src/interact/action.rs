@@ -155,7 +155,7 @@ pub async fn collect_series_batch(entries: &[(String, i64, bool)], env: &ApiEnv)
     let raw = serde_json::to_vec(&payload)
         .map_err(|e| AppError::Media(format!("构造批量收藏请求失败: {e}")))?;
     let bytes =
-        crate::client::api_call_reading(LQ_API_ORIGIN, BOOKSHELF_UPDATE_PATH, Some(raw), &[], env)
+        crate::client::api_post_reading_once(LQ_API_ORIGIN, BOOKSHELF_UPDATE_PATH, raw, env)
             .await?;
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|e| AppError::Media(format!("解析批量收藏响应失败: {e}")))?;

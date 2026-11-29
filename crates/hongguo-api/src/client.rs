@@ -345,6 +345,38 @@ pub async fn api_call_reading(
     biz_query: &[(String, String)],
     env: &ApiEnv,
 ) -> AppResult<Vec<u8>> {
+    let (headers, body) = reading_payload(body)?;
+    api_call_full_with_headers(origin, pathname, body, biz_query, &headers, env).await
+}
+
+/// Use when the caller verifies an ambiguous result with a read, rather than replaying a write.
+pub(crate) async fn api_post_reading_once(
+    origin: &str,
+    pathname: &str,
+    body: Vec<u8>,
+    env: &ApiEnv,
+) -> AppResult<Vec<u8>> {
+    let (headers, body) = reading_payload(Some(body))?;
+    let client = build_client(&env.proxy)?;
+    let response = send_once(
+        &client,
+        origin,
+        pathname,
+        body.as_deref(),
+        &[],
+        &headers,
+        env,
+    )
+    .await?;
+    if response.bytes.is_empty() {
+        return Err(AppError::EmptyResponse(format!("{origin}{pathname}")));
+    }
+    Ok(response.bytes)
+}
+
+type ReadingPayload = (Vec<(String, String)>, Option<Vec<u8>>);
+
+fn reading_payload(body: Option<Vec<u8>>) -> AppResult<ReadingPayload> {
     let mut headers = reading_headers();
     let body = match body {
         Some(raw) if !raw.is_empty() => {
@@ -353,7 +385,7 @@ pub async fn api_call_reading(
         }
         other => other,
     };
-    api_call_full_with_headers(origin, pathname, body, biz_query, &headers, env).await
+    Ok((headers, body))
 }
 
 /// body 原样（multipart 上传），签名仍按原始 body 算摘要。

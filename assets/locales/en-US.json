@@ -618,6 +618,8 @@
     "signer": "The request could not be prepared. Please try again.",
     "playbackMaterials": "The online playback components could not be verified. Update the app and try again.",
     "reservationVerification": "Could not verify whether the reservation was canceled. Refresh the list before trying again.",
+    "collectionVerification": "Could not verify whether the favorite was removed. Refresh the favorites list first.",
+    "collectionStillListed": "This favorite is still listed. Removal was not confirmed.",
     "reservationStillListed": "The reservation is still listed. Cancellation was not confirmed.",
     "storeCorrupt": "Local records could not be read. Restart the app and try again.",
     "io": "A file could not be read or written. Check your free disk space.",
@@ -645,7 +647,8 @@
     "deleting": "Deleting…",
     "confirmBody": "{count} items will be deleted. This cannot be undone.",
     "done": "Deleted {count} items",
-    "partialFail": "Some deletions failed: {error}"
+    "partialFail": "Some deletions failed: {error}",
+    "unconfirmed": "Confirmed removal of {confirmed}/{requested} items. {unconfirmed} unverified, {failed} not removed. {error}"
   },
   "common": {
     "copied": "Copied",
