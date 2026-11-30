@@ -9,6 +9,7 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 mod exit;
 mod grouped;
+pub(crate) use grouped::download_header;
 pub(crate) use grouped::header as section_header;
 mod mobile_catalog;
 mod mobile_menu;

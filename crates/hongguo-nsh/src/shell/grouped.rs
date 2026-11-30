@@ -2,6 +2,13 @@ use super::{Navigation, Route};
 use crate::{i18n::tr, ui};
 use nsh_core::prelude::*;
 
+const DOWNLOAD_TABS: [(&str, Route); 4] = [
+    ("nav.tasks.title", Route::Tasks),
+    ("localVideo.title", Route::LocalVideos),
+    ("nav.merge.title", Route::Merge),
+    ("nav.storage.title", Route::Storage),
+];
+
 pub(super) fn primary(route: Route) -> Route {
     match route {
         Route::Rank | Route::New => Route::Browse,
@@ -36,16 +43,6 @@ pub(crate) fn header(nav: Navigation) -> View {
                 ("nav.browse.title", Route::Browse),
                 ("nav.rank.title", Route::Rank),
                 ("nav.new.title", Route::New),
-            ],
-        ),
-        group(
-            nav,
-            Route::Tasks,
-            vec![
-                ("nav.tasks.title", Route::Tasks),
-                ("localVideo.title", Route::LocalVideos),
-                ("nav.merge.title", Route::Merge),
-                ("nav.storage.title", Route::Storage),
             ],
         ),
     ]);
@@ -111,6 +108,29 @@ pub(crate) fn header(nav: Navigation) -> View {
             },
         ))
         .child(tabs)
+        .child(when(
+            move || {
+                current().is_some_and(|route| {
+                    route != Route::LocalVideos && primary(route) == Route::Tasks
+                })
+            },
+            move || download_header(nav, None),
+        ))
+}
+
+pub(crate) fn download_header(nav: Navigation, action: Option<nsh_base::ButtonElement>) -> View {
+    let tabs = tab_row(nav, &DOWNLOAD_TABS);
+    if let Some(action) = action {
+        view()
+            .flex_row()
+            .flex_shrink_0()
+            .min_w_0()
+            .items_center()
+            .child(tabs.flex_1().min_w_0())
+            .child(view().flex_shrink_0().pl_2().pr_6().child(action))
+    } else {
+        view().flex_shrink_0().child(tabs)
+    }
 }
 
 fn group(nav: Navigation, section: Route, tabs: Vec<(&'static str, Route)>) -> View {
@@ -120,31 +140,33 @@ fn group(nav: Navigation, section: Route, tabs: Vec<(&'static str, Route)>) -> V
                 .with(|routes| routes.last().cloned())
                 .is_some_and(|route| primary(route) == section)
         },
-        move || {
-            scroll().horizontal().flex_shrink_0().child(
-                view()
-                    .flex_row()
-                    .gap_1()
-                    .px_4()
-                    .py_2()
-                    .style_when(move || !is_desktop(), |style| style.py_0())
-                    .children(
-                        tabs.iter()
-                            .filter(|(_, route)| is_desktop() || *route != Route::LocalVideos)
-                            .map(|(label, route)| {
-                                let label = *label;
-                                let selected = route.clone();
-                                let destination = route.clone();
-                                let active = computed(move || {
-                                    nav.routes().with(|routes| routes.last() == Some(&selected))
-                                });
-                                ui::navigation_tab(move || tr(label), active)
-                                    .min_h(move || px(if is_desktop() { 36.0 } else { 48.0 }))
-                                    .on_press(move || nav.push(destination.clone()))
-                            })
-                            .collect::<Vec<_>>(),
-                    ),
-            )
-        },
+        move || tab_row(nav, &tabs),
     ))
+}
+
+fn tab_row(nav: Navigation, tabs: &[(&'static str, Route)]) -> Scroll {
+    scroll().horizontal().flex_shrink_0().child(
+        view()
+            .flex_row()
+            .gap_1()
+            .px_4()
+            .py_2()
+            .style_when(move || !is_desktop(), |style| style.py_0())
+            .children(
+                tabs.iter()
+                    .filter(|(_, route)| is_desktop() || *route != Route::LocalVideos)
+                    .map(|(label, route)| {
+                        let label = *label;
+                        let selected = route.clone();
+                        let destination = route.clone();
+                        let active = computed(move || {
+                            nav.routes().with(|routes| routes.last() == Some(&selected))
+                        });
+                        ui::navigation_tab(move || tr(label), active)
+                            .min_h(move || px(if is_desktop() { 36.0 } else { 48.0 }))
+                            .on_press(move || nav.push(destination.clone()))
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+    )
 }

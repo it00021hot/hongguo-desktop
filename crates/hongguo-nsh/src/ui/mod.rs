@@ -5,7 +5,7 @@ pub(crate) mod controls;
 mod copy;
 mod filter_pill;
 pub(crate) use copy::copy_button;
-pub(crate) use filter_pill::{filter_pill, filter_toggle};
+pub(crate) use filter_pill::{compact_pill_action, filter_pill, filter_toggle};
 pub(crate) mod loading;
 pub(crate) mod palette;
 pub(crate) use batch::{batch_bar, batch_delete, batch_select};

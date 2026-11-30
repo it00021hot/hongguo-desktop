@@ -8,34 +8,71 @@ use nsh_core::{
 use super::{controls, motion, palette};
 
 pub(crate) fn filter_pill(label: impl IntoReactive<SharedString>) -> nsh_base::ButtonElement {
-    pill(nsh_base::button())
+    pill(nsh_base::button(), false)
         .selected_style(selected)
         .child(text(label).text_sm().line_height(px(20.0)))
 }
 
 pub(crate) fn filter_toggle(label: impl IntoReactive<SharedString>) -> nsh_base::ToggleElement {
-    pill(nsh_base::toggle())
+    pill(nsh_base::toggle(), false)
         .pressed_style(selected)
         .child(text(label).text_sm().line_height(px(20.0)))
 }
 
-fn pill<T: Styled + ComponentBuilder>(element: T) -> T {
+pub(crate) fn compact_pill_action(
+    label: impl IntoReactive<SharedString>,
+) -> nsh_base::ButtonElement {
+    let label = label.into_reactive();
+    let name = label.clone();
+    pill(nsh_base::button(), true)
+        .accessibility_label(move || name.get())
+        .child(text(label).text_xs().line_height(px(16.0)))
+}
+
+fn pill<T: Styled + ComponentBuilder>(element: T, compact_action: bool) -> T {
+    let height = move || {
+        if compact_action {
+            px(controls::COMPACT_CONTROL_HEIGHT)
+        } else {
+            controls::control_height()
+        }
+    };
     element
-        .min_h(controls::control_height)
-        .h(controls::control_height)
+        .min_h(height)
+        .h(height)
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .px_4()
+        .px(px(if compact_action { 12.0 } else { 16.0 }))
         .py_1p5()
         .rounded_full()
-        .bg(move || theme().muted)
-        .text_color(move || theme().muted_foreground)
-        .font_weight(FontWeight::NORMAL)
-        .hover(|style| {
-            palette::highlighted(style)
-                .selected(selected)
-                .aria_pressed(selected)
+        .bg(move || {
+            if compact_action {
+                palette::selection_background()
+            } else {
+                theme().muted
+            }
+        })
+        .text_color(move || {
+            if compact_action {
+                palette::selection_foreground()
+            } else {
+                theme().muted_foreground
+            }
+        })
+        .font_weight(if compact_action {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .hover(move |style| {
+            if compact_action {
+                style.opacity(0.9)
+            } else {
+                palette::highlighted(style)
+                    .selected(selected)
+                    .aria_pressed(selected)
+            }
         })
         .active(|style| {
             style.opacity(0.8).scale(move || {

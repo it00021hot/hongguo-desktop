@@ -24,46 +24,45 @@ pub(in crate::features) fn page(session: SessionHandle, nav: Navigation) -> View
     let selected = signal(None::<(u64, local_video::Playlist)>);
     let picking = signal(false);
     let notice = signal(SharedString::default());
-    crate::shell::content(nav, move || tr("localVideo.title")).child(
-        view()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .p_6()
-            .gap_4()
-            .style_when(
-                move || crate::shell::local_video_immersive(nav),
-                |style| style.p_0().gap_0(),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .justify_end()
-                    .style_when(
-                        move || crate::shell::local_video_immersive(nav),
-                        |style| style.hidden(),
-                    )
-                    .child(
-                        ui::button(move || tr("localVideo.open"), ui::ButtonVariant::Primary)
+    crate::shell::content(nav, move || tr("localVideo.title"))
+        .child(when(
+            move || !crate::shell::local_video_immersive(nav),
+            move || {
+                crate::shell::download_header(
+                    nav,
+                    Some(
+                        ui::compact_pill_action(move || tr("localVideo.open"))
                             .disabled(picking)
                             .on_press(move || choose(session, nav, picking, selected, notice)),
                     ),
-            )
-            .child(view().flex_1().min_h_0().child(dynamic(move || {
-                let Some((_, playlist)) = selected.get() else {
-                    return view()
+                )
+            },
+        ))
+        .child(
+            view()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .p_6()
+                .style_when(
+                    move || crate::shell::local_video_immersive(nav),
+                    |style| style.p_0(),
+                )
+                .child(view().flex_1().min_h_0().child(dynamic(move || {
+                    let Some((_, playlist)) = selected.get() else {
+                        return view()
+                            .flex_1()
+                            .items_center()
+                            .justify_center()
+                            .child(ui::status(move || tr("localVideo.empty")));
+                    };
+                    view()
                         .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .child(ui::status(move || tr("localVideo.empty")));
-                };
-                view()
-                    .flex_1()
-                    .min_h_0()
-                    .child(player::local(session, nav, playlist))
-            })))
-            .child(ui::transient_notice(notice)),
-    )
+                        .min_h_0()
+                        .child(player::local(session, nav, playlist))
+                })))
+                .child(ui::transient_notice(notice)),
+        )
 }
 
 fn choose(
