@@ -5,8 +5,11 @@
 mod audio;
 mod fragment;
 mod hvcc;
+mod segment;
 mod timing;
 mod track;
+
+pub use segment::flatten_segment_window;
 
 use std::io::Write;
 use std::path::Path;

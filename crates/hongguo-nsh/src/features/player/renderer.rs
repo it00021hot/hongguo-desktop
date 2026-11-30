@@ -154,6 +154,7 @@ fn mount_native(
 ) -> View {
     state.control.pixel.set(false);
     let media = direct.and(state.native_path).unwrap_or(state.url);
+    let owner = Owner::current();
     let opened = stored(false);
     let local_started = state.local_started;
     view().flex_1().child(
@@ -193,13 +194,24 @@ fn mount_native(
                 }
             })
             .on_load(move |info: &VideoInfo| {
+                if !owner.is_live() {
+                    return;
+                }
                 opened.replace(true);
                 (callbacks.get().load)(info);
             })
-            .on_progress(move |info: &VideoProgress| (callbacks.get().progress)(info))
-            .on_buffer(move |buffering: &bool| (callbacks.get().buffer)(buffering))
+            .on_progress(move |info: &VideoProgress| {
+                if owner.is_live() {
+                    (callbacks.get().progress)(info);
+                }
+            })
+            .on_buffer(move |buffering: &bool| {
+                if owner.is_live() {
+                    (callbacks.get().buffer)(buffering);
+                }
+            })
             .on_error(move |error: &str| {
-                if frame_url.get_untracked().is_some() {
+                if !owner.is_live() || frame_url.get_untracked().is_some() {
                     return;
                 }
                 if let Some(direct) = direct.filter(|_| !opened.get()) {
@@ -220,7 +232,11 @@ fn mount_native(
                     (callbacks.get().error)(error);
                 }
             })
-            .on_end(move || (callbacks.get().end)()),
+            .on_end(move || {
+                if owner.is_live() {
+                    (callbacks.get().end)();
+                }
+            }),
     )
 }
 

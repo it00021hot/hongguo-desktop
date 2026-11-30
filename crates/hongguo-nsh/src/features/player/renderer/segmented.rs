@@ -9,6 +9,10 @@ use crate::{bootstrap::Session, bridge, media::MediaLease};
 
 const PREFETCH_AHEAD_SECONDS: f64 = 6.0;
 const SWITCH_EPSILON_SECONDS: f64 = 0.015;
+const END_PROGRESS_REPORT_WINDOW: f64 = 2.0;
+const WARMUP_MEDIA_SECONDS: f64 = 1.5;
+const INITIAL_STARTUP_LEAD_SECONDS: f64 = 0.06;
+const MAX_STARTUP_LEAD_SECONDS: f64 = 0.3;
 
 #[path = "segment_queue.rs"]
 mod queue;
@@ -25,7 +29,9 @@ struct Window {
     lease: Arc<MediaLease>,
     origin: f64,
     target: f64,
+    start: f64,
     next_at: Option<f64>,
+    playable_end: f64,
 }
 
 impl PartialEq for Window {
@@ -47,7 +53,7 @@ impl Segmented {
         } else {
             0.0
         };
-        let initial = load(&session, &episode, target).await?;
+        let initial = load(&session, &episode, target, false).await?;
         Ok(Self {
             session,
             episode,
@@ -64,8 +70,22 @@ impl Segmented {
     }
 }
 
-async fn load(session: &Session, episode: &SegmentedEpisode, target: f64) -> AppResult<Window> {
-    let window = episode.window(target).await?;
+async fn load(
+    session: &Session,
+    episode: &SegmentedEpisode,
+    target: f64,
+    warm: bool,
+) -> AppResult<Window> {
+    let start = if cfg!(target_os = "windows") && warm {
+        (target - WARMUP_MEDIA_SECONDS).max(0.0)
+    } else {
+        target
+    };
+    let window = if start < target {
+        episode.overlapping_window(target, start).await?
+    } else {
+        episode.window(target).await?
+    };
     let lease = session
         .media
         .segment(window.bytes)
@@ -79,7 +99,9 @@ async fn load(session: &Session, episode: &SegmentedEpisode, target: f64) -> App
         lease: Arc::new(lease),
         origin: window.origin,
         target,
+        start: start.max(window.origin),
         next_at: window.next_at,
+        playable_end: window.playable_end,
     })
 }
 
@@ -89,6 +111,10 @@ struct Windows {
     awaiting: Signal<Option<f64>>,
     prepared: Signal<Option<Window>>,
     prepared_loaded: Stored<Option<String>>,
+    warming: Signal<Option<String>>,
+    active_position: Stored<Option<f64>>,
+    warm_position: Stored<Option<f64>>,
+    startup_lead: Stored<f64>,
     active_reference: Stored<Option<(String, ElementRef)>>,
     generation: Stored<u64>,
     fetching: Stored<Option<f64>>,
@@ -104,6 +130,10 @@ impl Windows {
             awaiting: signal(None),
             prepared: signal(None),
             prepared_loaded: stored(None),
+            warming: signal(None),
+            active_position: stored(None),
+            warm_position: stored(None),
+            startup_lead: stored(INITIAL_STARTUP_LEAD_SECONDS),
             active_reference: stored(None),
             generation: stored(0),
             fetching: stored(None),
@@ -116,9 +146,10 @@ impl Windows {
     fn seek(self, target: f64) {
         let current = self.current.get_untracked();
         let end = current.next_at.unwrap_or(self.episode.get().duration());
-        if target >= current.target && target < end {
-            if self.awaiting.get_untracked().is_some() {
+        if target >= current.origin && target < end {
+            if self.awaiting.get_untracked().is_some() || cfg!(target_os = "windows") {
                 self.cancel();
+                self.prepared.set(None);
             }
             if let Some((_, reference)) = self
                 .active_reference
@@ -130,6 +161,10 @@ impl Windows {
                 self.request(target, true);
             }
         } else {
+            if cfg!(target_os = "windows") {
+                self.cancel();
+                self.prepared.set(None);
+            }
             self.request(target, true);
         }
     }
@@ -155,6 +190,8 @@ impl Windows {
         self.generation.replace(generation);
         self.prepared.set(None);
         self.prepared_loaded.replace(None);
+        self.warming.set(None);
+        self.warm_position.replace(None);
         self.fetching.replace(Some(target));
         if let Some(previous) = self.job.replace(None) {
             previous.cancel();
@@ -162,11 +199,10 @@ impl Windows {
         let episode = self.episode.get();
         let owner = Owner::current();
         let job = spawn(async move {
-            let result =
-                bridge::request(
-                    async move { load(&episode.session, &episode.episode, target).await },
-                )
-                .await;
+            let result = bridge::request(async move {
+                load(&episode.session, &episode.episode, target, !urgent).await
+            })
+            .await;
             if !owner.is_live() || self.generation.get() != generation {
                 return;
             }
@@ -195,6 +231,8 @@ impl Windows {
             self.current.set(window);
             self.prepared.set(None);
             self.prepared_loaded.replace(None);
+            self.warming.set(None);
+            self.warm_position.replace(None);
             self.awaiting.set(None);
         });
     }
@@ -213,6 +251,42 @@ impl Windows {
         }
     }
 
+    fn progress(self, position: f64) {
+        (self.callbacks.get().progress)(&VideoProgress {
+            current_time: position as f32,
+            duration: self.episode.get().duration() as f32,
+        });
+    }
+
+    fn handoff(self, rate: f64) -> bool {
+        let (Some(next), Some(active), Some(incoming)) = (
+            self.prepared.get_untracked(),
+            self.active_position.get(),
+            self.warm_position.get(),
+        ) else {
+            return false;
+        };
+        if active + SWITCH_EPSILON_SECONDS < next.target || incoming < next.target {
+            return false;
+        }
+        log::debug!(
+            "[Segment playback] overlap handoff target={:.3}s outgoing={active:.3}s incoming={incoming:.3}s",
+            next.target
+        );
+        if rate.is_finite() && rate > 0.0 {
+            let phase = (incoming - active) / rate;
+            if phase.abs() < MAX_STARTUP_LEAD_SECONDS {
+                let lead =
+                    (self.startup_lead.get() - phase * 0.5).clamp(0.0, MAX_STARTUP_LEAD_SECONDS);
+                self.startup_lead.replace(lead);
+            }
+        }
+        self.show(next);
+        self.active_position.replace(Some(incoming));
+        self.progress(incoming);
+        true
+    }
+
     fn reject(self, url: &str, error: &str) {
         if self.current.get_untracked().lease.url() == url {
             (self.callbacks.get().error)(error);
@@ -225,6 +299,8 @@ impl Windows {
         {
             self.prepared.set(None);
             self.prepared_loaded.replace(None);
+            self.warming.set(None);
+            self.warm_position.replace(None);
             if self.awaiting.get_untracked() == Some(window.target) {
                 self.awaiting.set(None);
                 (self.callbacks.get().error)(error);
@@ -240,6 +316,8 @@ impl Windows {
         }
         self.awaiting.set(None);
         self.fetching.replace(None);
+        self.warming.set(None);
+        self.warm_position.replace(None);
     }
 }
 
@@ -266,16 +344,18 @@ pub(super) fn mount(state: State, callbacks: Callbacks, episode: Segmented) -> V
         },
         |window| window.lease.url().to_owned(),
         move |mounted, _| {
+            let owner = Owner::current();
             let mut state = state.get();
             let window = mounted.get_untracked();
             let origin = window.origin;
-            let target = window.target;
+            let start = window.start;
             let next_at = window.next_at;
+            let playable_end = window.playable_end;
             let reference = element_ref();
             state.control.reference = reference;
             let ready = signal(false);
-            let prefetched = stored(false);
-            let first_progress = stored(true);
+            let prefetched = stored(None::<u64>);
+            let last_position = stored(None::<f64>);
             let key = stored(window.lease.url().to_owned());
             let is_current = move || windows.current.get_untracked().lease.url() == key.get();
             let active = computed(move || windows.current.get().lease.url() == key.get());
@@ -290,8 +370,19 @@ pub(super) fn mount(state: State, callbacks: Callbacks, episode: Segmented) -> V
             state.segmented = None;
             state.codec_extension = None;
             let pause = state.paused;
+            let progress_interval = state.interval;
+            let rate = state.rate;
+            if cfg!(target_os = "windows") {
+                state.interval = computed(move || progress_interval.get().min(24.0));
+            }
             state.paused = computed(move || {
-                !active.get() || pause.get() || !ready.get() || windows.awaiting.get().is_some()
+                pause.get()
+                    || !ready.get()
+                    || if active.get() {
+                        windows.awaiting.get().is_some()
+                    } else {
+                        windows.warming.get().as_deref() != Some(key.get().as_str())
+                    }
             });
             let muted = state.muted;
             state.muted = computed(move || !active.get() || muted.get() || !ready.get());
@@ -303,62 +394,124 @@ pub(super) fn mount(state: State, callbacks: Callbacks, episode: Segmented) -> V
                     state,
                     stored(Rc::new(Callbacks {
                         load: Box::new(move |info| {
-                            if target - origin > SWITCH_EPSILON_SECONDS {
-                                reference.seek((target - origin).max(0.0));
+                            if !owner.is_live() {
+                                return;
+                            }
+                            if start - origin > SWITCH_EPSILON_SECONDS {
+                                reference.seek((start - origin).max(0.0));
                             }
                             ready.set(true);
-                            if !is_current() {
-                                windows.ready(&key.get());
-                            } else if !outer_loaded.replace(true) {
+                            if is_current() && !outer_loaded.replace(true) {
                                 (windows.callbacks.get().load)(&VideoInfo {
                                     duration: duration as f32,
                                     size: info.size,
                                 });
+                            } else if !is_current() {
+                                windows.ready(&key.get());
                             }
                         }),
                         progress: Box::new(move |progress| {
-                            if !is_current()
-                                || !ready.get_untracked()
-                                || windows.awaiting.get_untracked().is_some()
-                            {
+                            if !owner.is_live() || !ready.get_untracked() {
                                 return;
                             }
                             let position =
                                 (origin + f64::from(progress.current_time)).min(duration);
                             // The startup seek can emit a stale native zero event.
-                            if first_progress.get() && position + 0.08 < target && target > origin {
+                            if last_position.get().is_none() && position + 0.08 < start && start > origin {
                                 return;
                             }
-                            first_progress.replace(false);
+                            last_position.replace(Some(position));
+                            if !is_current() {
+                                if windows.warming.get_untracked().as_deref() == Some(key.get().as_str()) {
+                                    windows.warm_position.replace(Some(position));
+                                    if !pause.get_untracked() {
+                                        let _ = windows.handoff(f64::from(rate.get_untracked()));
+                                    }
+                                }
+                                return;
+                            }
+                            if windows.awaiting.get_untracked().is_some() {
+                                return;
+                            }
                             if let Some(next) = next_at {
                                 let left = next - position;
-                                if left <= SWITCH_EPSILON_SECONDS {
+                                if !cfg!(target_os = "windows") && left <= SWITCH_EPSILON_SECONDS && !pause.get_untracked() {
                                     windows.request(next, true);
                                     return;
                                 }
-                                if left <= PREFETCH_AHEAD_SECONDS && !prefetched.replace(true) {
+                                if left <= PREFETCH_AHEAD_SECONDS
+                                    && prefetched.get() != Some(windows.generation.get())
+                                {
                                     windows.request(next, false);
+                                    prefetched.replace(Some(windows.generation.get()));
+                                }
+                                if cfg!(target_os = "windows") && !pause.get_untracked() {
+                                    windows.active_position.replace(Some(position));
+                                    if let Some(prepared) = windows.prepared.get_untracked()
+                                        && prepared.start < prepared.target
+                                        && position >= prepared.start
+                                            - windows.startup_lead.get() * f64::from(rate.get_untracked())
+                                        && windows.prepared_loaded.get().as_deref() == Some(prepared.lease.url())
+                                        && windows.warming.get_untracked().is_none()
+                                    {
+                                        windows.warming.set(Some(prepared.lease.url().to_owned()));
+                                    }
+                                    // The promotion can dispose this outgoing layer immediately.
+                                    if windows.handoff(f64::from(rate.get_untracked())) {
+                                        return;
+                                    }
                                 }
                             }
-                            (windows.callbacks.get().progress)(&VideoProgress {
-                                current_time: position as f32,
-                                duration: duration as f32,
-                            });
+                            windows.progress(position);
                         }),
                         buffer: Box::new(move |buffering| {
-                            if is_current() && windows.awaiting.get_untracked().is_none() {
+                            if owner.is_live() && is_current() && windows.awaiting.get_untracked().is_none() {
                                 (windows.callbacks.get().buffer)(buffering);
                             }
                         }),
                         error: Box::new(move |error| {
-                            windows.reject(&key.get(), error);
+                            if owner.is_live() {
+                                windows.reject(&key.get(), error);
+                            }
                         }),
                         end: Box::new(move || {
-                            if !is_current() || windows.awaiting.get_untracked().is_some() {
+                            if !owner.is_live() || !is_current() || windows.awaiting.get_untracked().is_some() {
+                                return;
+                            }
+                            let expected_end = playable_end;
+                            let tolerance = f64::from(progress_interval.get_untracked())
+                                * f64::from(rate.get_untracked())
+                                / 1000.0
+                                * END_PROGRESS_REPORT_WINDOW;
+                            if last_position.get().is_none_or(|position| {
+                                expected_end - position > tolerance
+                            }) {
+                                log::warn!(
+                                    "[Segment playback] early end origin={origin:.3}s last={:?} expected={expected_end:.3}s",
+                                    last_position.get()
+                                );
+                                windows.reject(&key.get(), &crate::i18n::tr("nsh.playbackFailed"));
                                 return;
                             }
                             if let Some(next) = next_at {
-                                windows.request(next, true);
+                                if cfg!(target_os = "windows")
+                                    && windows.warm_position.get().is_some_and(|position| position >= next)
+                                {
+                                    windows.active_position.replace(Some(playable_end));
+                                    let _ = windows.handoff(f64::from(rate.get_untracked()));
+                                    return;
+                                }
+                                if cfg!(target_os = "windows") {
+                                    windows.cancel();
+                                    windows.prepared.set(None);
+                                    if playable_end >= duration {
+                                        (windows.callbacks.get().end)();
+                                    } else {
+                                        windows.request(playable_end, true);
+                                    }
+                                } else {
+                                    windows.request(next, true);
+                                }
                             } else {
                                 (windows.callbacks.get().end)();
                             }

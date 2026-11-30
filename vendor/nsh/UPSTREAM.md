@@ -33,6 +33,11 @@ and the `output::{format, check_device, configure_swap_chain}` hooks in `gfx.rs`
 upstream 0.7.0 dropped those surfaces. Remove this bridge when
 upstream provides equivalent native-video color management.
 
+Windows native Video emits the actual Media Engine position for the initial
+paused frame and asynchronous paused seek completion. Without this one-shot
+progress event, an embedding player cannot distinguish a completed paused
+seek from one that is still buffering. Remove when upstream reports it.
+
 Windows image views also convert premultiplied SDR BGRA8 to linear FP16
 on scRGB output via `output::sdr_bitmap`. Their bitmap cache tracks the device,
 mode and SDR white level, and charges the larger GPU format when first used.

@@ -119,6 +119,9 @@ pub(crate) struct VideoItem {
     want_frame: Cell<Option<f64>>,
     /// When `onProgress` was last sent.
     progress_at: Cell<f64>,
+    /// Initial frame, or the latest paused seek, still needs a position report.
+    report_paused_position: Cell<bool>,
+    seek_target: Cell<Option<f64>>,
     /// The scrubber is being dragged.
     scrubbing: Cell<bool>,
 }
@@ -160,6 +163,8 @@ impl VideoItem {
             pumping: Cell::new(false),
             want_frame: Cell::new(None),
             progress_at: Cell::new(f64::NEG_INFINITY),
+            report_paused_position: Cell::new(true),
+            seek_target: Cell::new(None),
             scrubbing: Cell::new(false),
         })
     }
@@ -273,13 +278,23 @@ impl VideoItem {
         self.natural.set((0, 0));
         self.want_frame.set(None);
         self.progress_at.set(f64::NEG_INFINITY);
+        self.report_paused_position.set(true);
+        self.seek_target.set(None);
     }
 
     pub(crate) fn seek(self: &Rc<Self>, seconds: f64) {
         let engine = self.engine.borrow().clone();
         if let Some(engine) = engine {
             // SAFETY: a call on a live engine.
-            let _ = unsafe { engine.SetCurrentTime(seconds.max(0.0)) };
+            let seconds = seconds.max(0.0);
+            if unsafe { engine.SetCurrentTime(seconds) }.is_ok() {
+                self.seek_target.set(Some(seconds));
+                self.report_paused_position.set(true);
+                if let Some(surface) = self.surface() {
+                    self.want_frame.set(Some(surface.clock() + FRAME_WAIT));
+                    self.pump(&surface);
+                }
+            }
         }
     }
 
@@ -347,8 +362,17 @@ impl VideoItem {
                     self.set_buffering(true);
                 }
             }
-            MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY | MF_MEDIA_ENGINE_EVENT_SEEKED => {
+            MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY => {
                 self.want_frame.set(Some(surface.clock() + FRAME_WAIT));
+                self.pump(surface);
+            }
+            MF_MEDIA_ENGINE_EVENT_SEEKED => {
+                self.want_frame.set(Some(surface.clock() + FRAME_WAIT));
+                // SAFETY: the callback is for the current engine serial. Ignore a seek
+                // notification while a newer seek is still active.
+                if unsafe { engine.IsPaused().as_bool() && !engine.IsSeeking().as_bool() } {
+                    self.emit_paused_position(&engine);
+                }
                 self.pump(surface);
             }
             MF_MEDIA_ENGINE_EVENT_PAUSE => surface.invalidate(),
@@ -409,14 +433,31 @@ impl VideoItem {
         let fresh = unsafe {
             (Interface::vtable(&engine).OnVideoStreamTick)(engine.as_raw(), &mut pts) == S_OK
         };
-        if fresh && self.transfer(&engine) {
-            self.want_frame.set(None);
+        let transferred = fresh && self.transfer(&engine);
+        if transferred {
             surface.invalidate();
         }
         // SAFETY: calls on a live engine.
-        let (paused, ended) = unsafe { (engine.IsPaused().as_bool(), engine.IsEnded().as_bool()) };
+        let (paused, ended, seeking) = unsafe {
+            (
+                engine.IsPaused().as_bool(),
+                engine.IsEnded().as_bool(),
+                engine.IsSeeking().as_bool(),
+            )
+        };
         let playing = !paused && !ended;
-        if playing && self.status.loaded.get() {
+        if paused && !ended && !seeking {
+            // A hidden or paused layer may already have a decoded position
+            // without a new transfer on this particular compositor tick.
+            // SAFETY: calls on the current engine.
+            if unsafe { engine.GetReadyState() >= 2 } {
+                self.emit_paused_position(&engine);
+            }
+        }
+        if transferred && !self.report_paused_position.get() {
+            self.want_frame.set(None);
+        }
+        if playing && !seeking && self.status.loaded.get() {
             let interval = self
                 .props
                 .borrow()
@@ -424,6 +465,8 @@ impl VideoItem {
                 .map_or(0.25, |p| (p.progress_interval_ms.max(16.0) / 1000.0) as f64);
             if now - self.progress_at.get() >= interval {
                 self.progress_at.set(now);
+                self.report_paused_position.set(false);
+                self.seek_target.set(None);
                 // SAFETY: as above.
                 let (time, duration) = unsafe { (engine.GetCurrentTime(), engine.GetDuration()) };
                 self.emitter
@@ -435,6 +478,27 @@ impl VideoItem {
             }
         }
         playing || self.want_frame.get().is_some_and(|until| now < until)
+    }
+
+    fn emit_paused_position(&self, engine: &IMFMediaEngine) {
+        if self.status.loaded.get() && self.report_paused_position.get() {
+            // SAFETY: calls on the current engine, owned by this UI thread.
+            let (time, duration) = unsafe { (engine.GetCurrentTime(), engine.GetDuration()) };
+            if time.is_finite()
+                && time >= 0.0
+                && duration.is_finite()
+                && duration > 0.0
+                && self
+                    .seek_target
+                    .get()
+                    .is_none_or(|target| (target - time).abs() <= 0.125)
+            {
+                self.report_paused_position.set(false);
+                self.seek_target.set(None);
+                self.emitter
+                    .emit(EventKind::Progress, || progress_payload(time, duration));
+            }
+        }
     }
 
     /// Copies the engine's current frame into the texture (made again for

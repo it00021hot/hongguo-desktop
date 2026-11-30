@@ -12,7 +12,7 @@ use hongguo_api::stream_pick::SegmentTrack;
 use hongguo_common::{AppError, AppResult};
 use hongguo_video::fragmented::{
     SegmentIndex, SegmentReference, align_initialization, fragment_decode_time,
-    merge_initialization, normalize_fragment, rebase_decode_time, trim_constant_duration_tail,
+    merge_initialization, normalize_fragment, rebase_decode_time, trim_audio_tail,
 };
 
 use crate::app_state::AppState;
@@ -36,6 +36,7 @@ pub struct PlaybackWindow {
     pub bytes: Arc<[u8]>,
     pub origin: f64,
     pub next_at: Option<f64>,
+    pub playable_end: f64,
 }
 
 struct Track {
@@ -111,10 +112,20 @@ impl SegmentedEpisode {
     }
 
     pub async fn window(&self, target: f64) -> AppResult<PlaybackWindow> {
-        if !target.is_finite() || target < 0.0 || target >= self.duration {
+        self.overlapping_window(target, target).await
+    }
+
+    /// Separates the logical handoff from the decoder's preroll start.
+    pub async fn overlapping_window(&self, target: f64, start: f64) -> AppResult<PlaybackWindow> {
+        if !start.is_finite()
+            || !target.is_finite()
+            || start < 0.0
+            || start > target
+            || target >= self.duration
+        {
             return Err(invalid("分轨播放位置不在时长内"));
         }
-        let (chunks, next_at) = self.plan(target);
+        let (chunks, next_at, playable_end) = self.plan(target, start);
         let size: u64 = chunks.iter().map(|chunk| chunk.range.len_u64()).sum();
         if size > MAX_WINDOW_BYTES {
             return Err(invalid("分轨窗口超出大小预算"));
@@ -137,21 +148,20 @@ impl SegmentedEpisode {
         let origin =
             (video_start as f64 / self.video.scale()).max(audio_start as f64 / self.audio.scale());
         let mut initialization = self.initialization.clone();
-        let duration = next_at.unwrap_or(self.duration) - origin;
+        let duration = playable_end - origin;
         if duration <= 0.0 {
             return Err(invalid("分轨窗口时长无效"));
         }
+        let movie_duration = (duration * f64::from(self.movie_scale)).round() as u64;
         align_initialization(
             &mut initialization,
             ((origin * self.video.scale()).round() as u64).saturating_sub(video_start),
             ((origin * self.audio.scale()).round() as u64).saturating_sub(audio_start),
-            (duration * f64::from(self.movie_scale)).round() as u64,
+            movie_duration,
         )?;
         let mut output = Vec::with_capacity(self.initialization.len() + size as usize);
         output.extend_from_slice(&initialization);
-        let audio_end = (self.audio_decode_end(next_at.unwrap_or(self.duration))
-            * self.audio.scale())
-        .round() as u64;
+        let audio_end = (self.audio_decode_end(playable_end) * self.audio.scale()).round() as u64;
         let mut sequence = 1;
         for mut part in loaded {
             let is_video = Arc::ptr_eq(&part.source, &self.video.source);
@@ -161,30 +171,43 @@ impl SegmentedEpisode {
             let local_origin = if is_video { video_start } else { audio_start };
             normalize_fragment(&mut part.bytes, sequence, part.source.key.as_ref())?;
             if !is_video {
-                trim_constant_duration_tail(&mut part.bytes, audio_end)?;
+                trim_audio_tail(&mut part.bytes, audio_end)?;
             }
             rebase_decode_time(&mut part.bytes, local_origin)?;
             output.extend(part.bytes);
             sequence += 1;
         }
+        let bytes = output.into();
+        #[cfg(target_os = "windows")]
+        let bytes = hongguo_media::mux::flatten_segment_window(bytes, movie_duration)?;
         Ok(PlaybackWindow {
-            bytes: output.into(),
+            bytes,
             origin,
             next_at,
+            playable_end,
         })
     }
 
-    fn plan(&self, target: f64) -> (Vec<Chunk>, Option<f64>) {
+    fn plan(&self, target: f64, start: f64) -> (Vec<Chunk>, Option<f64>, f64) {
         let video = &self.video.index.references;
         let start = video
-            .partition_point(|reference| self.video.start(reference) <= target)
+            .partition_point(|reference| self.video.start(reference) <= start)
             .saturating_sub(1);
         let stop = video
             .partition_point(|reference| self.video.start(reference) < target + MIN_WINDOW_SECONDS)
             .max(start + 1);
         let begin = self.video.start(&video[start]);
         let next_at = video.get(stop).map(|reference| self.video.start(reference));
-        let end = next_at.unwrap_or(self.duration);
+        // The outgoing Media Engine keeps playing until the incoming engine
+        // reports real playback, not just metadata. Keep one common GOP.
+        let stop = if cfg!(target_os = "windows") {
+            (stop + 1).min(video.len())
+        } else {
+            stop
+        };
+        let end = video
+            .get(stop)
+            .map_or(self.duration, |reference| self.video.start(reference));
         let audio = &self.audio.index.references;
         let audio_start = audio.partition_point(|reference| self.audio.finish(reference) <= begin);
         let audio_end = audio
@@ -200,7 +223,7 @@ impl SegmentedEpisode {
                 range: segment.bytes.clone(),
             }))
             .collect();
-        (chunks, next_at)
+        (chunks, next_at, end)
     }
 
     fn audio_decode_end(&self, movie_end: f64) -> f64 {

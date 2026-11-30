@@ -88,7 +88,7 @@ pub fn rebase_decode_time(bytes: &mut [u8], origin: u64) -> AppResult<()> {
     Ok(())
 }
 
-pub fn trim_constant_duration_tail(bytes: &mut [u8], media_end: u64) -> AppResult<()> {
+pub fn trim_audio_tail(bytes: &mut [u8], media_end: u64) -> AppResult<()> {
     let start = fragment_decode_time(bytes)?;
     let boxes = parse_boxes(bytes, 0, bytes.len());
     let moof = children(bytes, required(&boxes, "moof")?);
@@ -96,22 +96,47 @@ pub fn trim_constant_duration_tail(bytes: &mut [u8], media_end: u64) -> AppResul
     let tfhd = required(&traf, "tfhd")?;
     let trun = required(&traf, "trun")?;
     let header_flags = flags(bytes, tfhd)?;
-    if header_flags & DEFAULT_SAMPLE_DURATION == 0
-        || header_flags & EXPLICIT_BASE_OFFSET != 0
-        || flags(bytes, trun)? & SAMPLE_DURATION != 0
-    {
-        return Err(invalid("音频片段没有固定样本时长"));
-    }
-    let offset = 8 + 4 * usize::from(header_flags & SAMPLE_DESC_INDEX != 0);
-    let duration = u64::from(u32_at(payload(bytes, tfhd), offset)?);
-    if duration == 0 || media_end <= start {
+    let run = payload(bytes, trun);
+    let run_flags = flags(bytes, trun)?;
+    if header_flags & EXPLICIT_BASE_OFFSET != 0 || media_end <= start {
         return Err(invalid("音频尾部没有有效样本"));
     }
-    let original = u32_at(payload(bytes, trun), 4)?;
-    let retained = (media_end - start)
-        .div_ceil(duration)
-        .min(u64::from(original)) as u32;
+    let original = u32_at(run, 4)?;
+    let retained = if run_flags & SAMPLE_DURATION != 0 {
+        let mut at = 8 + 4 * (run_flags & (DATA_OFFSET | FIRST_SAMPLE_FLAGS)).count_ones() as usize;
+        let stride = sample_entry_size(run_flags);
+        let mut decode = start;
+        let mut retained = 0;
+        while retained < original && decode < media_end {
+            let duration = u64::from(u32_at(run, at)?);
+            if duration == 0 {
+                return Err(invalid("音频样本时长无效"));
+            }
+            decode = decode
+                .checked_add(duration)
+                .ok_or_else(|| invalid("音频时间越界"))?;
+            retained += 1;
+            at += stride;
+        }
+        retained
+    } else {
+        if header_flags & DEFAULT_SAMPLE_DURATION == 0 {
+            return Err(invalid("音频片段缺少样本时长"));
+        }
+        let offset = 8 + 4 * usize::from(header_flags & SAMPLE_DESC_INDEX != 0);
+        let duration = u64::from(u32_at(payload(bytes, tfhd), offset)?);
+        if duration == 0 {
+            return Err(invalid("音频样本时长无效"));
+        }
+        (media_end - start)
+            .div_ceil(duration)
+            .min(u64::from(original)) as u32
+    };
     retain_run_samples(bytes, trun, original, retained)
+}
+
+fn sample_entry_size(flags: u32) -> usize {
+    (flags & (SAMPLE_DURATION | SAMPLE_SIZE | SAMPLE_FLAGS | SAMPLE_CTS)).count_ones() as usize * 4
 }
 
 fn retain_run_samples(
@@ -121,9 +146,7 @@ fn retain_run_samples(
     retained: u32,
 ) -> AppResult<()> {
     let run_flags = flags(bytes, trun)?;
-    let stride = (run_flags & (SAMPLE_DURATION | SAMPLE_SIZE | SAMPLE_FLAGS | SAMPLE_CTS))
-        .count_ones() as usize
-        * 4;
+    let stride = sample_entry_size(run_flags);
     let removed = usize::try_from(original - retained)
         .map_err(|_| invalid("音频样本数越界"))?
         .checked_mul(stride)
@@ -307,6 +330,39 @@ fn invalid(message: &str) -> AppError {
 mod tests {
     use super::*;
     use crate::r#box::build_box;
+
+    #[test]
+    fn audio_tail_with_explicit_durations_keeps_samples_starting_before_cut() {
+        let mut run = [
+            (DATA_OFFSET | SAMPLE_DURATION | SAMPLE_SIZE).to_be_bytes(),
+            4u32.to_be_bytes(),
+            0u32.to_be_bytes(),
+        ]
+        .concat();
+        for duration in [1024u32, 1024, 768, 1024] {
+            run.extend_from_slice(&duration.to_be_bytes());
+            run.extend_from_slice(&10u32.to_be_bytes());
+        }
+        let traf = [
+            build_box(
+                b"tfhd",
+                &[BASE_IS_MOOF.to_be_bytes(), 2u32.to_be_bytes()].concat(),
+            ),
+            build_box(
+                b"tfdt",
+                &[0u32.to_be_bytes(), 10_000u32.to_be_bytes()].concat(),
+            ),
+            build_box(b"trun", &run),
+        ]
+        .concat();
+        let mut bytes = build_box(b"moof", &build_box(b"traf", &traf));
+        trim_audio_tail(&mut bytes, 12_048).unwrap();
+        let top = parse_boxes(&bytes, 0, bytes.len());
+        let movie = children(&bytes, &top[0]);
+        let fields = children(&bytes, &movie[0]);
+        let trimmed = required(&fields, "trun").unwrap();
+        assert_eq!(u32_at(payload(&bytes, trimmed), 4).unwrap(), 2);
+    }
 
     #[test]
     fn audio_run_trimming_keeps_a_valid_run_and_preserves_mdat_offset() {
