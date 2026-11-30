@@ -1,5 +1,9 @@
 mod pixel;
+mod segmented;
 use nsh_core::prelude::*;
+pub(super) use segmented::Segmented;
+
+type SeekRouter = Stored<Option<std::rc::Rc<dyn Fn(f64)>>>;
 
 #[derive(Clone, Copy)]
 pub(super) struct Control {
@@ -7,6 +11,7 @@ pub(super) struct Control {
     source: Stored<String>,
     pending: Signal<Option<String>>,
     pixel: Signal<bool>,
+    seek_router: SeekRouter,
 }
 
 impl Control {
@@ -16,10 +21,15 @@ impl Control {
             source: stored(uuid::Uuid::new_v4().to_string()),
             pending: signal(None),
             pixel: signal(false),
+            seek_router: stored(None),
         }
     }
 
     pub fn seek(self, seconds: f64) {
+        if let Some(router) = self.seek_router.get() {
+            router(seconds);
+            return;
+        }
         if !self.pixel.get_untracked() {
             self.reference.seek(seconds);
             return;
@@ -48,6 +58,7 @@ pub(super) const fn pixel_supported() -> bool {
 #[derive(Clone)]
 pub(super) struct State {
     pub url: String,
+    pub segmented: Option<Segmented>,
     pub native_path: Option<String>,
     pub local_started: Option<std::time::Instant>,
     pub frame_source: Option<String>,
@@ -73,6 +84,9 @@ pub(super) struct Callbacks {
 }
 
 pub(super) fn mount(state: State, callbacks: Callbacks) -> View {
+    if let Some(episode) = state.segmented.clone() {
+        return segmented::mount(state, callbacks, episode);
+    }
     let frame_url = signal(state.frame_source.clone());
     let direct = signal(state.native_path.is_some());
     let state = stored(state);

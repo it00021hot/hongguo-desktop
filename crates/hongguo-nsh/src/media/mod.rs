@@ -84,6 +84,19 @@ impl MediaServer {
         self.register(Source::file(path)?)
     }
 
+    pub(crate) fn segment(&self, bytes: Arc<[u8]>) -> Result<MediaLease, String> {
+        let mut lease = self.publish(
+            uuid::Uuid::new_v4().to_string(),
+            Source::memory(bytes.clone()),
+            None,
+        )?;
+        lease.segment_data = Some(hongguo_nsh_video_api::segment_queue::register(
+            lease.url(),
+            &bytes,
+        ));
+        Ok(lease)
+    }
+
     pub(crate) fn online(&self, vid: String, definition: u32) -> Result<MediaLease, String> {
         self.register(Source::online(vid, definition)?)
     }
@@ -120,6 +133,7 @@ impl MediaServer {
             video_short_edge,
             sources: self.routes.sources.clone(),
             frames: Mutex::new(frames),
+            segment_data: None,
         })
     }
 }
@@ -142,6 +156,7 @@ pub(crate) struct MediaLease {
     pub(crate) video_short_edge: Option<u32>,
     sources: Arc<Mutex<HashMap<String, Source>>>,
     frames: Mutex<Option<hongguo_nsh_video_api::frames::FrameRegistration>>,
+    segment_data: Option<hongguo_nsh_video_api::segment_queue::Registration>,
 }
 
 impl MediaLease {

@@ -9,6 +9,8 @@ mod fill;
 mod plain;
 mod prepare;
 mod progress;
+mod segmented;
+pub use segmented::{PlaybackWindow, SegmentedEpisode};
 
 pub use fill::resume_fill;
 pub use plain::fetch_plain_with;

@@ -1951,12 +1951,16 @@ dependencies = [
 name = "hongguo-nsh-video-macos"
 version = "0.9.3"
 dependencies = [
+ "block2",
  "hongguo-nsh-video-api",
  "hongguo-nsh-video-apple",
+ "hongguo-video",
  "log",
  "nsh-platform-macos",
  "objc2",
+ "objc2-foundation",
  "objc2-quartz-core",
+ "serde",
  "serde_json",
 ]
 

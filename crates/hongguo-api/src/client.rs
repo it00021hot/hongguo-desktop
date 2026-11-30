@@ -591,13 +591,33 @@ pub async fn get_video_range(
     start: u64,
     end: u64,
 ) -> AppResult<Vec<u8>> {
+    get_video_range_with_backup(client, url, None, start, end)
+        .await
+        .map(|(bytes, _)| bytes)
+}
+
+pub async fn get_video_range_with_backup(
+    client: &reqwest::Client,
+    url: &str,
+    backup: Option<&str>,
+    start: u64,
+    end: u64,
+) -> AppResult<(Vec<u8>, bool)> {
     let mut last_err = None;
     for attempt in 0..STREAM_RETRY_ATTEMPTS {
         let started = std::time::Instant::now();
-        match get_video_range_once(client, url, start, end).await {
+        let mut used_backup = false;
+        let mut received = get_video_range_once(client, url, start, end).await;
+        if received.is_err()
+            && let Some(backup) = backup
+        {
+            used_backup = true;
+            received = get_video_range_once(client, backup, start, end).await;
+        }
+        match received {
             Ok(bytes) => {
                 crate::resolution_policy::record_transfer(bytes.len(), started.elapsed());
-                return Ok(bytes);
+                return Ok((bytes, used_backup));
             }
             Err(e) => {
                 log::warn!("[CDN] Range {start}-{end} 第 {} 次失败: {e}", attempt + 1);

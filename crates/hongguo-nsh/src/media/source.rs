@@ -23,6 +23,7 @@ pub(super) struct Source {
 
 #[derive(Clone)]
 enum SourceKind {
+    Memory(Arc<[u8]>),
     File {
         file: Arc<Mutex<File>>,
         len: u64,
@@ -36,6 +37,9 @@ enum SourceKind {
 }
 
 impl Source {
+    pub(super) fn memory(bytes: Arc<[u8]>) -> Self {
+        Self::new(SourceKind::Memory(bytes))
+    }
     pub(super) fn prepare(mut self) -> Result<(Self, String), String> {
         let length = self.len().ok_or("media length is unavailable")?;
         let (offset, moov) = hongguo_video::r#box::read_moov_at(length, |offset, count, bytes| {
@@ -131,7 +135,7 @@ impl Source {
     pub(super) fn is_current(&self) -> bool {
         !self.revoked.load(Ordering::Acquire)
             && match &self.kind {
-                SourceKind::File { .. } => true,
+                SourceKind::File { .. } | SourceKind::Memory(_) => true,
                 SourceKind::Online { generation, .. } => {
                     hongguo_stream::cache().is_current_generation(generation)
                 }
@@ -150,6 +154,7 @@ impl Source {
     pub(super) fn len(&self) -> Option<u64> {
         match &self.kind {
             SourceKind::File { len, .. } | SourceKind::Online { len, .. } => Some(*len),
+            SourceKind::Memory(bytes) => Some(bytes.len() as u64),
         }
     }
 
@@ -173,6 +178,15 @@ impl Source {
             return Err("media read cancelled or expired".into());
         }
         let mut bytes = match &self.kind {
+            SourceKind::Memory(bytes) => {
+                let start = usize::try_from(start).ok();
+                let count = usize::try_from(count).ok();
+                start
+                    .zip(count)
+                    .and_then(|(start, count)| bytes.get(start..start.checked_add(count)?))
+                    .map(<[u8]>::to_vec)
+                    .ok_or_else(|| "media range is outside the segment window".to_string())
+            }
             SourceKind::File { file, .. } => {
                 let mut file = file.lock().map_err(|_| "media file lock poisoned")?;
                 if interrupted() {

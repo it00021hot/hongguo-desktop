@@ -3,8 +3,10 @@
 //! 播放使用内置解码约束；下载允许按独立的编码能力选择源文件。
 
 mod model;
+mod segment_base;
 
 pub use model::{DecoderCapability, PlayStream, StreamScore};
+pub use segment_base::{SegmentBase, Track as SegmentTrack};
 
 use std::collections::BTreeSet;
 
@@ -174,17 +176,8 @@ pub use hongguo_common::model::VideoDefinition as Definition;
 /// 列出一集**能播**的清晰度档位，按高到低（同档位多条流只给一项）；播不了的档位
 /// 不进菜单，过滤必须逐集判断。
 pub fn list_definitions(model: &Value, cap: DecoderCapability) -> Vec<Definition> {
-    let Some(list) = model.get("video_list").and_then(Value::as_array) else {
-        return Vec::new();
-    };
     let mut seen: BTreeSet<Definition> = BTreeSet::new();
-    for v in list {
-        if main_url(v).is_none() {
-            continue;
-        }
-        if !is_playable(v, cap) {
-            continue;
-        }
+    for v in video_candidates(model, cap) {
         let score = stream_score(v);
         // def_num 为 0 说明元数据缺失，列出来只会让菜单多一个看不懂的项
         if score.def_num == 0 {
@@ -204,6 +197,55 @@ pub fn list_definitions(model: &Value, cap: DecoderCapability) -> Vec<Definition
     }
 
     seen.into_iter().rev().collect()
+}
+
+pub fn video_candidates(model: &Value, cap: DecoderCapability) -> Vec<&Value> {
+    if let Some(list) = model.get("video_list").and_then(Value::as_array)
+        && !list.is_empty()
+    {
+        return list
+            .iter()
+            .filter(|stream| main_url(stream).is_some() && is_playable(stream, cap))
+            .collect();
+    }
+    if let Some(tracks) = cap
+        .builtin_only
+        .then(|| segment_base::tracks(model))
+        .flatten()
+    {
+        return tracks
+            .video
+            .iter()
+            .filter(|stream| tracks.pairing(stream).is_some())
+            .collect();
+    }
+    Vec::new()
+}
+
+pub fn pick_segment_base(
+    model: &Value,
+    target: Option<u32>,
+    cap: DecoderCapability,
+) -> Option<(u32, SegmentBase, String)> {
+    if !cap.builtin_only {
+        return None;
+    }
+    let tracks = segment_base::tracks(model)?;
+    let best = |target: Option<u32>| {
+        tracks
+            .video
+            .iter()
+            .filter_map(|video| {
+                let score = stream_score(video);
+                if target.is_some_and(|target| score.def_num != target) {
+                    return None;
+                }
+                Some((score, tracks.pairing(video)?, codec_of(video)))
+            })
+            .max_by_key(|(score, _, _)| *score)
+    };
+    let (score, pair, codec) = best(target).or_else(|| best(None))?;
+    Some((score.def_num, pair, codec.to_owned()))
 }
 
 /// 在候选列表里挑最优流。

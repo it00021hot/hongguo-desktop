@@ -151,6 +151,15 @@ pub async fn prepare(
     let automatic_definition = selection.automatic;
     let play = selection.play;
     let want = play.definition;
+    if play.segment_base.is_some() {
+        return Ok(Prepared {
+            url: hongguo_common::media_url::segment_url(vid, want),
+            definition: want,
+            automatic_definition,
+            definitions: play.definitions,
+            codec: play.codec,
+        });
+    }
     if let Some(hit) = prepared(c, vid, want, automatic_definition) {
         if prefetch_bytes.is_none() {
             resume_fill(state, vid, want, progress_key);
@@ -271,6 +280,9 @@ pub async fn prefetch_stream(
     )
     .await?
     .play;
+    if play.segment_base.is_some() {
+        return Ok(());
+    }
     let want = play.definition;
     if c.is_fetching(vid, want) || c.ready(vid, want).is_some() {
         return Ok(());

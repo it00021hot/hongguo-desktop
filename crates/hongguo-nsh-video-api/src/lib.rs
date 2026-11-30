@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod frames;
+pub mod segment_queue;
 
 pub const COMPONENT_NAME: &str = "hongguo.pixel-video";
 pub const EVENT_NAME: &str = "video";

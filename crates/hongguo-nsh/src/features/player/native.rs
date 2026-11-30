@@ -7,6 +7,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(super) struct VideoSource {
     url: String,
+    segmented: Option<super::renderer::Segmented>,
     frame_source: Option<String>,
     resume_at: f64,
     history: Option<hongguo_common::model::LocalHistoryItem>,
@@ -35,6 +36,7 @@ impl VideoSource {
     pub(super) fn from_playback(source: &prepare::Playback) -> Self {
         Self {
             url: source.lease.url().to_owned(),
+            segmented: source.segmented.clone(),
             frame_source: source.lease.frame_source(),
             resume_at: source.resume_at,
             history: source.history().cloned(),
@@ -429,6 +431,7 @@ pub(super) fn mount<E: IntoElement>(
                 let surface = view().absolute().inset_0().child(super::renderer::mount(
                     super::renderer::State {
                         url: mounted.url,
+                        segmented: mounted.segmented,
                         native_path: mounted.native_path,
                         local_started: mounted.local_started,
                         frame_source: mounted.frame_source,

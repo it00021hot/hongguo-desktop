@@ -1,5 +1,6 @@
 #![cfg(target_os = "macos")]
 
+mod segment_queue;
 mod view;
 
 use hongguo_nsh_video_api::{
@@ -105,6 +106,7 @@ impl Drop for PixelVideo {
 }
 
 pub fn register(components: &Components) {
+    segment_queue::register(components);
     register_factory(components, |_| {});
 }
 

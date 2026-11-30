@@ -11,6 +11,7 @@ use std::{path::PathBuf, sync::Arc, time::Instant};
 pub(super) struct Playback {
     /// Shared so silent handoff can keep the outgoing lease alive until the next first frame.
     pub(super) lease: Arc<MediaLease>,
+    pub(super) segmented: Option<super::renderer::Segmented>,
     pub(super) resume_at: f64,
     pub(super) item: Item,
     pub(super) next_episode: Option<u32>,
@@ -62,6 +63,7 @@ impl Playback {
     pub(super) fn resume_retained_stream(&self, session: &Session) -> bool {
         self.lease.is_current()
             && (!self.online
+                || self.segmented.is_some()
                 || self.history().is_some_and(|history| {
                     hongguo_service::play_service::local::resume_retained_stream(
                         &session.state,
@@ -111,6 +113,7 @@ pub(super) async fn prepare_file(
         );
         Ok(Playback {
             lease: Arc::new(lease),
+            segmented: None,
             resume_at,
             item: Item::File(FileInfo {
                 index,
@@ -161,25 +164,6 @@ pub(super) async fn prepare(
         .iter()
         .find(|item| item.vid_index == episode)
         .ok_or_else(|| AppError::NotFound(episode.to_string()))?;
-    let source = response.url;
-    let lease = if let Some(path) = source.strip_prefix(&format!(
-        "{}/f/",
-        hongguo_common::media_url::scheme_base(hongguo_common::media_url::LOCAL_SCHEME)
-    )) {
-        let path = hongguo_common::media_url::resolve_path(path)
-            .map_err(|error| AppError::Media(error.into()))?;
-        session.media.playback_file(&path)
-    } else if let Some(path) = source.strip_prefix(&hongguo_common::media_url::scheme_base(
-        hongguo_common::media_url::STREAM_SCHEME,
-    )) {
-        let (definition, vid) = hongguo_common::media_url::parse_stream_path(path)
-            .ok_or_else(|| AppError::Media("invalid stream source".into()))?;
-        wait_for_stream(vid.to_owned(), definition).await?;
-        session.media.online(vid.to_owned(), definition)
-    } else {
-        return Err(AppError::Media("unexpected playback source".into()));
-    }
-    .map_err(AppError::Media)?;
     let next_episode = series
         .episodes
         .iter()
@@ -210,9 +194,11 @@ pub(super) async fn prepare(
     } else {
         cloud_resume
     });
-    lease
-        .prepare_codec_extension(resume_at)
-        .map_err(AppError::Media)?;
+    let (lease, segmented) = prepare_lease(session, &response.url, resume_at).await?;
+    let expected_duration = segmented
+        .as_ref()
+        .map(super::renderer::Segmented::duration)
+        .or(expected_duration);
     log::info!(
         "[Player] source series={} episode={} origin={} customRenderer={}",
         history.series_id,
@@ -221,7 +207,8 @@ pub(super) async fn prepare(
         lease.frame_source().is_some()
     );
     Ok(Playback {
-        lease: Arc::new(lease),
+        lease,
+        segmented,
         resume_at,
         item: Item::Episode(Box::new(Episode { history, social })),
         next_episode,
@@ -233,6 +220,37 @@ pub(super) async fn prepare(
         episode_indices,
         highlight: series.highlight.map(|highlight| *highlight),
     })
+}
+
+async fn prepare_lease(
+    session: Arc<Session>,
+    source: &str,
+    resume_at: f64,
+) -> AppResult<(Arc<MediaLease>, Option<super::renderer::Segmented>)> {
+    use hongguo_common::media_url::{self, LOCAL_SCHEME, STREAM_SCHEME};
+    let lease = if let Some(path) =
+        source.strip_prefix(&format!("{}/f/", media_url::scheme_base(LOCAL_SCHEME)))
+    {
+        let path = media_url::resolve_path(path).map_err(|error| AppError::Media(error.into()))?;
+        session.media.playback_file(&path)
+    } else if let Some(path) = source.strip_prefix(&media_url::scheme_base(STREAM_SCHEME)) {
+        if let Some((definition, vid)) = media_url::parse_segment_path(path) {
+            let segmented =
+                super::renderer::Segmented::open(session, vid, definition, resume_at).await?;
+            return Ok((segmented.initial_lease(), Some(segmented)));
+        }
+        let (definition, vid) = media_url::parse_stream_path(path)
+            .ok_or_else(|| AppError::Media("invalid stream source".into()))?;
+        wait_for_stream(vid.to_owned(), definition).await?;
+        session.media.online(vid.to_owned(), definition)
+    } else {
+        return Err(AppError::Media("unexpected playback source".into()));
+    }
+    .map_err(AppError::Media)?;
+    lease
+        .prepare_codec_extension(resume_at)
+        .map_err(AppError::Media)?;
+    Ok((Arc::new(lease), None))
 }
 
 fn check_response(response: &PlayResponse) -> AppResult<()> {

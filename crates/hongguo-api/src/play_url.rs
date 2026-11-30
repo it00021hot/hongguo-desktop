@@ -69,15 +69,9 @@ pub fn playback_candidates(
         (*stamp, Arc::clone(model))
     };
     let available = list_definitions(&model, cap);
-    let candidates = model
-        .get("video_list")?
-        .as_array()?
-        .iter()
+    let candidates = super::stream_pick::video_candidates(&model, cap)
+        .into_iter()
         .filter_map(|stream| {
-            stream.get("main_url")?.as_str()?;
-            if !super::stream_pick::is_playable(stream, cap) {
-                return None;
-            }
             let score = super::stream_pick::stream_score(stream);
             if !available.iter().any(|value| value.value == score.def_num) {
                 return None;
@@ -161,6 +155,7 @@ pub struct PlayInfo {
     pub definition: u32,
     /// 本集提供的全部档位，供前端渲染切换菜单
     pub definitions: Vec<Definition>,
+    pub segment_base: Option<super::stream_pick::SegmentBase>,
 }
 
 /// 取一集的播放地址：批量暂存命中直接用；`definition` 缺档自动回退最高档（[`pick_stream_at`]）；
@@ -337,7 +332,18 @@ fn select_play(
     definition: Option<u32>,
     cap: super::stream_pick::DecoderCapability,
 ) -> Option<PlayInfo> {
-    let stream = pick_stream_at(model, definition, cap)?;
+    let definitions = list_definitions(model, cap);
+    let Some(stream) = pick_stream_at(model, definition, cap) else {
+        let (definition, segment_base, codec) =
+            super::stream_pick::pick_segment_base(model, definition, cap)?;
+        return Some(PlayInfo {
+            definition,
+            definitions,
+            codec,
+            segment_base: Some(segment_base),
+            ..Default::default()
+        });
+    };
     Some(PlayInfo {
         url: stream.url,
         file_hash: stream.file_hash,
@@ -345,7 +351,8 @@ fn select_play(
         key_material: stream.spade.into_bytes(),
         codec: stream.codec.unwrap_or_default(),
         definition: stream.definition,
-        definitions: list_definitions(model, cap),
+        definitions,
+        segment_base: None,
     })
 }
 
@@ -398,7 +405,7 @@ fn batch_models(
     };
     vids.iter()
         .filter_map(|vid| match parse_video_model(value, vid) {
-            Ok(Some(model)) if pick_stream_at(&model, None, cap).is_some() => {
+            Ok(Some(model)) if select_play(&model, None, cap).is_some() => {
                 Some((vid.clone(), model))
             }
             Ok(_) => None,

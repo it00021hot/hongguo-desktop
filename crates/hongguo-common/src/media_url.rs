@@ -25,6 +25,15 @@ pub fn stream_url(vid: &str, definition: u32) -> String {
     format!("{}/s/{definition}/{vid}", scheme_base(STREAM_SCHEME))
 }
 
+pub fn segment_url(vid: &str, definition: u32) -> String {
+    format!("{}/d/{definition}/{vid}", scheme_base(STREAM_SCHEME))
+}
+
+pub fn parse_segment_path(path: &str) -> Option<(u32, &str)> {
+    let (definition, vid) = path.strip_prefix("/d/")?.split_once('/')?;
+    Some((definition.parse().ok()?, vid))
+}
+
 /// 从在线流 URL 的 path 里取回 `(档位, vid)`；解析不了返回 `None`——path 只会由 [`stream_url`] 生成，对不上就是别处乱拼 URL，宁可明确报错不猜。
 pub fn parse_stream_path(path: &str) -> Option<(u32, &str)> {
     let (definition, vid) = path
