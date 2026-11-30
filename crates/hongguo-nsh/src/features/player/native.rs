@@ -9,7 +9,9 @@ pub(super) struct VideoSource {
     url: String,
     frame_source: Option<String>,
     resume_at: f64,
-    history: hongguo_common::model::LocalHistoryItem,
+    history: Option<hongguo_common::model::LocalHistoryItem>,
+    local_started: Option<std::time::Instant>,
+    native_path: Option<String>,
     expected_duration: Option<f64>,
     /// Keeps the loopback source registered until this layer leaves `shown`/`incoming`.
     _lease: Arc<MediaLease>,
@@ -35,7 +37,15 @@ impl VideoSource {
             url: source.lease.url().to_owned(),
             frame_source: source.lease.frame_source(),
             resume_at: source.resume_at,
-            history: source.history.clone(),
+            history: source.history().cloned(),
+            local_started: match &source.item {
+                prepare::Item::File(file) => Some(file.started),
+                prepare::Item::Episode(_) => None,
+            },
+            native_path: match &source.item {
+                prepare::Item::File(file) => file.native_path.clone(),
+                prepare::Item::Episode(_) => None,
+            },
             expected_duration: source.expected_duration,
             _lease: Arc::clone(&source.lease),
         }
@@ -274,7 +284,7 @@ pub(super) fn mount<E: IntoElement>(
             },
             |source: &VideoSource| source.url.clone(),
             move |mounted, _| {
-                let mounted = mounted.get_untracked();
+                let mut mounted = mounted.get_untracked();
                 let source_url = stored(mounted.url.clone());
                 let is_incoming = computed(move || {
                     incoming.with(|incoming| {
@@ -344,6 +354,7 @@ pub(super) fn mount<E: IntoElement>(
                 let item_owner = Owner::current();
                 let loaded = signal(false);
                 let progressed = signal(false);
+                let local_clock_started = stored(false);
                 let initial_load = stored(transport::LoadLatch::default());
                 let seek = stored(transport::SeekLatch::default());
                 let native_position = signal((0.0_f64, 0.0_f64));
@@ -358,14 +369,14 @@ pub(super) fn mount<E: IntoElement>(
                         }),
                     )
                 };
-                let finished_series = stored(mounted.history.series_id.clone());
-                let finished_episode = mounted.history.vid_index;
-                let recorder = progress::observe(session, mounted.history, routed);
+                let finished_series = stored(mounted.history.as_ref().map_or_else(String::new, |history| history.series_id.clone()));
+                let finished_episode = mounted.history.as_ref().map(|history| history.vid_index);
+                let recorder = mounted.history.take().map(|history| progress::observe(session, history, routed));
                 effect(move || {
                     if routed.get()
                         && !is_incoming.get()
                         && current_source()
-                        && let Some(target) = recorder.take_handoff()
+                        && let Some(target) = recorder.and_then(progress::Recorder::take_handoff)
                     {
                         log::debug!("[Player] resume from other route at {target:.3}s");
                         if (native_position.get_untracked().0 - target).abs() > 0.3
@@ -376,7 +387,7 @@ pub(super) fn mount<E: IntoElement>(
                     }
                 });
                 effect(move || {
-                    if paused.get() || !play_allowed.get() {
+                    if (paused.get() || !play_allowed.get()) && let Some(recorder) = recorder {
                         recorder.flush();
                     }
                 });
@@ -418,6 +429,8 @@ pub(super) fn mount<E: IntoElement>(
                 let surface = view().absolute().inset_0().child(super::renderer::mount(
                     super::renderer::State {
                         url: mounted.url,
+                        native_path: mounted.native_path,
+                        local_started: mounted.local_started,
                         frame_source: mounted.frame_source,
                         codec_extension: Some(std::rc::Rc::new(move || {
                             source.with(|source| {
@@ -504,20 +517,23 @@ pub(super) fn mount<E: IntoElement>(
                             native_position.update(|position| position.1 = info.duration.into());
                             let duration =
                                 effective_duration(mounted.expected_duration, info.duration.into());
-                            log::info!(
-                                "[Player] loaded series={} episode={} duration={duration:.2}s size={}x{} incoming={}",
-                                finished_series.get(),
-                                finished_episode,
-                                info.size.width.0,
-                                info.size.height.0,
-                                is_incoming.get_untracked()
-                            );
+                            if let Some(started) = mounted.local_started {
+                                log::info!("[Local video] stage=loaded millis={} duration={duration:.2}s", started.elapsed().as_millis());
+                            } else {
+                                log::info!(
+                                    "[Player] loaded series={} episode={} duration={duration:.2}s size={}x{} incoming={}",
+                                    finished_series.get(), finished_episode.unwrap_or_default(),
+                                    info.size.width.0, info.size.height.0, is_incoming.get_untracked()
+                                );
+                            }
                             if is_incoming.get_untracked() {
-                                preloaded_duration.set(Some(PreloadedDuration {
-                                    series: finished_series.get(),
-                                    episode: finished_episode,
-                                    seconds: duration,
-                                }));
+                                if let Some(episode) = finished_episode {
+                                    preloaded_duration.set(Some(PreloadedDuration {
+                                        series: finished_series.get(),
+                                        episode,
+                                        seconds: duration,
+                                    }));
+                                }
                                 if let Some(at) = initial_load.with(|load| {
                                     load.seek(incoming_seek.get(), mounted.resume_at, duration)
                                 }) {
@@ -600,6 +616,12 @@ pub(super) fn mount<E: IntoElement>(
                                 }
                                 let seeking = target.is_some() && !confirmed;
                                 let previous = native_position.get_untracked();
+                                if let Some(started) = mounted.local_started
+                                    && progress.current_time > 0.0
+                                    && !local_clock_started.replace(true)
+                                {
+                                    log::info!("[Local video] stage=clock_started millis={}", started.elapsed().as_millis());
+                                }
                                 native_position
                                     .set((progress.current_time.into(), progress.duration.into()));
                                 if let Some(buffered) = buffer_state.with(|state| {
@@ -616,7 +638,7 @@ pub(super) fn mount<E: IntoElement>(
                                         relay_notice.set(SharedString::default());
                                     }
                                     position.set((progress.current_time.into(), duration));
-                                    if routed.get_untracked() {
+                                    if routed.get_untracked() && let Some(recorder) = recorder {
                                         recorder.record(progress.current_time.into(), duration);
                                     }
                                 }
@@ -684,7 +706,7 @@ pub(super) fn mount<E: IntoElement>(
                                 effective_duration(mounted.expected_duration, duration),
                                 chrome.silent_handoff(),
                             ) {
-                                recorder.flush();
+                                if let Some(recorder) = recorder { recorder.flush(); }
                                 return;
                             }
                             let ended = completion.with(|gate| {
@@ -709,14 +731,11 @@ pub(super) fn mount<E: IntoElement>(
                                 && !paused.get_untracked()
                                 && !download_open.get_untracked()
                                 && session.with(|session| session.state.settings().auto_next_episode);
-                            log::info!("[Player] finished episode={finished_episode} autoAdvance={auto_advance} pendingTailSeek={}", pending.is_some());
-                            recorder.complete();
-                            lifecycle::delete_finished(
-                                session,
-                                finished_series.get(),
-                                finished_episode,
-                                notice,
-                            );
+                            log::info!("[Player] finished episode={finished_episode:?} autoAdvance={auto_advance} pendingTailSeek={}", pending.is_some());
+                            if let (Some(recorder), Some(episode)) = (recorder, finished_episode) {
+                                recorder.complete();
+                                lifecycle::delete_finished(session, finished_series.get(), episode, notice);
+                            }
                             if auto_advance {
                                 next();
                             } else {

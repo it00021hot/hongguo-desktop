@@ -135,6 +135,16 @@
     "submit": "Start download",
     "submitting": "Queued {count} tasks"
   },
+  "localVideo": {
+    "title": "Local Videos",
+    "open": "Open Local Video",
+    "previous": "Previous Video",
+    "next": "Next Video",
+    "empty": "Choose an MP4, MOV, or M4V file to start playback.",
+    "files": "Video Files",
+    "openFailed": "Could not open this video. Check that the file is readable and in a supported format.",
+    "playFailed": "Could not play this video. The file may be damaged or use an unsupported codec."
+  },
   "tasks": {
     "emptyHint": "Download episodes from the player to watch offline",
     "queueStatus": "Running {running} · Pending {pending} · Done {completed} · Failed {failed}",

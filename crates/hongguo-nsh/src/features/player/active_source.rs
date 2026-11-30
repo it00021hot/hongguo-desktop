@@ -1,4 +1,4 @@
-use super::{error_state, next_episode::Staging, prepare};
+use super::{error_state, local_video::Playlist, next_episode::Staging, prepare};
 use crate::{bridge, features::SessionHandle};
 use nsh_core::prelude::*;
 
@@ -19,7 +19,12 @@ pub(super) struct ActiveSource {
 }
 
 impl ActiveSource {
-    pub(super) fn new(session: SessionHandle, request: Request, staging: Staging) -> Self {
+    pub(super) fn new(
+        session: SessionHandle,
+        request: Request,
+        staging: Staging,
+        files: Option<Stored<Playlist>>,
+    ) -> Self {
         let resource = resource(
             move || {
                 Some((
@@ -31,6 +36,27 @@ impl ActiveSource {
             move |((id, episode), definition, reset_definition), _| {
                 let session = session.with(|session| session.clone());
                 let start_position = request.pending_seek.get_untracked();
+                if let Some(files) = files {
+                    let target = files.with(|files| {
+                        (
+                            files.path(episode).map(std::path::Path::to_path_buf),
+                            files.adjacent(episode, 1),
+                        )
+                    });
+                    return bridge::request(async move {
+                        let path = target.0.ok_or_else(|| {
+                            hongguo_common::AppError::NotFound("local video".into())
+                        })?;
+                        prepare::prepare_file(
+                            session,
+                            path,
+                            episode,
+                            target.1,
+                            start_position.unwrap_or_default(),
+                        )
+                        .await
+                    });
+                }
                 if let Some(playback) = staging.take(&session, &id, episode) {
                     return bridge::request(async move { Ok(playback) });
                 }
@@ -50,16 +76,21 @@ impl ActiveSource {
 
     pub(super) fn retry(self, position: Signal<(f64, f64)>) {
         error_state::retry(self.resource.error().as_ref(), || {
-            if let Some((vid, definition)) = self.with_selected(|playback| {
-                (playback.history.vid.clone(), playback.active_definition)
-            }) {
-                hongguo_service::play_service::online::invalidate_stream(&vid, definition);
-                self.request
-                    .pending_seek
-                    .set(Some(position.get_untracked().0));
-            } else {
-                self.request.pending_seek.set(None);
-            }
+            let current = self
+                .with_selected(|playback| {
+                    if playback.online
+                        && let Some(history) = playback.history()
+                    {
+                        hongguo_service::play_service::online::invalidate_stream(
+                            &history.vid,
+                            playback.active_definition,
+                        );
+                    }
+                })
+                .is_some();
+            self.request
+                .pending_seek
+                .set(current.then(|| position.get_untracked().0));
             self.resource.refetch();
         });
     }
@@ -123,9 +154,7 @@ impl ActiveSource {
         let (series, episode) = self.request.selection.get_untracked();
         self.resource.with(|playback| {
             playback
-                .filter(|playback| {
-                    playback.history.series_id == series && playback.history.vid_index == episode
-                })
+                .filter(|playback| playback.matches(&series, episode))
                 .map(read)
         })
     }

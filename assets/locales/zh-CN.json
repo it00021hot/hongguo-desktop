@@ -135,6 +135,16 @@
     "submit": "开始下载",
     "submitting": "已加入队列 {count} 个任务"
   },
+  "localVideo": {
+    "title": "本地视频",
+    "open": "打开本地视频",
+    "previous": "上一个视频",
+    "next": "下一个视频",
+    "empty": "选择 MP4、MOV 或 M4V 文件开始播放。",
+    "files": "视频文件",
+    "openFailed": "无法打开此视频。请确认文件可读取且格式受支持。",
+    "playFailed": "无法播放此视频。文件可能已损坏，或使用了不受支持的编码。"
+  },
   "tasks": {
     "emptyHint": "在播放器中选择下载，离线也能继续看",
     "queueStatus": "进行中 {running} · 等待 {pending} · 已完成 {completed} · 失败 {failed}",

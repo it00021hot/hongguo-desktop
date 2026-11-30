@@ -20,6 +20,7 @@ pub(crate) enum Route {
     Settings,
     Account,
     Tasks,
+    LocalVideos,
     Merge,
     Storage,
     Follows,
@@ -40,7 +41,7 @@ impl Route {
             | Self::Follows
             | Self::Reservations => Self::History,
             Self::Browse | Self::Rank | Self::New => Self::Browse,
-            Self::Tasks | Self::Merge | Self::Storage => Self::Tasks,
+            Self::Tasks | Self::LocalVideos | Self::Merge | Self::Storage => Self::Tasks,
             other => other.clone(),
         }
     }

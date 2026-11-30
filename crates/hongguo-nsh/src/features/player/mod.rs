@@ -16,6 +16,7 @@ pub(crate) use interaction::reviews_with_header;
 mod display_sleep;
 mod keyboard;
 mod lifecycle;
+pub(super) mod local_video;
 
 mod native;
 pub(crate) mod navigation;
@@ -71,19 +72,44 @@ pub(crate) fn embedded(
     overlay: Memo<OverlayMeta>,
     feed: Option<navigation::FeedNavigation>,
 ) -> impl IntoElement {
-    content(session, nav, id, episode, owner_route, overlay, feed)
+    content(
+        session,
+        nav,
+        (id, episode),
+        owner_route,
+        overlay,
+        feed,
+        None,
+    )
+}
+
+pub(super) fn local(
+    session: SessionHandle,
+    nav: Navigation,
+    files: local_video::Playlist,
+) -> impl IntoElement {
+    let index = files.initial;
+    content(
+        session,
+        nav,
+        (String::new(), index),
+        Route::LocalVideos,
+        computed(OverlayMeta::default),
+        None,
+        Some(stored(files)),
+    )
 }
 
 fn content(
     session: SessionHandle,
     nav: Navigation,
-    id: String,
-    episode: u32,
+    initial: (String, u32),
     page_route: Route,
     overlay: Memo<OverlayMeta>,
     feed: Option<navigation::FeedNavigation>,
+    files: Option<Stored<local_video::Playlist>>,
 ) -> impl IntoElement {
-    let selection = signal((id, episode));
+    let selection = signal(initial);
     let playlist = feed.and_then(navigation::FeedNavigation::playlist);
     let own_album = stored(match &page_route {
         Route::AlbumPlayer(id, _) => Some(id.clone()),
@@ -134,6 +160,7 @@ fn content(
             pending_seek,
         },
         staging,
+        files,
     );
     let source = active_source.resource;
     let routed = computed(move || {
@@ -179,7 +206,7 @@ fn content(
             if source.loading() || source.error().is_some() {
                 None
             } else {
-                source.with(|source| source.map(|source| source.social.clone()))
+                source.with(|source| source.and_then(prepare::Playback::social))
             }
         },
         position,
@@ -260,7 +287,7 @@ fn content(
         session,
         selection,
         relay::State {
-            active: computed(move || play_allowed.get() && !is_highlight.get()),
+            active: computed(move || files.is_none() && play_allowed.get() && !is_highlight.get()),
             downloading: computed(move || download_open.get()),
             source: computed(move || {
                 if source.loading() || source.error().is_some() {
@@ -282,6 +309,21 @@ fn content(
     );
     let relay_pending = relay.pending();
     let busy = computed(move || source.loading() || relay_pending.get());
+    let open_tracked_file = move |index| {
+        let episode = files.and_then(|files| {
+            files.with(|files| {
+                files.path(index).and_then(|path| {
+                    session.with(|session| local_video::tracked_episode(session, path))
+                })
+            })
+        });
+        if let Some((series, episode)) = episode {
+            paused.set(true);
+            nav.push(Route::Player(series, episode));
+            return true;
+        }
+        false
+    };
     let next = move || {
         if busy.get() {
             return;
@@ -294,10 +336,15 @@ fn content(
             return;
         }
         if let Some(next) = source.with(|source| source.and_then(|source| source.next_episode)) {
+            if open_tracked_file(next) {
+                return;
+            }
             chrome.begin_handoff();
             chrome.arm_status_grace();
             let series = selection.get_untracked().0;
-            staging.promote(session, source, &series, next);
+            if files.is_none() {
+                staging.promote(session, source, &series, next);
+            }
             batch(|| {
                 manual_label.set(None);
                 selection.update(|(_, episode)| *episode = next);
@@ -306,7 +353,7 @@ fn content(
                 reset_definition.set(false);
                 paused.set(false);
             });
-        } else if !relay.advance() {
+        } else if files.is_some() || !relay.advance() {
             paused.set(true);
         }
     };
@@ -335,33 +382,33 @@ fn content(
             && source.error().is_none()
             && source.with(|source| {
                 source.is_some_and(|source| {
-                    selection.with(|(id, episode)| {
-                        id == &source.history.series_id && episode == &source.history.vid_index
-                    })
+                    selection.with(|(id, episode)| source.matches(id, *episode))
                 })
             })
         {
             manual_label.set(None);
         }
     });
-    next_episode::bind(
-        next_episode::Context {
-            session,
-            source,
-            selection,
-            position,
-            definition,
-            paused,
-            pending_seek,
-            comments_open,
-            download_open,
-            play_allowed,
-            chrome,
-            enhancement,
-        },
-        staging,
-        auto_next,
-    );
+    if files.is_none() {
+        next_episode::bind(
+            next_episode::Context {
+                session,
+                source,
+                selection,
+                position,
+                definition,
+                paused,
+                pending_seek,
+                comments_open,
+                download_open,
+                play_allowed,
+                chrome,
+                enhancement,
+            },
+            staging,
+            auto_next,
+        );
+    }
     let seasons = season_menu::observe(
         session,
         selection,
@@ -375,15 +422,21 @@ fn content(
         source.with(|source| {
             source
                 .filter(|source| {
-                    source.highlight.is_none() && source.history.series_id == selection.get().0
+                    source.highlight.is_none()
+                        && source
+                            .history()
+                            .is_some_and(|history| history.series_id == selection.get().0)
                 })
                 .map(|source| source.episode_indices.clone())
                 .unwrap_or_default()
         })
     });
     let adjacent_episode = move |delta: i32| {
-        episode_indices
-            .with(|episodes| transport::adjacent_episode(episodes, selection.get().1, delta))
+        let index = selection.get().1;
+        if let Some(files) = files {
+            return files.with(|files| files.adjacent(index, delta));
+        }
+        episode_indices.with(|episodes| transport::adjacent_episode(episodes, index, delta))
     };
     let menus = stage::MenuState {
         open: menu_open,
@@ -409,20 +462,35 @@ fn content(
         muted,
     };
     let select_episode = move |episode| {
+        let available = files.map_or_else(
+            || episode_indices.with(|indices| indices.contains(&episode)),
+            |files| files.with(|files| files.path(episode).is_some()),
+        );
         if relay_pending.get()
-            || !episode_indices.with(|indices| indices.contains(&episode))
+            || (files.is_some() && source.loading())
+            || !available
             || !transport::change_episode(selection.get_untracked().1, episode)
         {
+            return;
+        }
+        if open_tracked_file(episode) {
             return;
         }
         chrome.begin_handoff();
         chrome.arm_status_grace();
         let series = selection.get_untracked().0;
-        staging.promote(session, source, &series, episode);
+        if files.is_none() {
+            staging.promote(session, source, &series, episode);
+        }
         batch(|| {
             manual_label.set(Some(
-                tr("player.episodeNo")
-                    .replace("{index}", &episode.to_string())
+                files
+                    .and_then(|files| {
+                        files.with(|files| files.path(episode).map(local_video::file_name))
+                    })
+                    .unwrap_or_else(|| {
+                        tr("player.episodeNo").replace("{index}", &episode.to_string())
+                    })
                     .into(),
             ));
             direction.set(if episode < selection.get_untracked().1 {
@@ -497,7 +565,8 @@ fn content(
             .or_else(|| {
                 source.with(|playback| {
                     let playback = playback?;
-                    (playback.history.series_id == series && playback.history.vid_index == episode)
+                    playback
+                        .matches(&series, episode)
                         .then_some(playback.expected_duration)
                         .flatten()
                 })
@@ -579,17 +648,24 @@ fn content(
             playlist.map_or_else(|| adjacent_episode(1).is_some(), |items| items.get().1)
         }),
         episode_busy: computed(move || {
-            relay_pending.get() || (playlist.is_none() && episode_indices.with(Vec::is_empty))
+            relay_pending.get()
+                || if files.is_some() {
+                    source.loading()
+                } else {
+                    playlist.is_none() && episode_indices.with(Vec::is_empty)
+                }
         }),
         episode_count: computed(move || {
             source.with(|source| {
                 source
                     .filter(|source| source.highlight.is_none())
-                    .map_or(0, |source| source.history.episode_cnt)
+                    .and_then(prepare::Playback::history)
+                    .map_or(0, |history| history.episode_cnt)
             })
         }),
         is_highlight,
         playlist: playlist.is_some(),
+        local_file: files.is_some(),
         related_drama,
 
         linked_pending: computed(move || {
@@ -662,16 +738,17 @@ fn content(
                         }
                         hongguo_common::model::RelatedKind::Album => {
                             if let Some(entry) = source.with(|source| {
-                                source.map(|source| crate::navigation::AlbumEntry {
-                                    series_id: source.history.series_id.clone(),
-                                    vid: source.history.vid.clone(),
+                                let source = source?;
+                                let history = source.history()?;
+                                Some(crate::navigation::AlbumEntry {
+                                    series_id: history.series_id.clone(),
+                                    vid: history.vid.clone(),
                                     episode: source
                                         .highlight
                                         .as_ref()
                                         .and_then(|clip| clip.episode_number)
                                         .or_else(|| {
-                                            (source.history.vid_index > 1)
-                                                .then_some(source.history.vid_index)
+                                            (history.vid_index > 1).then_some(history.vid_index)
                                         }),
                                 })
                             }) {
@@ -712,7 +789,7 @@ fn content(
                 }
             }
             ControlAction::Download => {
-                if !is_highlight.get_untracked() {
+                if files.is_none() && !is_highlight.get_untracked() {
                     download_open.set(true);
                 }
             }
@@ -776,17 +853,29 @@ fn content(
     };
     stage::surface(
         video,
-        stage::info(information, move || {
-            if let Some(id) =
-                source.with(|source| source.map(|source| source.history.series_id.clone()))
-            {
-                nav.push(Route::Detail(id));
-            }
-        }),
+        view()
+            .child(when(
+                move || files.is_none(),
+                move || {
+                    stage::info(information, move || {
+                        if let Some(id) = source.with(|source| {
+                            source
+                                .and_then(prepare::Playback::history)
+                                .map(|history| history.series_id.clone())
+                        }) {
+                            nav.push(Route::Detail(id));
+                        }
+                    })
+                },
+            ))
+            .child(when(
+                move || files.is_some(),
+                move || text(move || information.get().title).text_sm().truncate(),
+            )),
         interaction::panel(
             session,
             nav,
-            move || source.with(|source| source.map(|source| source.social.clone())),
+            move || source.with(|source| source.and_then(prepare::Playback::social)),
             comments_open,
         ),
         view()
@@ -795,7 +884,10 @@ fn content(
             .pointer_events(PointerEvents::BoxNone)
             .child(
                 stage::controls(controls_state, action, move |previous| {
-                    danmaku.controls(session, previous)
+                    view().child(when(
+                        move || files.is_none(),
+                        move || danmaku.controls(session, previous),
+                    ))
                 })
                 .style_when(
                     move || {
@@ -829,7 +921,15 @@ fn content(
                 move || {
                     view().child(error_state::panel(
                         computed(move || source.error()),
-                        failure,
+                        computed(move || {
+                            if files.is_some() {
+                                tr("localVideo.playFailed")
+                            } else {
+                                source
+                                    .error()
+                                    .map_or_else(|| failure.get(), |error| error.text())
+                            }
+                        }),
                         retry,
                     ))
                 },

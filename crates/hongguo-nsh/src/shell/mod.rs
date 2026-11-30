@@ -464,8 +464,18 @@ fn sidebar(nav: Navigation, collapsed: Signal<bool>) -> View {
 }
 
 fn player_surface(nav: Navigation) -> bool {
+    nav.routes().with(|routes| {
+        matches!(
+            routes.last(),
+            Some(Route::Catalog | Route::Player(_, _) | Route::LocalVideos)
+        )
+    })
+}
+
+pub(crate) fn local_video_immersive(nav: Navigation) -> bool {
     nav.routes()
-        .with(|routes| matches!(routes.last(), Some(Route::Catalog | Route::Player(_, _))))
+        .with(|routes| routes.last() == Some(&Route::LocalVideos))
+        && (chrome_hidden(nav) || portrait_mode(nav))
 }
 fn portrait_mode(nav: Navigation) -> bool {
     player_surface(nav)

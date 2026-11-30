@@ -1,20 +1,20 @@
+use super::local_video::{FileInfo, file_name};
 use crate::{bootstrap::Session, media::MediaLease};
 use hongguo_common::{
     AppError, AppResult,
     model::{LocalHistoryItem, PlayRequest, PlayResponse, VideoDefinition},
 };
 pub(super) use hongguo_service::play_service::local::PlaybackIntent;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
 #[derive(Clone)]
 pub(super) struct Playback {
     /// Shared so silent handoff can keep the outgoing lease alive until the next first frame.
     pub(super) lease: Arc<MediaLease>,
     pub(super) resume_at: f64,
-    pub(super) history: LocalHistoryItem,
+    pub(super) item: Item,
     pub(super) next_episode: Option<u32>,
     pub(super) definitions: Vec<VideoDefinition>,
-    pub(super) social: super::interaction::Target,
     pub(super) expected_duration: Option<f64>,
     pub(super) active_definition: u32,
     pub(super) automatic_definition: bool,
@@ -23,30 +23,113 @@ pub(super) struct Playback {
     pub(super) highlight: Option<hongguo_common::model::Highlight>,
 }
 
+#[derive(Clone)]
+pub(super) enum Item {
+    Episode(Box<Episode>),
+    File(FileInfo),
+}
+
+#[derive(Clone)]
+pub(super) struct Episode {
+    history: LocalHistoryItem,
+    social: super::interaction::Target,
+}
+
 impl Playback {
+    pub(super) fn history(&self) -> Option<&LocalHistoryItem> {
+        match &self.item {
+            Item::Episode(episode) => Some(&episode.history),
+            Item::File(_) => None,
+        }
+    }
+
+    pub(super) fn social(&self) -> Option<super::interaction::Target> {
+        match &self.item {
+            Item::Episode(episode) => Some(episode.social.clone()),
+            Item::File(_) => None,
+        }
+    }
+
+    pub(super) fn matches(&self, series: &str, index: u32) -> bool {
+        match &self.item {
+            Item::Episode(episode) => {
+                episode.history.series_id == series && episode.history.vid_index == index
+            }
+            Item::File(file) => file.index == index,
+        }
+    }
+
     pub(super) fn resume_retained_stream(&self, session: &Session) -> bool {
         self.lease.is_current()
             && (!self.online
-                || hongguo_service::play_service::local::resume_retained_stream(
-                    &session.state,
-                    &self.history.vid,
-                    self.active_definition,
-                    &self.history.series_id,
-                    self.history.vid_index,
-                ))
+                || self.history().is_some_and(|history| {
+                    hongguo_service::play_service::local::resume_retained_stream(
+                        &session.state,
+                        &history.vid,
+                        self.active_definition,
+                        &history.series_id,
+                        history.vid_index,
+                    )
+                }))
     }
 
     pub(super) fn activate_staged(&self, session: &Session) {
-        if self.online {
+        if self.online
+            && let Some(history) = self.history()
+        {
             hongguo_service::play_service::local::activate_staged(
                 &session.state,
-                &self.history.vid,
+                &history.vid,
                 self.active_definition,
-                &self.history.series_id,
-                self.history.vid_index,
+                &history.series_id,
+                history.vid_index,
             );
         }
     }
+}
+
+pub(super) async fn prepare_file(
+    session: Arc<Session>,
+    path: PathBuf,
+    index: u32,
+    next: Option<u32>,
+    resume_at: f64,
+) -> AppResult<Playback> {
+    let started = Instant::now();
+    hongguo_service::runtime::spawn_blocking(move || {
+        let lease = session
+            .media
+            .playback_file(&path)
+            .map_err(AppError::Media)?;
+        lease
+            .prepare_codec_extension(resume_at)
+            .map_err(AppError::Media)?;
+        log::info!(
+            "[Local video] stage=prepared millis={} custom={}",
+            started.elapsed().as_millis(),
+            lease.frame_source().is_some()
+        );
+        Ok(Playback {
+            lease: Arc::new(lease),
+            resume_at,
+            item: Item::File(FileInfo {
+                index,
+                title: file_name(&path),
+                started,
+                native_path: super::local_video::native_path(&path),
+            }),
+            next_episode: next,
+            definitions: Vec::new(),
+            expected_duration: None,
+            active_definition: 0,
+            automatic_definition: false,
+            online: false,
+            episode_indices: Vec::new(),
+            highlight: None,
+        })
+    })
+    .await
+    .map_err(|error| AppError::Internal(error.to_string()))?
 }
 
 pub(super) async fn prepare(
@@ -140,10 +223,9 @@ pub(super) async fn prepare(
     Ok(Playback {
         lease: Arc::new(lease),
         resume_at,
-        history,
+        item: Item::Episode(Box::new(Episode { history, social })),
         next_episode,
         definitions: response.definitions,
-        social,
         expected_duration,
         active_definition: response.definition,
         automatic_definition: response.automatic_definition,

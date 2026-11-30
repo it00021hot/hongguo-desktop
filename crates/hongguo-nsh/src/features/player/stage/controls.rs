@@ -34,6 +34,7 @@ pub(crate) struct ControlState {
     pub(crate) episode_count: Memo<u32>,
     pub(crate) is_highlight: Memo<bool>,
     pub(crate) playlist: bool,
+    pub(crate) local_file: bool,
     pub(crate) related_drama: Memo<Option<hongguo_common::model::RelatedDrama>>,
     pub(crate) linked_pending: Memo<bool>,
 
@@ -303,95 +304,38 @@ pub(crate) fn controls<E: IntoElement>(
                             }))
                     },
                 ))
-                .child(crate::features::player::presentation::player_seek_rail(
-                    crate::features::player::presentation::player_seek(seek, move || state.position.get().1, feed_card)
-                        .disabled(move || state.busy.get() || state.position.get().1 <= 0.0)
-                        .on_change(move |value: &nsh_base::SliderValue| {
-                            dragging.set(true);
-                            seek.set(value.start());
-                        })
-                        .on_change_end(move |value: &nsh_base::SliderValue| {
-                            let duration = state.position.get_untracked().1;
-                            if !state.busy.get_untracked()
-                                && duration.is_finite()
-                                && duration > 0.0
-                                && value.start().is_finite()
-                            {
-                                action.with(|action| {
-                                    action(ControlAction::Seek(value.start().clamp(0.0, duration)))
-                                });
-                            }
-                            dragging.set(false);
-                        }),
-                    computed(super::landscape::active),
-                    feed_card,
+                .child(super::desktop_transport::seek_rail(
+                    super::desktop_transport::SeekRail {
+                        position: seek,
+                        duration: computed(move || state.position.get().1),
+                        disabled: state.busy,
+                        dragging,
+                        landscape: computed(super::landscape::active),
+                        card: feed_card,
+                    },
+                    move |target| action.with(|action| action(ControlAction::Seek(target))),
                 ).style_when(move || !is_desktop() && compact() && !super::landscape::active(), |style| style.px_3()))
                 .child(when(
-                    move || !compact() && !super::landscape::active(),
+                    move || (state.local_file || !compact()) && !super::landscape::active(),
                     move || {
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                crate::features::player::presentation::player_toggle_icon(
-                                    Icon::Play,
-                                    Icon::Pause,
-                                    move || !state.paused.get(),
-                                    move || {
-                                        tr(if state.paused.get() {
-                                            "player.play"
-                                        } else {
-                                            "player.pause"
-                                        })
-                                    },
-                                )
-                                .element_ref(&play_stop)
-                                .disabled(move || state.busy.get())
-                                .on_press(move || state.paused.update(|paused| *paused = !*paused)),
-                            )
-                            .child(
-                                crate::features::player::presentation::player_icon_button(Icon::Previous, move || {
-                                    tr(if state.playlist { "player.prevClip" } else { "player.prevEpisode" })
-                                })
-                                .element_ref(&previous_stop)
-                                .style_when(move || state.is_highlight.get() && !state.playlist, |style| style.hidden())
-                                .disabled(move || state.episode_busy.get() || !state.has_previous.get())
-                                .on_press(move || {
-                                    action.with(|action| action(ControlAction::Previous))
-                                }),
-                            )
-                            .child(
-                                crate::features::player::presentation::player_icon_button(Icon::Next, move || {
-                                    tr(if state.playlist { "player.nextClip" } else { "player.nextEpisode" })
-                                })
-                                .element_ref(&next_stop)
-                                .style_when(move || state.is_highlight.get() && !state.playlist, |style| style.hidden())
-                                .disabled(move || state.episode_busy.get() || !state.has_next.get())
-                                .on_press(move || {
-                                    action.with(|action| action(ControlAction::Next))
-                                }),
-                            )
-                            .child(
-                                text(move || {
-                                    format!(
-                                        "{} / {}",
-                                        duration(state.position.get().0),
-                                        duration(state.display_duration.get())
-                                    )
-                                })
-                                .font_family(move || {
-                                    nsh_base::theme()
-                                        .font_mono
-                                        .clone()
-                                        .unwrap_or_else(|| "monospace".into())
-                                })
-                                .text_xs()
-                                .line_height(px(16.0))
-                                .font_weight(FontWeight::NORMAL)
-                                .ml_1(),
-                            )
-                            .child(
+                        use super::desktop_transport::{Intent, Sequence, State, row};
+                        row(
+                            State {
+                                paused: state.paused,
+                                play_disabled: state.busy,
+                                sequence_hidden: computed(move || state.is_highlight.get() && !state.playlist),
+                                previous_disabled: computed(move || state.episode_busy.get() || !state.has_previous.get()),
+                                next_disabled: computed(move || state.episode_busy.get() || !state.has_next.get()),
+                                position: computed(move || state.position.get().0),
+                                duration: state.display_duration,
+                                sequence: if state.local_file { Sequence::Files } else if state.playlist { Sequence::Clips } else { Sequence::Episodes },
+                                focus: [play_stop, previous_stop, next_stop],
+                            },
+                            move |intent| match intent {
+                                Intent::Toggle => state.paused.update(|paused| *paused = !*paused),
+                                Intent::Previous => action.with(|action| action(ControlAction::Previous)),
+                                Intent::Next => action.with(|action| action(ControlAction::Next)),
+                            },
                                 view()
                                     .ml(auto())
                                     .flex_row()
@@ -402,21 +346,18 @@ pub(crate) fn controls<E: IntoElement>(
                                         state.menus,
                                         state.rate,
                                         state.busy,
-                                        labelled(Icon::Speed, move || {
-                                            format!("{}x", state.rate.get())
-                                        })
-                                        .accessibility_label(move || tr("player.playbackRate")),
+                                        rate_trigger(state.rate),
                                         move |intent| action.with(|action| action(intent.into())),
                                     ))
-                                    .child(menus::quality(
+                                    .child(when(move || !state.local_file, move || menus::quality(
                                         state.menus,
                                         state.busy,
                                         labelled(Icon::Quality, move || state.quality.get())
                                         .accessibility_label(move || tr("player.definition")),
                                         move |intent| action.with(|action| action(intent.into())),
-                                    ))
+                                    )))
                                     .child(enhancement_control(state.advanced.enhancement))
-                                    .child(when(move || !state.is_highlight.get(), move || menus::episodes(
+                                    .child(when(move || !state.local_file && !state.is_highlight.get(), move || menus::episodes(
                                         state.menus,
                                         state.episode_busy,
                                         labelled(Icon::Episodes, move || {
@@ -443,7 +384,7 @@ pub(crate) fn controls<E: IntoElement>(
                                             }
                                         })
                                         .accessibility_label(move || tr("player.download"))
-                                        .style_when(state.is_highlight, |style| style.hidden())
+                                        .style_when(move || state.local_file || state.is_highlight.get(), |style| style.hidden())
                                         .on_press(
                                             move || {
                                                 action
@@ -458,7 +399,7 @@ pub(crate) fn controls<E: IntoElement>(
                                         .disabled(move || !state.advanced.window_modes.get())
                                         .on_press(move || extra(AdvancedControl::MiniWindow)),
                                     )
-                                    .child(crate::features::player::presentation::player_danmaku_panel(
+                                    .child(when(move || !state.local_file, move || crate::features::player::presentation::player_danmaku_panel(
                                         move || state.danmaku_settings.open.get(),
                                         move |open| {
                                             if open != state.danmaku_settings.open.get_untracked() {
@@ -467,14 +408,15 @@ pub(crate) fn controls<E: IntoElement>(
                                         },
                                         crate::features::player::presentation::player_danmaku_settings(state.danmaku_settings.open),
                                         move || crate::features::player::presentation::danmaku_settings(state.danmaku_settings),
-                                    ))
-                                    .child(
-                                        crate::features::player::presentation::player_danmaku_toggle(state.danmaku_enabled).on_press(
+                                    )))
+                                    .child(when(
+                                        move || !state.local_file,
+                                        move || crate::features::player::presentation::player_danmaku_toggle(state.danmaku_enabled).on_press(
                                             move || {
                                                 action.with(|action| action(ControlAction::Danmaku))
                                             },
                                         ),
-                                    )
+                                    ))
                                     .child(menus::volume(
                                         state.menus,
                                         crate::features::player::presentation::player_toggle_icon(
@@ -560,7 +502,7 @@ pub(crate) fn controls<E: IntoElement>(
                 )
                 .child(when(move || state.binge_bar_visible(), binge)),
         )
-        .child(when(move || compact() && !state.is_highlight.get(), move || {
+        .child(when(move || compact() && !state.local_file && !state.is_highlight.get(), move || {
             menus::episode_sheet(state.menus, state.episode_busy, more_stop, move |intent| {
                 action.with(|action| action(intent.into()))
             })
@@ -589,6 +531,11 @@ fn enhancement_control(available: Memo<bool>) -> View {
             )
         },
     )
+}
+
+pub(in crate::features::player) fn rate_trigger(rate: Signal<f32>) -> nsh_base::ButtonElement {
+    labelled(Icon::Speed, move || format!("{}x", rate.get()))
+        .accessibility_label(move || tr("player.playbackRate"))
 }
 
 fn labelled(glyph: Icon, label: impl IntoReactive<SharedString>) -> nsh_base::ButtonElement {

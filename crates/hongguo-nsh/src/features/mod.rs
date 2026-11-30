@@ -32,6 +32,7 @@ pub(crate) fn render(route: Route, session: SessionHandle, nav: Navigation) -> S
         Route::Settings => settings::page(session, nav),
         Route::Account => settings::account(session, nav),
         Route::Tasks
+        | Route::LocalVideos
         | Route::Merge
         | Route::Storage
         | Route::Rank
@@ -52,8 +53,11 @@ fn section_page(route: Route, session: SessionHandle, nav: Navigation) -> Screen
         _ => "nav.primaryDownloads",
     };
     crate::shell::page(nav, move || crate::i18n::tr(title))
-        .header_visible(is_desktop())
-        .child(crate::shell::section_header(nav))
+        .header_visible(move || is_desktop() && !crate::shell::local_video_immersive(nav))
+        .child(crate::shell::section_header(nav).style_when(
+            move || crate::shell::local_video_immersive(nav),
+            |style| style.hidden(),
+        ))
         .child(view().flex_1().min_h_0().child(dynamic(move || {
             let current = nav.routes().with(|routes| routes.last().cloned());
             match current.filter(|route| route.section_root() == root) {
@@ -68,6 +72,7 @@ fn section_page(route: Route, session: SessionHandle, nav: Navigation) -> Screen
                 Some(Route::Rank) => rank::page(session, nav),
                 Some(Route::New) => new_drama::page(session, nav),
                 Some(Route::Tasks) => downloads::page(session, nav),
+                Some(Route::LocalVideos) => downloads::local_video::page(session, nav),
                 Some(Route::Merge) => maintenance::merge::page(session, nav),
                 Some(Route::Storage) => maintenance::storage::page(session, nav),
                 _ => view(),

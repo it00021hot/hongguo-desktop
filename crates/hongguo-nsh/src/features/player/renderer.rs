@@ -48,6 +48,8 @@ pub(super) const fn pixel_supported() -> bool {
 #[derive(Clone)]
 pub(super) struct State {
     pub url: String,
+    pub native_path: Option<String>,
+    pub local_started: Option<std::time::Instant>,
     pub frame_source: Option<String>,
     pub codec_extension: Option<std::rc::Rc<dyn Fn() -> Result<String, String>>>,
     pub control: Control,
@@ -72,6 +74,7 @@ pub(super) struct Callbacks {
 
 pub(super) fn mount(state: State, callbacks: Callbacks) -> View {
     let frame_url = signal(state.frame_source.clone());
+    let direct = signal(state.native_path.is_some());
     let state = stored(state);
     let callbacks = stored(std::rc::Rc::new(callbacks));
     if let Some(enhancement) = crate::features::player::enhancement::Controller::current() {
@@ -100,15 +103,20 @@ pub(super) fn mount(state: State, callbacks: Callbacks) -> View {
         });
     }
     view().flex_1().child(each(
-        move || vec![frame_url.get()],
-        |url| url.clone(),
-        move |url, _| {
+        move || {
+            let frames = frame_url.get();
+            let native_file = frames.is_none() && direct.get();
+            vec![(frames, native_file)]
+        },
+        Clone::clone,
+        move |source, _| {
             let mut state = state.get();
-            state.frame_source = url.get_untracked();
+            let (frames, native_file) = source.get_untracked();
+            state.frame_source = frames;
             if pixel_supported() && state.frame_source.is_some() {
                 pixel::mount(state, forward(callbacks))
             } else {
-                mount_native(state, callbacks, frame_url)
+                mount_native(state, callbacks, frame_url, native_file.then_some(direct))
             }
         },
     ))
@@ -128,10 +136,14 @@ fn mount_native(
     state: State,
     callbacks: Stored<std::rc::Rc<Callbacks>>,
     frame_url: Signal<Option<String>>,
+    direct: Option<Signal<bool>>,
 ) -> View {
     state.control.pixel.set(false);
+    let media = direct.and(state.native_path).unwrap_or(state.url);
+    let opened = stored(false);
+    let local_started = state.local_started;
     view().flex_1().child(
-        video(state.url)
+        video(media)
             .flex_1()
             .element_ref(&state.control.reference)
             .controls(false)
@@ -157,11 +169,28 @@ fn mount_native(
             })
             .ease_out()
             .paused(state.paused)
-            .on_load(move |info: &VideoInfo| (callbacks.get().load)(info))
+            .on_load_start(move |_: &()| {
+                if let Some(started) = local_started {
+                    let mode = if direct.is_some() { "file" } else { "range" };
+                    log::info!(
+                        "[Local video] stage=native_open mode={mode} millis={}",
+                        started.elapsed().as_millis()
+                    );
+                }
+            })
+            .on_load(move |info: &VideoInfo| {
+                opened.replace(true);
+                (callbacks.get().load)(info);
+            })
             .on_progress(move |info: &VideoProgress| (callbacks.get().progress)(info))
             .on_buffer(move |buffering: &bool| (callbacks.get().buffer)(buffering))
             .on_error(move |error: &str| {
                 if frame_url.get_untracked().is_some() {
+                    return;
+                }
+                if let Some(direct) = direct.filter(|_| !opened.get()) {
+                    log::debug!("[Local video] native file open failed; retrying via range source");
+                    direct.set(false);
                     return;
                 }
                 if is_network_error(error) {

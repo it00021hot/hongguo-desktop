@@ -5,7 +5,7 @@ use nsh_core::prelude::*;
 pub(super) fn primary(route: Route) -> Route {
     match route {
         Route::Rank | Route::New => Route::Browse,
-        Route::Merge | Route::Storage => Route::Tasks,
+        Route::LocalVideos | Route::Merge | Route::Storage => Route::Tasks,
         Route::Collections
         | Route::Liked
         | Route::Follows
@@ -43,6 +43,7 @@ pub(crate) fn header(nav: Navigation) -> View {
             Route::Tasks,
             vec![
                 ("nav.tasks.title", Route::Tasks),
+                ("localVideo.title", Route::LocalVideos),
                 ("nav.merge.title", Route::Merge),
                 ("nav.storage.title", Route::Storage),
             ],
@@ -129,6 +130,7 @@ fn group(nav: Navigation, section: Route, tabs: Vec<(&'static str, Route)>) -> V
                     .style_when(move || !is_desktop(), |style| style.py_0())
                     .children(
                         tabs.iter()
+                            .filter(|(_, route)| is_desktop() || *route != Route::LocalVideos)
                             .map(|(label, route)| {
                                 let label = *label;
                                 let selected = route.clone();

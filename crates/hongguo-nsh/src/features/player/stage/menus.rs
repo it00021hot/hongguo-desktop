@@ -74,9 +74,27 @@ pub(crate) fn rate(
     trigger: nsh_base::ButtonElement,
     action: impl Fn(MenuAction) + Copy + 'static,
 ) -> impl IntoElement {
-    crate::features::player::presentation::player_menu(
-        move || state.open.get() == Some(Panel::Rate),
+    rate_picker(
+        computed(move || state.open.get() == Some(Panel::Rate)),
         move |open| state.set_open(Panel::Rate, open),
+        rate,
+        busy,
+        trigger,
+        move |value| action(MenuAction::SetRate(value)),
+    )
+}
+
+pub(in crate::features::player) fn rate_picker(
+    open: Memo<bool>,
+    set_open: impl Fn(bool) + 'static,
+    rate: Signal<f32>,
+    busy: Memo<bool>,
+    trigger: nsh_base::ButtonElement,
+    set_rate: impl Fn(f32) + Copy + 'static,
+) -> impl IntoElement {
+    crate::features::player::presentation::player_menu(
+        open,
+        set_open,
         trigger.disabled(move || busy.get()),
         move || {
             view()
@@ -100,7 +118,7 @@ pub(crate) fn rate(
                             .font_weight(FontWeight::NORMAL),
                     )
                     .disabled(move || busy.get())
-                    .on_select(move || action(MenuAction::SetRate(value)))
+                    .on_select(move || set_rate(value))
                 }))
         },
     )

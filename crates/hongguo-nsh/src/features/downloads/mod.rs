@@ -1,3 +1,4 @@
+pub(super) mod local_video;
 mod task_actions;
 mod task_confirm;
 mod task_row;

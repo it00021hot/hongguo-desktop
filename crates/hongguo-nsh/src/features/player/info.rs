@@ -35,16 +35,25 @@ pub(super) fn observe(
             let Some(source) = source else {
                 return super::stage::Info::default();
             };
+            let Some(history) = source.history() else {
+                return match &source.item {
+                    super::prepare::Item::File(file) => super::stage::Info {
+                        title: file.title.clone(),
+                        ..Default::default()
+                    },
+                    super::prepare::Item::Episode(_) => super::stage::Info::default(),
+                };
+            };
             let tags = overlay.get();
-            let tags = if tags.series_id == source.history.series_id {
+            let tags = if tags.series_id == history.series_id {
                 tags
             } else {
                 OverlayMeta::default()
             };
             super::stage::Info {
-                title: source.history.title.clone(),
-                episode: source.history.vid_index,
-                total: source.history.episode_cnt,
+                title: history.title.clone(),
+                episode: history.vid_index,
+                total: history.episode_cnt,
                 heat: tags.heat,
                 season: tags.season,
                 badge: tags.badge,

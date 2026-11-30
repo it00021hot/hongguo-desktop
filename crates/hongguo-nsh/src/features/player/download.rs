@@ -25,10 +25,12 @@ pub(super) fn sheet(
 ) -> impl IntoElement {
     let target = computed(move || {
         source.with(|source| {
-            source.map(|source| Target {
-                id: source.history.series_id.clone(),
+            let source = source?;
+            let history = source.history()?;
+            Some(Target {
+                id: history.series_id.clone(),
                 indices: source.episode_indices.clone(),
-                current: source.history.vid_index,
+                current: history.vid_index,
             })
         })
     });
