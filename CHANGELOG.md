@@ -9,6 +9,23 @@
 - 只写用户可感知的变化：新功能、行为改进、修掉的问题。重构、依赖升级、纯文档不进这里
   （对用户有可感影响才提一句）。
 
+## [0.9.4] - 2026-11-30
+
+### ✨ 新增
+
+- 下载页新增「本地视频」，使用与首页相同的播放器。支持进度拖动、倍速，以及切换同目录的上一个或下一个视频。
+
+### ⚡ 优化
+
+- 大文件播放的读取按需进行，减少构建样本索引的开销。
+
+### 🐛 修复
+
+- 修复《京城大状师》等分轨剧集无法打开的问题；优化 macOS 和 Windows 的段间音画衔接，并修复 Windows 暂停拖动后画面和时间不刷新的问题。
+- 修复 macOS 搜索框提示文字重叠，以及 Windows 文件选择器不能可靠依附当前窗口的问题。
+
+English: Downloads now includes Local Videos, using the same player as Home. Reduced large-file indexing overhead. Fixed opening split-track episodes such as 京城大状师, improved segment transitions, and fixed paused seeking on Windows. Also fixed overlapping search placeholder text on macOS and Windows file picker ownership.
+
 ## [0.9.3] - 2026-11-29
 
 ### 🐛 修复
