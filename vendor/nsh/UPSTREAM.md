@@ -51,6 +51,10 @@ shader/mask composition; their own rounded button clips remain permitted. Rectan
 stay below the NSH window so sibling controls remain visible. These changes are intended to be
 proposed upstream and removed when an upstream release provides the same API.
 
+Windows native path dialogs reuse the alert dialog's focused-app-window
+selection instead of attaching to the hidden embedding host. The host remains
+the owner when the app has no native window of its own.
+
 Windows screen presence subscribes to `GUID_SESSION_DISPLAY_STATUS`, as required
 for interactive user-mode applications, instead of the console monitor's
 `GUID_CONSOLE_DISPLAY_STATE`. Remote Desktop and Hyper-V enhanced sessions must

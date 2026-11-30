@@ -48,7 +48,10 @@ pub(crate) fn request(surface: &Rc<Surface>, id: u32, request: &FileRequest) {
     let Some(control) = control else { return };
     // A window handle is an address the other thread only hands to the
     // dialog as its owner.
-    let owner = surface.hwnd().0 as isize;
+    let window = crate::app_window::dialog_window(surface);
+    let owner = crate::app_window::hwnd_of(surface, window)
+        .unwrap_or_else(|| surface.hwnd())
+        .0 as isize;
     let request = request.clone();
     let spawned = std::thread::Builder::new()
         .name("nsh-paths".into())
