@@ -32,7 +32,7 @@ pub(crate) mod slider;
 pub(crate) mod switch;
 mod transient_notice;
 pub(crate) use controls::{
-    ButtonVariant, button, field, form, form_with_scroll, refresh_shade, status,
+    ButtonVariant, button, field, form, form_with_scroll, labelled_field, refresh_shade, status,
 };
 pub(crate) use copy::copy_feedback;
 pub(crate) use icons::{Icon, icon};

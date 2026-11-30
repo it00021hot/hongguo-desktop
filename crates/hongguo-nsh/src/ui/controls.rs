@@ -97,13 +97,17 @@ pub(crate) fn surface_height(variant: ButtonVariant, height: f32) -> nsh_base::B
 
 pub(crate) fn field(label: impl IntoReactive<SharedString>) -> nsh_base::Input {
     let label = label.into_reactive();
-    let name = label.clone();
-    nsh_base::input()
+    labelled_field(label.clone())
         .placeholder(move || label.get().to_string())
         .placeholder_color(move || color(theme().muted_foreground))
+}
+
+pub(crate) fn labelled_field(label: impl IntoReactive<SharedString>) -> nsh_base::Input {
+    let label = label.into_reactive();
+    nsh_base::input()
         .caret_color(move || color(theme().ring))
         .selection_color(move || color(theme().primary.opacity(0.3)))
-        .label(move || name.get())
+        .label(move || label.get())
         .min_h(control_height)
         .h(control_height)
         .px_3()

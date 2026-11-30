@@ -32,12 +32,11 @@ pub(crate) struct SearchPopup {
 }
 
 pub(crate) fn search_field(label: impl IntoReactive<SharedString>) -> nsh_base::Input {
-    let input = field(label);
-    // AppKit alone needs a separate hint so editing never realigns its native editor.
+    // The AppKit overlay owns the hint; the input keeps its accessibility label.
     let input = if cfg!(target_os = "macos") {
-        input.placeholder_color(color(nsh_core::Color::TRANSPARENT))
+        crate::ui::labelled_field(label)
     } else {
-        input
+        field(label)
     };
     input
         .style_when(is_desktop, |style| style.h_8().min_h_8().px_8().py_1())
