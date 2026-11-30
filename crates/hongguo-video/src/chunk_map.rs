@@ -36,7 +36,7 @@ pub(super) fn read_stsc(data: &[u8], start: usize, size: usize, info: &mut Track
         };
         entries.push((rd(0), rd(4)));
     }
-    // 规范要求 first_chunk 严格升序；乱序会让下面的二分查找失效
+    // 后续按 chunk 顺序推进到最新生效规则；同起点保持输入顺序。
     entries.sort_by_key(|(first, _)| *first);
     info.stsc = entries;
 }
@@ -48,41 +48,27 @@ pub(super) fn resolve_sample_offsets(info: &mut TrackInfo) {
         return;
     }
 
-    let sizes: Vec<u64> = info.samples.iter().map(|(_, s)| *s).collect();
-    let mut resolved: Vec<(u64, u64)> = Vec::with_capacity(sizes.len());
-    let mut next = 0usize;
+    let mut rules = info.stsc.iter().peekable();
+    let mut per_chunk = 0;
+    let mut samples = info.samples.iter_mut();
 
     for (chunk_index, &chunk_start) in info.chunk_offsets.iter().enumerate() {
-        // first_chunk 是 1 基
         let chunk_no = chunk_index as u32 + 1;
-        let per_chunk = info
-            .stsc
-            .iter()
-            .rev()
-            .find(|(first, _)| *first <= chunk_no)
-            .map(|(_, n)| *n)
-            .unwrap_or(0);
-        if per_chunk == 0 {
-            continue;
+        while let Some(&(_, count)) = rules.next_if(|entry| entry.0 <= chunk_no) {
+            per_chunk = count;
         }
 
         let mut at = chunk_start;
         for _ in 0..per_chunk {
-            let Some(&size) = sizes.get(next) else { break };
-            resolved.push((at, size));
-            at += size;
-            next += 1;
-        }
-        if next >= sizes.len() {
-            break;
+            let Some((offset, size)) = samples.next() else {
+                return;
+            };
+            *offset = at;
+            at += *size;
         }
     }
 
-    // 样本表被截断时保留未覆盖的部分，避免调用方误判「已全部解析」
-    if resolved.len() < sizes.len() {
-        for &size in &sizes[resolved.len()..] {
-            resolved.push((0, size));
-        }
+    for (offset, _) in samples {
+        *offset = 0;
     }
-    info.samples = resolved;
 }
