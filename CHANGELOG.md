@@ -9,6 +9,14 @@
 - 只写用户可感知的变化：新功能、行为改进、修掉的问题。重构、依赖升级、纯文档不进这里
   （对用户有可感影响才提一句）。
 
+## [0.9.5] - 2026-11-30
+
+### 🐛 修复
+
+- 修复 Windows 播放分轨视频时，拖动进度或跨分段后音画不同步的问题（如《京城大状师》）。
+
+English: Fixed audio/video sync when seeking or crossing segment boundaries in split-track videos on Windows.
+
 ## [0.9.4] - 2026-11-30
 
 ### ✨ 新增
