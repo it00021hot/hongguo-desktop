@@ -191,9 +191,5 @@ fn surface(height: f32) -> nsh_base::ButtonElement {
     crate::ui::controls::surface_height(ButtonVariant::Quiet, height)
         .text_color(move || theme().foreground)
         .hover(|style| style.bg(move || theme().accent))
-        .focus(|style| {
-            style
-                .outline(px(2.0))
-                .outline_color(move || nsh_base::theme().ring)
-        })
+        .focus_visible(crate::ui::palette::keyboard_focus)
 }

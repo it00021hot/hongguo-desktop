@@ -421,7 +421,7 @@ pub(crate) fn player_episode(
                 .font_weight(FontWeight::SEMIBOLD)
         })
         .hover(|style| style.text_color(move || theme().foreground))
-        .focus(|style| style.outline(px(2.0)).outline_color(video_ink))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .disabled_style(|style| style.opacity(0.45))
         .transition()
         .duration(move || if reduce_motion() { 0.0 } else { FAST_MS })
@@ -453,7 +453,7 @@ pub(crate) fn player_volume_slider(value: impl IntoReactive<f32>) -> nsh_base::S
         })
         .range_style(|style| style.w_1().rounded_full().bg(move || theme().primary))
         .thumb_style(|style| style.size_3().rounded_full().bg(move || theme().primary))
-        .thumb_class("hover:opacity-90 active:opacity-80 focus:outline-2 focus:outline-ring")
+        .thumb_class("hover:opacity-90 active:opacity-80 focus-visible:opacity-75")
 }
 
 pub(crate) fn player_episode_group() -> nsh_base::RadioGroupElement {
@@ -491,7 +491,7 @@ pub(crate) fn player_episode_cell(
             crate::ui::palette::selected(style).font_weight(FontWeight::SEMIBOLD)
         })
         .hover(crate::ui::palette::highlighted)
-        .focus(|style| style.outline(px(2.0)).outline_color(video_ink))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .disabled_style(|style| style.opacity(0.45))
         .transition()
         .duration(move || if reduce_motion() { 0.0 } else { FAST_MS })

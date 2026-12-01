@@ -37,7 +37,7 @@ pub(crate) fn personal_poster(
                 .bg(move || theme().card)
                 .border_color(move || theme().foreground.opacity(0.3))
         })
-        .focus(|style| style.border_color(move || theme().foreground.opacity(0.3)))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .active(|style| style.scale(1.0))
         .selected_style(|style| {
             crate::ui::palette::selected(style).border_color(move || theme().primary.opacity(0.6))

@@ -52,7 +52,7 @@ pub(crate) fn settings_key(
         .hover(|style| style.bg(move || theme().accent))
         .active(|style| style.opacity(0.8))
         .disabled_style(|style| style.opacity(0.5))
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .transition()
         .duration(move || if reduce_motion() { 0.0 } else { FAST_MS })
         .child(

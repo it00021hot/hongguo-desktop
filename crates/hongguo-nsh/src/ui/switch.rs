@@ -12,7 +12,7 @@ pub(crate) fn switch(label: impl IntoReactive<SharedString>) -> nsh_base::Switch
         .gap_3()
         .min_h(move || px(if is_desktop() { 18.4 } else { 48.0 }))
         .text_color(move || theme().foreground)
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .disabled_style(|style| style.opacity(0.45))
         .track_style(|style| {
             style

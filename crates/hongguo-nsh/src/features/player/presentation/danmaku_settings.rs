@@ -138,7 +138,7 @@ fn settings_layout(state: DanmakuSettingsState, gap: f32) -> View {
                             .thumb_style(|style| {
                                 style.size_3().rounded_full().bg(move || theme().primary)
                             })
-                            .thumb_class("focus:outline-2 focus:outline-ring"),
+                            .thumb_class("focus-visible:opacity-75"),
                     ),
                 )
         }))

@@ -31,7 +31,7 @@ pub(crate) fn creator_chip(data: Memo<CreatorChip>) -> nsh_base::ButtonElement {
         .min_h(px(0.0))
         .bg(move || theme().background.opacity(0.0))
         .hover(|style| style.bg(move || theme().accent))
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .transition()
         .duration(move || {
             if reduce_motion() {

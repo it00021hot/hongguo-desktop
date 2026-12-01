@@ -36,7 +36,7 @@ pub(crate) fn series_row(
                 .border_color(move || theme().foreground.opacity(0.3))
                 .shadow_md()
         })
-        .focus(|style| style.border_color(move || theme().foreground.opacity(0.3)))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .transition()
         .duration(move || if reduce_motion() { 0.0 } else { FAST_MS })
         .child(parts.leading)

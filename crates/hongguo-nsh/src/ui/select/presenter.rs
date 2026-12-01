@@ -80,7 +80,7 @@ pub(crate) fn ChoiceSelect(
                 }
             })
             .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width.0))
-            .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+            .focus_visible(crate::ui::palette::keyboard_focus)
             .child(if props.trigger.get_untracked().is_some() {
                 props.trigger.place(|trigger| trigger)
             } else {
@@ -100,7 +100,7 @@ pub(crate) fn ChoiceSelect(
                     .text_color(move || theme().foreground)
                     .style_when(move || disabled.get(), |style| style.opacity(0.45))
                     .hover(|style| style.bg(move || theme().accent))
-                    .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+                    .focus_visible(crate::ui::palette::keyboard_focus)
                     .child(
                         text(move || {
                             let current = value.get();

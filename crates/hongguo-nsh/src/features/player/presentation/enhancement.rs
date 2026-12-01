@@ -80,7 +80,7 @@ pub(crate) fn enhancement_settings(
                             })
                             .range_style(|style| style.h_1().rounded_full().bg(ink))
                             .thumb_style(|style| style.size_3().rounded_full().bg(ink))
-                            .thumb_class("focus:outline-2 focus:outline-ring"),
+                            .thumb_class("focus-visible:opacity-75"),
                     )
             },
         ))
@@ -120,7 +120,7 @@ fn toggle(label: &'static str, selected: Memo<bool>) -> nsh_base::ButtonElement 
         .selected_style(crate::ui::palette::selected)
         .hover(crate::ui::palette::highlighted)
         .active(|style| style.opacity(0.8))
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .transition()
         .duration(move || {
             if reduce_motion() {

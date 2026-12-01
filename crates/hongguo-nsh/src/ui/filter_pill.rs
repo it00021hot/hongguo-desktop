@@ -84,7 +84,7 @@ fn pill<T: Styled + ComponentBuilder>(element: T, compact_action: bool) -> T {
             })
         })
         .disabled_style(palette::disabled)
-        .focus_visible(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .transition()
         .duration(move || {
             if reduce_motion() {

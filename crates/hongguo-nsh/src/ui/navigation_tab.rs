@@ -32,7 +32,7 @@ pub(crate) fn profile_action(label: impl IntoReactive<SharedString>) -> nsh_base
             .justify_center()
             .disabled_style(|style| style.opacity(0.45))
             .active(|style| style.opacity(0.8))
-            .focus_visible(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+            .focus_visible(crate::ui::palette::keyboard_focus)
             .child(
                 view()
                     .h_8()

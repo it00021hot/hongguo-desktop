@@ -147,7 +147,7 @@ fn card(item: Memo<NewDramaCard>) -> nsh_base::ButtonElement {
         .border(px(0.0))
         .border_color(move || theme().border)
         .bg(move || theme().background)
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .transition()
         .duration(move || {
             if reduce_motion() {

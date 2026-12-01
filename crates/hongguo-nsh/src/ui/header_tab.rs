@@ -15,7 +15,7 @@ pub(crate) fn header_tab(label: impl IntoReactive<SharedString>) -> nsh_base::Bu
         .selected_style(super::palette::selected)
         .hover(super::palette::highlighted)
         .active(|style| style.opacity(0.75))
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .transition()
         .duration(move || {
             if reduce_motion() {

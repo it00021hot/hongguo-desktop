@@ -90,11 +90,7 @@ pub(crate) fn login_dialog(
                                             .rounded(px(2.0))
                                             .opacity(0.7)
                                             .hover(|style| style.opacity(1.0))
-                                            .focus(|style| {
-                                                style
-                                                    .outline(px(2.0))
-                                                    .outline_color(move || theme().ring)
-                                            })
+                                            .focus_visible(crate::ui::palette::keyboard_focus)
                                             .on_press(close)
                                             .child(icon(Icon::Close).size_4()),
                                     ),
@@ -149,7 +145,7 @@ pub(crate) fn login_send(label: impl IntoReactive<SharedString>) -> nsh_base::Bu
         .text_color(move || theme().foreground)
         .hover(|style| style.bg(move || theme().accent))
         .active(|style| style.opacity(0.8))
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .disabled_style(|style| style.opacity(0.5))
         .transition()
         .duration(move || if reduce_motion() { 0.0 } else { FAST_MS })
