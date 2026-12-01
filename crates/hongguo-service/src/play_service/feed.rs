@@ -48,11 +48,7 @@ pub async fn prefetch(
         {
             continue;
         }
-        let scene = if episode == 1 {
-            hongguo_api::params::PlayerModelScene::Preload
-        } else {
-            hongguo_api::params::PlayerModelScene::Player
-        };
+        let scene = super::local::model_scene(episode);
         super::local::prefetch_episode_models(state, &id, episode..=episode, scene).await;
         let Some(vid) = super::local::episode_vid(&state.store, &id, episode) else {
             continue;

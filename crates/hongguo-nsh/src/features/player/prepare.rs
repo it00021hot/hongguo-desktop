@@ -2,7 +2,7 @@ use super::local_video::{FileInfo, file_name};
 use crate::{bootstrap::Session, media::MediaLease};
 use hongguo_common::{
     AppError, AppResult,
-    model::{LocalHistoryItem, PlayRequest, PlayResponse, VideoDefinition},
+    model::{LocalHistoryItem, PlayRequest, VideoDefinition},
 };
 pub(super) use hongguo_service::play_service::local::PlaybackIntent;
 use std::{path::PathBuf, sync::Arc, time::Instant};
@@ -155,7 +155,9 @@ pub(super) async fn prepare(
         intent,
     )
     .await?;
-    check_response(&response)?;
+    if !response.direct {
+        return Err(AppError::CodecUnsupported(response.codec.clone()));
+    }
     let series = hongguo_service::series_service::registry::cached(&session.state, &id)
         .await?
         .ok_or_else(|| AppError::NotFound(id.clone()))?;
@@ -251,20 +253,6 @@ async fn prepare_lease(
         .prepare_codec_extension(resume_at)
         .map_err(AppError::Media)?;
     Ok((Arc::new(lease), None))
-}
-
-fn check_response(response: &PlayResponse) -> AppResult<()> {
-    if response.error.is_empty() {
-        if response.direct {
-            Ok(())
-        } else {
-            Err(AppError::CodecUnsupported(response.codec.clone()))
-        }
-    } else if response.error_kind == AppError::CodecUnsupported(String::new()).i18n_key() {
-        Err(AppError::CodecUnsupported(response.error.clone()))
-    } else {
-        Err(AppError::Media(response.error.clone()))
-    }
 }
 
 fn play_request(

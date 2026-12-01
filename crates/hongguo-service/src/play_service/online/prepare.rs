@@ -100,6 +100,7 @@ pub async fn prepare(
     progress_key: &str,
     definition: Option<u32>,
     prefetch_bytes: Option<u64>,
+    selected_model: Option<(i64, hongguo_api::params::PlayerModelScene)>,
 ) -> AppResult<Prepared> {
     let vid = vid.trim();
     if vid.is_empty() {
@@ -138,6 +139,17 @@ pub async fn prepare(
             resume_fill(state, vid, selection.play.definition, progress_key);
         }
         return Ok(hit);
+    }
+    if let Some((content_type, scene)) = selected_model
+        && hongguo_api::play_url::cached_play(vid, definition, cap).is_none()
+    {
+        // The active selection can arrive before the scheduled feed or following-episode
+        // prefetch. Use the same scene here and reuse any model it already cached.
+        let selected =
+            std::collections::BTreeMap::from([(content_type.to_string(), vec![vid.to_owned()])]);
+        let env = state.api_env();
+        let count = hongguo_api::play_url::fetch_play_scene(&selected, scene, cap, &env).await?;
+        log::info!("[Play] 点选分集模型 vid={vid} count={count}");
     }
     fetch_with_registry(state, vid, progress_key, definition, cap).await?;
     let selection = super::super::resolution::select(
@@ -221,6 +233,11 @@ pub async fn prepare(
             }
         } else {
             c.end_fetch(&generation);
+            // Selection can flip after the fill loop decides to yield. Retry
+            // after releasing ownership, only for the same cache generation.
+            if c.is_current_generation(&generation) {
+                resume_fill(&state, &owned, want, &owned_key);
+            }
         }
     });
 
@@ -325,6 +342,10 @@ pub async fn prefetch_stream(
             }
         } else {
             c.end_fetch(&generation);
+            // Foreground selection may have raced the prefetch budget exit.
+            if c.is_current_generation(&generation) {
+                resume_fill(&state, &owned, want, &owned_key);
+            }
         }
     });
     Ok(())

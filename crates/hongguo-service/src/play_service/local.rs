@@ -57,9 +57,8 @@ pub async fn resolve_play(
 
     // 剧类型的持久来源：档案在库时整剧各集按 content_type 注册进取流注册表
     //（连播后续集靠它）。类型未知（旧档案 0）跳过——不猜值，取流走单集占位。
-    if let Ok(Some(series)) = state.store.series_by_id(&request.series_id)
-        && series.content_type != 0
-    {
+    let series = state.store.series_by_id(&request.series_id)?;
+    if let Some(series) = series.as_ref().filter(|series| series.content_type != 0) {
         for ep in &series.episodes {
             hongguo_api::play_url::register_content_type(&ep.vid, series.content_type);
         }
@@ -87,45 +86,41 @@ pub async fn resolve_play(
             Some(budget.bytes)
         }
     };
-    match online::prepare(
+    let selected_model = series
+        .filter(|series| intent == PlaybackIntent::Active && series.content_type != 0)
+        .map(|series| (series.content_type, model_scene(request.vid_index)));
+    let prepared = online::prepare(
         state,
         &vid,
         &progress_key,
         request.definition,
         prefetch_bytes,
+        selected_model,
     )
-    .await
-    {
-        Ok(prepared) => {
-            if intent == PlaybackIntent::Active {
-                super::schedule_following_episodes(state, &request.series_id, request.vid_index);
-            }
-            let direct = crate::capability_service::plays_direct(&prepared.codec);
-            Ok(PlayResponse {
-                url: prepared.url,
-                online: true,
-                resume_at,
-                error: String::new(),
-                error_kind: String::new(),
-                definition: prepared.definition,
-                automatic_definition: prepared.automatic_definition,
-                definitions: prepared.definitions,
-                codec: prepared.codec,
-                direct,
-            })
-        }
-        Err(e) => Ok(PlayResponse {
-            url: String::new(),
-            online: true,
-            resume_at,
-            error: e.to_string(),
-            error_kind: e.i18n_key().to_owned(),
-            definition: 0,
-            automatic_definition: false,
-            definitions: Vec::new(),
-            codec: String::new(),
-            direct: false,
-        }),
+    .await?;
+    if intent == PlaybackIntent::Active {
+        super::schedule_following_episodes(state, &request.series_id, request.vid_index);
+    }
+    let direct = crate::capability_service::plays_direct(&prepared.codec);
+    Ok(PlayResponse {
+        url: prepared.url,
+        online: true,
+        resume_at,
+        error: String::new(),
+        error_kind: String::new(),
+        definition: prepared.definition,
+        automatic_definition: prepared.automatic_definition,
+        definitions: prepared.definitions,
+        codec: prepared.codec,
+        direct,
+    })
+}
+
+pub(super) fn model_scene(episode: u32) -> PlayerModelScene {
+    if episode == 1 {
+        PlayerModelScene::Preload
+    } else {
+        PlayerModelScene::Player
     }
 }
 
@@ -140,9 +135,9 @@ pub fn activate_staged(
     let cache = hongguo_stream::cache();
     if cache.current() != vid {
         cache.set_current(vid);
-        online::resume_fill(state, vid, definition, &format!("{series_id}:{episode}"));
         super::schedule_following_episodes(state, series_id, episode);
     }
+    online::resume_fill(state, vid, definition, &format!("{series_id}:{episode}"));
 }
 
 /// Reclaim a retained stream for foreground playback. Without its cache entry
