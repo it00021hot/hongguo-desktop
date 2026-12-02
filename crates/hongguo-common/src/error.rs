@@ -8,7 +8,7 @@ pub enum AppError {
     #[error("网络请求失败: {0}")]
     Network(String),
 
-    #[error("接口返回空响应（签名可能失效）: {0}")]
+    #[error("接口返回空响应: {0}")]
     EmptyResponse(String),
 
     #[error("签名计算失败: {0}")]
@@ -54,8 +54,7 @@ pub enum AppError {
     CollectionStillListed,
 
     /// 取流未命中：有响应但挑不出可播流，或 base 族错误信封显式拒绝。
-    /// 与 [`AppError::EmptyResponse`]（全程 200+0 空字节）分开——空响应由
-    /// service 层匿名换档恢复；本变体只记账不换设备。
+    /// 与 [`AppError::EmptyResponse`]（成功状态但正文为空）分开。
     #[error("{0}")]
     StreamMiss(String),
 

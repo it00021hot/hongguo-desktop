@@ -4,7 +4,7 @@ use hongguo_common::{
     AppError, AppResult,
     model::{LocalHistoryItem, PlayRequest, PlayResponse, VideoDefinition},
 };
-pub(super) use hongguo_service::play_service::local::PlaybackIntent;
+pub(super) use hongguo_service::play_service::local::{PlaybackIntent, PlaybackOrigin};
 use std::{path::PathBuf, sync::Arc, time::Instant};
 
 #[derive(Clone)]
@@ -75,7 +75,7 @@ impl Playback {
                 }))
     }
 
-    pub(super) fn activate_staged(&self, session: &Session) {
+    pub(super) fn activate_staged(&self, session: &Session, origin: PlaybackOrigin) {
         if self.online
             && let Some(history) = self.history()
         {
@@ -85,6 +85,7 @@ impl Playback {
                 self.active_definition,
                 &history.series_id,
                 history.vid_index,
+                origin,
             );
         }
     }

@@ -110,6 +110,11 @@ fn content(
     files: Option<Stored<local_video::Playlist>>,
 ) -> impl IntoElement {
     let selection = signal(initial);
+    let playback_origin = if matches!(&page_route, Route::Catalog) {
+        prepare::PlaybackOrigin::Feed
+    } else {
+        prepare::PlaybackOrigin::Player
+    };
     let playlist = feed.and_then(navigation::FeedNavigation::playlist);
     let own_album = stored(match &page_route {
         Route::AlbumPlayer(id, _) => Some(id.clone()),
@@ -150,11 +155,12 @@ fn content(
     let failure = signal(SharedString::default());
     let notice = signal(SharedString::default());
     let relay_notice = signal(SharedString::default());
-    let staging = next_episode::Staging::new();
+    let staging = next_episode::Staging::new(playback_origin);
     let active_source = active_source::ActiveSource::new(
         session,
         active_source::Request {
             selection,
+            origin: playback_origin,
             definition,
             reset_definition,
             pending_seek,

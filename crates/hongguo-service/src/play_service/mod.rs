@@ -14,9 +14,13 @@ pub use hongguo_api::prefetch_policy::DEFAULT_PREFETCH_COUNT;
 pub(crate) use prefetch::PrefetchCache;
 pub use prefetch::prefetch_budget;
 
-/// 当前在线集起播后，向后铺同一部剧的后续集。两个壳从同一入口调度：
-/// 在线预取按动态字节预算铺媒体。
-pub fn schedule_following_episodes(state: &AppState, series_id: &str, current_vid_index: u32) {
+/// 按当前播放来源及预算预取同剧后续集。
+pub fn schedule_following_episodes(
+    state: &AppState,
+    series_id: &str,
+    current_vid_index: u32,
+    origin: local::PlaybackOrigin,
+) {
     let online_state = state.clone();
     let sid = series_id.to_string();
     crate::runtime::spawn(async move {
@@ -29,7 +33,7 @@ pub fn schedule_following_episodes(state: &AppState, series_id: &str, current_vi
             &online_state,
             &sid,
             current_vid_index.saturating_add(1)..=current_vid_index.saturating_add(count),
-            hongguo_api::params::PlayerModelScene::Player,
+            origin,
         )
         .await;
         for offset in 1..=count {

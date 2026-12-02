@@ -1,8 +1,9 @@
 //! 取流准备与预取编排：解析档位、抢取流权、复用/等待在途取流、连播预取。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
+use hongguo_api::params::PlayerModelScene;
 use hongguo_common::model::VideoDefinition;
 use hongguo_common::{AppError, AppResult};
 use hongguo_stream::{StreamCache, cache};
@@ -100,6 +101,7 @@ pub async fn prepare(
     progress_key: &str,
     definition: Option<u32>,
     prefetch_bytes: Option<u64>,
+    selected_model: Option<(i64, PlayerModelScene)>,
 ) -> AppResult<Prepared> {
     let vid = vid.trim();
     if vid.is_empty() {
@@ -138,6 +140,14 @@ pub async fn prepare(
             resume_fill(state, vid, selection.play.definition, progress_key);
         }
         return Ok(hit);
+    }
+    if let Some((content_type, scene)) = selected_model
+        && hongguo_api::play_url::cached_play(vid, definition, cap).is_none()
+    {
+        let selected = BTreeMap::from([(content_type.to_string(), vec![vid.to_owned()])]);
+        let env = state.api_env();
+        let count = hongguo_api::play_url::fetch_play_scene(&selected, scene, cap, &env).await?;
+        log::info!("[Play] 请求分集模型 vid={vid} scene={scene:?} count={count}");
     }
     fetch_with_registry(state, vid, progress_key, definition, cap).await?;
     let selection = super::super::resolution::select(

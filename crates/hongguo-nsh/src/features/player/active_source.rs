@@ -7,6 +7,7 @@ pub(super) type Source = Resource<prepare::Playback, bridge::Failure>;
 #[derive(Clone, Copy)]
 pub(super) struct Request {
     pub(super) selection: Signal<(String, u32)>,
+    pub(super) origin: prepare::PlaybackOrigin,
     pub(super) definition: Signal<Option<u32>>,
     pub(super) reset_definition: Signal<bool>,
     pub(super) pending_seek: Signal<Option<f64>>,
@@ -67,7 +68,7 @@ impl ActiveSource {
                     definition,
                     reset_definition,
                     start_position,
-                    prepare::PlaybackIntent::Active,
+                    prepare::PlaybackIntent::Active(request.origin),
                 ))
             },
         );

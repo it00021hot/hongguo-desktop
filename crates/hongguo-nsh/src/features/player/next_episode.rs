@@ -26,13 +26,15 @@ impl StagedEpisode {
 pub(super) struct Staging {
     playback: Stored<Option<StagedEpisode>>,
     pub(super) layer: Signal<Option<VideoSource>>,
+    origin: prepare::PlaybackOrigin,
 }
 
 impl Staging {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(origin: prepare::PlaybackOrigin) -> Self {
         Self {
             playback: stored(None),
             layer: signal(None),
+            origin,
         }
     }
 
@@ -50,7 +52,7 @@ impl Staging {
             self.layer.set(None);
         }
         let playback = selected.filter(|playback| playback.lease.is_current())?;
-        playback.activate_staged(session);
+        playback.activate_staged(session, self.origin);
         Some(playback)
     }
 
@@ -67,7 +69,7 @@ impl Staging {
                 .map(|staged| staged.playback.clone())
         });
         if let Some(playback) = playback.filter(|playback| playback.lease.is_current()) {
-            session.with(|session| playback.activate_staged(session));
+            session.with(|session| playback.activate_staged(session, self.origin));
             source.mutate(playback);
         } else {
             self.playback.replace(None);
@@ -134,12 +136,12 @@ impl Context {
 }
 
 pub(super) fn bind(context: Context, staging: Staging, auto_next: impl Fn() + 'static) {
-    bind_prefetch(context);
+    bind_prefetch(context, staging.origin);
     bind_preparation(context, staging);
     bind_handoff(context, staging, auto_next);
 }
 
-fn bind_prefetch(context: Context) {
+fn bind_prefetch(context: Context, origin: prepare::PlaybackOrigin) {
     let armed = stored(None::<EpisodeKey>);
     effect(move || {
         let (series, episode) = context.selection.get();
@@ -160,7 +162,9 @@ fn bind_prefetch(context: Context) {
         }
         armed.replace(Some(key));
         let state = context.session.with(|session| session.state.clone());
-        hongguo_service::play_service::schedule_following_episodes(&state, &series, episode);
+        hongguo_service::play_service::schedule_following_episodes(
+            &state, &series, episode, origin,
+        );
     });
 }
 
@@ -219,7 +223,7 @@ async fn prepare_staged(
         definition,
         false,
         None,
-        prepare::PlaybackIntent::StageNext,
+        prepare::PlaybackIntent::StageNext(staging.origin),
     ))
     .await;
     if context.selection.get_untracked() != origin {

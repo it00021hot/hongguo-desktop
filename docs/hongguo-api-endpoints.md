@@ -101,7 +101,8 @@ POST https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/
 POST https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1
 ```
 
-- 点播先查有效的模型缓存，未命中发单集请求。首页和首集预取走 `preload/v1`，同剧后续预取走 `player/v1`。
+- 官方 7.4.7.32 静态分析显示，首页候选预取用 `OUT_FEED`（`preload`）。开启首页下一集预取配置时，该路径也能在临近片尾时预取同剧下一集。独立播放器的 `INNER_FEED` 候选用 `player`。主动点播可按配置等待进行中的预取，需要发请求时可走单集接口。
+- 番果优先复用有效模型。首页使用 `preload/v1`，独立播放器使用 `player/v1`，起播、切集、续播准备和同剧预取沿用各自的页面来源。番果主动点播在缓存未命中时会先按来源补取批量模型，批量请求成功后仍未取得所需模型时，继续单集取流。
 - 签名头为 `x-khronos`、`x-ladon`、`x-argus`、`x-gorgon`、`x-helios`、`x-medusa`。签名使用最终 URL 和 gzip 后的 body。带 `x-ss-stub`、`x-ss-dp`、`lc`、`x-tt-store-region`、`x-tt-store-region-src`、`Content-Encoding: gzip` 与档案 cookie。实抓 query 将 `_rticket` 放在第 4 项。
 - 批量场景体使用 `device_level:3`、`use_server_dns:false`、`video_platform:1024` 与对应的 `dr_scene`。按条目 `content_type` 原样分组到 `mixed_video_id_map`。
 - 单集体顶层为 `biz_param`、`content_type`、`video_id`。实抓跳集口径用 `source:4`、`video_platform:3`、`need_all_video_definition:true`、`use_os_player:false`、`use_server_dns:false`。
@@ -211,12 +212,7 @@ outer_row.items[].background_selector.inner_rows[]`，与 panel_selector
 - ⚠️ **翻页必须带 `filter_ids`**：翻页请求 `offset=0` + session +
   filter_ids=已刷过的 series_id，服务端不做会话内去重，漏传会重复刷
   已看过的剧
-- ⚠️ **取流选路**（`play_url.rs`，见「取流端点」节）：批量暂存命中
-  （10 分钟 TTL）直接用；未命中的批量走 `PLAYER_MODEL_PATH`
-  （`multi_video_model/player/v1`），空响应、请求失败、响应不可用或条目不可播时回退
-  `MODEL_LIGHT_PATH`（`multi_video_model/v1/`）。单集走
-  `SINGLE_MODEL_PATH`（`video_model/v1/`），空/请求失败/响应不可用/无可播放流同样回退 light。
-  三路都带签名五件套（`api_call_model_light`）。
+- **取流选路**见「取流端点」节。模型暂存有效期为 10 分钟，首页候选固定使用 `preload/v1`。
   `mixed_video_id_map` 按**条目 content_type 原样串**分组（key 错配 →
   不发货；漫剧 feed ct=1004→"1004"、真人剧 ct=1→"1"、书城 cell 条目
   1001→"1001"）。未注册 content_type 不猜 key。
@@ -224,8 +220,7 @@ outer_row.items[].background_selector.inner_rows[]`，与 panel_selector
   **逗号串**（6 部一发），响应 `data[series_id]` 按剧分发。
 - `content_type` = **这一集所属剧的真实类型，随剧变**（官方样本
   1004/1/1001 各配其剧，不是协议常量）。
-- 单集链路（`fetch_play_url`）：批量暂存命中直接用 → 否则
-  `video_model/v1/`，空/请求失败/响应不可用/无可播放流再回退 light。vid→content_type 注册来源：
+- 单集链路（`fetch_play_url`）先检查模型暂存，再请求 `video_model/v1/`。vid→content_type 注册来源：
   推荐流解析（入口 vid）、分集档案解析（整剧各集，`video_data.content_type`）、
   批量分组、壳起播（整剧注册）。未注册报 `ContentTypeUnknown`，不填占位。
 - ⚠️ **不要用 landpage（找页筛选端点）当首页推荐**：匿名设备永远回

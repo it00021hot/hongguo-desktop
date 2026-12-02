@@ -9,8 +9,23 @@ use hongguo_store::Store;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackIntent {
-    Active,
-    StageNext,
+    Active(PlaybackOrigin),
+    StageNext(PlaybackOrigin),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackOrigin {
+    Feed,
+    Player,
+}
+
+impl PlaybackOrigin {
+    const fn model_scene(self) -> PlayerModelScene {
+        match self {
+            Self::Feed => PlayerModelScene::Preload,
+            Self::Player => PlayerModelScene::Player,
+        }
+    }
 }
 
 /// 显式文件路径优先；`preferOnline` 起播返回在线流及可选档位。
@@ -55,11 +70,8 @@ pub async fn resolve_play(
         }
     };
 
-    // 剧类型的持久来源：档案在库时整剧各集按 content_type 注册进取流注册表
-    //（连播后续集靠它）。类型未知（旧档案 0）跳过——不猜值，取流走单集占位。
-    if let Ok(Some(series)) = state.store.series_by_id(&request.series_id)
-        && series.content_type != 0
-    {
+    let series = state.store.series_by_id(&request.series_id)?;
+    if let Some(series) = series.as_ref().filter(|series| series.content_type != 0) {
         for ep in &series.episodes {
             hongguo_api::play_url::register_content_type(&ep.vid, series.content_type);
         }
@@ -69,36 +81,45 @@ pub async fn resolve_play(
 
     // 进度事件的 key 用前端认的 `{seriesId}:{vidIndex}` 形态
     let progress_key = format!("{}:{}", request.series_id, request.vid_index);
-    let prefetch_bytes = match intent {
-        PlaybackIntent::Active => {
+    let (prefetch_bytes, origin) = match intent {
+        PlaybackIntent::Active(origin) => {
             super::resolution::remember(
                 state,
                 &request.series_id,
                 request.definition,
                 request.reset_definition,
             )?;
-            None
+            (None, origin)
         }
-        PlaybackIntent::StageNext => {
+        PlaybackIntent::StageNext(origin) => {
             let budget = super::prefetch_budget(state).await;
             if budget.count == 0 || budget.bytes == 0 {
                 return Err(AppError::Media("下一集预取已关闭".into()));
             }
-            Some(budget.bytes)
+            (Some(budget.bytes), origin)
         }
     };
+    let selected_model = series
+        .filter(|series| series.content_type != 0)
+        .map(|series| (series.content_type, origin.model_scene()));
     match online::prepare(
         state,
         &vid,
         &progress_key,
         request.definition,
         prefetch_bytes,
+        selected_model,
     )
     .await
     {
         Ok(prepared) => {
-            if intent == PlaybackIntent::Active {
-                super::schedule_following_episodes(state, &request.series_id, request.vid_index);
+            if matches!(intent, PlaybackIntent::Active(_)) {
+                super::schedule_following_episodes(
+                    state,
+                    &request.series_id,
+                    request.vid_index,
+                    origin,
+                );
             }
             let direct = crate::capability_service::plays_direct(&prepared.codec);
             Ok(PlayResponse {
@@ -136,12 +157,13 @@ pub fn activate_staged(
     definition: u32,
     series_id: &str,
     episode: u32,
+    origin: PlaybackOrigin,
 ) {
     let cache = hongguo_stream::cache();
     if cache.current() != vid {
         cache.set_current(vid);
         online::resume_fill(state, vid, definition, &format!("{series_id}:{episode}"));
-        super::schedule_following_episodes(state, series_id, episode);
+        super::schedule_following_episodes(state, series_id, episode, origin);
     }
 }
 
@@ -225,12 +247,12 @@ pub fn local_playback_codec(path: &str) -> AppResult<String> {
     Ok(codec)
 }
 
-/// 首集预热只取该集模型。
+/// 预取指定分集范围的播放模型。
 pub(super) async fn prefetch_episode_models(
     state: &AppState,
     series_id: &str,
     episodes: std::ops::RangeInclusive<u32>,
-    scene: PlayerModelScene,
+    origin: PlaybackOrigin,
 ) {
     let store = state.store.clone();
     let id = series_id.to_owned();
@@ -254,6 +276,7 @@ pub(super) async fn prefetch_episode_models(
         return;
     }
     let env = state.api_env();
+    let scene = origin.model_scene();
     if let Err(error) =
         hongguo_api::play_url::fetch_play_scene(&map, scene, crate::device::stream_cap(), &env)
             .await
