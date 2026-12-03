@@ -8,6 +8,9 @@ pub enum AppError {
     #[error("网络请求失败: {0}")]
     Network(String),
 
+    #[error("网络请求失败: {0}")]
+    Transport(String),
+
     #[error("接口返回空响应: {0}")]
     EmptyResponse(String),
 
@@ -95,7 +98,7 @@ impl AppError {
     /// 前端 i18n 资源里的 key。
     pub fn i18n_key(&self) -> &'static str {
         match self {
-            AppError::Network(_) => "error.network",
+            AppError::Network(_) | AppError::Transport(_) => "error.network",
             AppError::EmptyResponse(_) => "error.emptyResponse",
             AppError::Signer(_) => "error.signer",
             AppError::PlaybackMaterials(_) => "error.playbackMaterials",

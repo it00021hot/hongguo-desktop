@@ -158,13 +158,23 @@ async fn attempt_registration(
         started.elapsed().as_millis()
     );
     match result {
-        Ok(registration) => Outcome::Activated(activate_registration(
-            state,
-            &mut meta,
-            &registration,
-            &request.reason,
-        )),
+        Ok(registration) => {
+            log::info!(
+                "[Device] 注册成功 device_id_tail={} install_id_tail={} new_user={} regime={}",
+                id_tail(&registration.device_id),
+                id_tail(&registration.install_id),
+                registration.new_user,
+                hongguo_api::register::REGISTER_REGIME
+            );
+            Outcome::Activated(activate_registration(
+                state,
+                &mut meta,
+                &registration,
+                &request.reason,
+            ))
+        }
         Err(RegisterAttemptError::Blocked(block)) => {
+            log::warn!("[Device] 注册被拒绝或限流: {block:?}");
             meta.last_register_error = Some("注册被拒绝或限流".into());
             if let Err(error) = persist_block(state, &mut meta, block) {
                 REGISTER_FORCE_BLOCK.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -175,6 +185,7 @@ async fn attempt_registration(
         Err(error) => {
             let retry = matches!(error, RegisterAttemptError::Transient(_));
             let error = AppError::from(error);
+            log::warn!("[Device] 注册失败（retry={retry}）: {error}");
             meta.last_register_error = Some(error.to_string());
             if let Err(error) = write_meta_strict(&state.store, &meta) {
                 return Outcome::Failed(error);
@@ -312,4 +323,10 @@ impl Drop for Job {
         self.run.complete_first(failed(&state, error));
         state.registration.finish(&self.run);
     }
+}
+
+/// 日志用的设备身份尾号：只留最后 4 位，避免把完整 device_id 写进日志。
+fn id_tail(id: &str) -> &str {
+    let start = id.len().saturating_sub(4);
+    id.get(start..).unwrap_or("")
 }

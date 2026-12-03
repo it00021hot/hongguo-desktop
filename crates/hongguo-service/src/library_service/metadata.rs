@@ -97,12 +97,17 @@ pub async fn collection_metadata(
     if missing.is_empty() {
         return Ok(metadata);
     }
+    let policy = crate::play_service::detail_request_policy(
+        &state,
+        hongguo_api::params::DetailScene::Preload,
+    )
+    .await;
     let env = state.api_env_from_settings(settings);
     let requested: HashSet<&str> = missing.iter().map(String::as_str).collect();
     // A partial result is not an availability verdict. A valid long series may
     // be omitted from the mixed preload response but resolve when queried alone.
     if missing.len() > 1 {
-        match detail::fetch_episode_lists_batch(&missing, &env).await {
+        match detail::fetch_episode_lists_batch(&missing, policy, &env).await {
             Ok(series) => {
                 for item in series {
                     if requested.contains(item.series_id.as_str()) && !item.title.trim().is_empty()
@@ -131,7 +136,7 @@ pub async fn collection_metadata(
         .map(|id| {
             let env = &env;
             async move {
-                let item = match detail::fetch_episode_list(&id, env).await {
+                let item = match detail::fetch_episode_list(&id, policy, env).await {
                     Ok(item) if item.series_id == id && !item.title.trim().is_empty() => {
                         ready(item)
                     }

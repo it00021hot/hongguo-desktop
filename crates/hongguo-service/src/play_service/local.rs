@@ -2,14 +2,15 @@
 
 use super::{online, position};
 use crate::app_state::AppState;
-use hongguo_api::params::PlayerModelScene;
-use hongguo_common::model::{PlayRequest, PlayResponse};
+use hongguo_api::params::{ModelPrefetchEntrance, PlayerModelScene};
+use hongguo_common::model::{PlayRequest, PlayResponse, Series};
 use hongguo_common::{AppError, AppResult};
 use hongguo_store::Store;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackIntent {
     Active(PlaybackOrigin),
+    Reload(PlaybackOrigin),
     StageNext(PlaybackOrigin),
 }
 
@@ -48,32 +49,22 @@ pub async fn resolve_play(
 
     crate::cold_start::wait(state).await?;
 
-    // 兜底走在线流。vid 取自**剧集档案的分集表**（解析剧集时写入）——任务表只记下载进度，
-    // 没下过的集在那里查不到 vid。档案里查不到就当场解析一次：播放页会同时发「拉分集」
-    // 和「起播」两个请求，起播先到是常态，不补一次解析第一下点开必然报「缺少 vid」。
-    let known = episode_vid(&state.store, &request.series_id, request.vid_index);
-    let vid = match known {
-        Some(vid) => vid,
-        None => {
-            log::info!(
-                "[Play] {} 还没解析过，先解析出第 {} 集的 vid",
-                request.series_id,
-                request.vid_index
-            );
-            let env = state.api_env();
-            let series =
-                crate::series_service::resolver::resolve_series(&request.series_id, &env).await?;
-            crate::series_service::registry::upsert_and_persist(state, series)?;
-            episode_vid(&state.store, &request.series_id, request.vid_index).ok_or_else(|| {
-                AppError::NotFound(format!("解析后仍找不到第 {} 集的 vid", request.vid_index))
-            })?
-        }
-    };
-
-    let series = state.store.series_by_id(&request.series_id)?;
-    if let Some(series) = series.as_ref().filter(|series| series.content_type != 0) {
-        for ep in &series.episodes {
-            hongguo_api::play_url::register_content_type(&ep.vid, series.content_type);
+    let series = resolve_episode_archive(state, request).await?;
+    let episode = series
+        .episodes
+        .iter()
+        .find(|ep| ep.vid_index == request.vid_index && !ep.vid.trim().is_empty())
+        .ok_or_else(|| AppError::NotFound(format!("找不到第 {} 集的 vid", request.vid_index)))?;
+    if episode
+        .playback
+        .is_some_and(|metadata| metadata.disable_play)
+    {
+        return Err(AppError::Rejected("详情标记该分集不可播放".into()));
+    }
+    let vid = &episode.vid;
+    for ep in &series.episodes {
+        if let Some(metadata) = ep.playback {
+            hongguo_api::play_url::register_episode_playback(&ep.vid, metadata);
         }
     }
 
@@ -82,7 +73,7 @@ pub async fn resolve_play(
     // 进度事件的 key 用前端认的 `{seriesId}:{vidIndex}` 形态
     let progress_key = format!("{}:{}", request.series_id, request.vid_index);
     let (prefetch_bytes, origin) = match intent {
-        PlaybackIntent::Active(origin) => {
+        PlaybackIntent::Active(origin) | PlaybackIntent::Reload(origin) => {
             super::resolution::remember(
                 state,
                 &request.series_id,
@@ -93,61 +84,128 @@ pub async fn resolve_play(
         }
         PlaybackIntent::StageNext(origin) => {
             let budget = super::prefetch_budget(state).await;
-            if budget.count == 0 || budget.bytes == 0 {
+            if origin == PlaybackOrigin::Player && (budget.count == 0 || budget.bytes == 0) {
                 return Err(AppError::Media("下一集预取已关闭".into()));
             }
             (Some(budget.bytes), origin)
         }
     };
-    let selected_model = series
-        .filter(|series| series.content_type != 0)
-        .map(|series| (series.content_type, origin.model_scene()));
-    match online::prepare(
+    let staged_content_type = match intent {
+        PlaybackIntent::StageNext(PlaybackOrigin::Player) => Some(
+            episode
+                .playback
+                .and_then(|metadata| metadata.content_type)
+                .unwrap_or(1),
+        ),
+        PlaybackIntent::Active(_)
+        | PlaybackIntent::Reload(_)
+        | PlaybackIntent::StageNext(PlaybackOrigin::Feed) => None,
+    };
+    let prepared = online::prepare(
         state,
-        &vid,
+        vid,
         &progress_key,
         request.definition,
         prefetch_bytes,
-        selected_model,
+        online::ModelRequest {
+            staged_content_type,
+            scene: origin.model_scene(),
+            episode_metadata: episode.playback,
+            from_video_id: request.from_video_id.as_deref(),
+            force_reload: matches!(intent, PlaybackIntent::Reload(_)),
+        },
     )
-    .await
-    {
-        Ok(prepared) => {
-            if matches!(intent, PlaybackIntent::Active(_)) {
-                super::schedule_following_episodes(
-                    state,
-                    &request.series_id,
-                    request.vid_index,
-                    origin,
-                );
-            }
-            let direct = crate::capability_service::plays_direct(&prepared.codec);
-            Ok(PlayResponse {
-                url: prepared.url,
-                online: true,
-                resume_at,
-                error: String::new(),
-                error_kind: String::new(),
-                definition: prepared.definition,
-                automatic_definition: prepared.automatic_definition,
-                definitions: prepared.definitions,
-                codec: prepared.codec,
-                direct,
-            })
-        }
-        Err(e) => Ok(PlayResponse {
-            url: String::new(),
-            online: true,
-            resume_at,
-            error: e.to_string(),
-            error_kind: e.i18n_key().to_owned(),
-            definition: 0,
-            automatic_definition: false,
-            definitions: Vec::new(),
-            codec: String::new(),
-            direct: false,
-        }),
+    .await?;
+    if matches!(
+        intent,
+        PlaybackIntent::Active(PlaybackOrigin::Player)
+            | PlaybackIntent::Reload(PlaybackOrigin::Player)
+    ) {
+        super::schedule_following_episodes(state, &request.series_id, request.vid_index);
     }
+    let direct = crate::capability_service::plays_direct(&prepared.codec);
+    Ok(PlayResponse {
+        url: prepared.url,
+        online: true,
+        resume_at,
+        definition: prepared.definition,
+        automatic_definition: prepared.automatic_definition,
+        definitions: prepared.definitions,
+        codec: prepared.codec,
+        direct,
+    })
+}
+
+async fn resolve_episode_archive(state: &AppState, request: &PlayRequest) -> AppResult<Series> {
+    if let Some(series) = state.store.series_by_id(&request.series_id)?
+        && series.episodes.iter().any(|ep| {
+            ep.vid_index == request.vid_index && !ep.vid.trim().is_empty() && ep.playback.is_some()
+        })
+    {
+        return Ok(series);
+    }
+    refresh_playback_archive(state, &request.series_id).await
+}
+
+async fn refresh_playback_archive(state: &AppState, series_id: &str) -> AppResult<Series> {
+    let series = crate::series_service::resolve(series_id, state).await?;
+    crate::series_service::registry::upsert_and_persist(state, series)?;
+    state
+        .store
+        .series_by_id(series_id)?
+        .ok_or_else(|| AppError::NotFound(series_id.to_owned()))
+}
+
+pub async fn prefetch_homepage_next_model(
+    state: &AppState,
+    series_id: &str,
+    current_index: u32,
+    next_index: u32,
+) -> AppResult<bool> {
+    let Some(series) = crate::series_service::registry::cached(state, series_id).await? else {
+        return Ok(false);
+    };
+    let Some(current) = series
+        .episodes
+        .iter()
+        .find(|ep| ep.vid_index == current_index)
+    else {
+        return Ok(false);
+    };
+    let Some(next) = series
+        .episodes
+        .iter()
+        .filter(|ep| ep.vid_index > current_index)
+        .min_by_key(|ep| ep.vid_index)
+        .filter(|ep| ep.vid_index == next_index && !ep.vid.trim().is_empty())
+    else {
+        return Ok(false);
+    };
+    if next.playback.is_some_and(|metadata| metadata.disable_play) {
+        return Ok(false);
+    }
+    let Some(content_type) = hongguo_api::play_url::feed_content_type(&current.vid)
+        .or_else(|| current.playback.and_then(|metadata| metadata.content_type))
+    else {
+        return Ok(false);
+    };
+    crate::cold_start::wait(state).await?;
+    let rules = super::prefetch::policy(state).await.rules;
+    if rules.homepage_next_interval.is_none() {
+        return Ok(false);
+    }
+    let policy = super::request_policy_at(state, &rules);
+    let cap = crate::device::stream_cap();
+    hongguo_api::play_url::fetch_play_scene(
+        &[(content_type, next.vid.clone())],
+        PlayerModelScene::Preload,
+        Some(ModelPrefetchEntrance::HomepageNext),
+        cap,
+        policy,
+        &state.api_env(),
+    )
+    .await?;
+    Ok(hongguo_api::play_url::cached_play(&next.vid, None, cap).is_some())
 }
 
 /// An already warmed stream gains foreground priority only when selected.
@@ -163,7 +221,9 @@ pub fn activate_staged(
     if cache.current() != vid {
         cache.set_current(vid);
         online::resume_fill(state, vid, definition, &format!("{series_id}:{episode}"));
-        super::schedule_following_episodes(state, series_id, episode, origin);
+        if origin == PlaybackOrigin::Player {
+            super::schedule_following_episodes(state, series_id, episode);
+        }
     }
 }
 
@@ -224,8 +284,6 @@ fn local_file_response(path: &str, url: String, resume_at: f64) -> AppResult<Pla
         url,
         online: false,
         resume_at,
-        error: String::new(),
-        error_kind: String::new(),
         definition: 0,
         automatic_definition: false,
         definitions: Vec::new(),
@@ -254,32 +312,50 @@ pub(super) async fn prefetch_episode_models(
     episodes: std::ops::RangeInclusive<u32>,
     origin: PlaybackOrigin,
 ) {
-    let store = state.store.clone();
-    let id = series_id.to_owned();
-    let Ok(Ok(Some(series))) =
-        crate::runtime::spawn_blocking(move || store.series_by_id(&id)).await
+    let Ok(Some(mut series)) = crate::series_service::registry::cached(state, series_id).await
     else {
         return;
     };
-    if series.content_type == 0 {
-        return;
-    }
-    let vids: Vec<_> = series
-        .episodes
-        .into_iter()
-        .filter(|ep| episodes.contains(&ep.vid_index))
-        .map(|ep| ep.vid)
-        .collect();
-    let map = std::collections::BTreeMap::from([(series.content_type.to_string(), vids)]);
     if let Err(error) = crate::cold_start::wait(state).await {
         log::warn!("[Play] 模型预取等待设备身份失败: {error}");
         return;
     }
+    if series
+        .episodes
+        .iter()
+        .any(|episode| episodes.contains(&episode.vid_index) && episode.playback.is_none())
+    {
+        match refresh_playback_archive(state, series_id).await {
+            Ok(updated) => series = updated,
+            Err(error) => log::warn!("[Play] 预取更新分集档案失败: {error}"),
+        }
+    }
+    let candidates: Vec<_> = series
+        .episodes
+        .into_iter()
+        .filter(|ep| episodes.contains(&ep.vid_index))
+        .filter_map(|ep| {
+            ep.playback
+                .filter(|metadata| !metadata.disable_play)
+                .map(|metadata| (metadata.content_type.unwrap_or(1), ep.vid))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
     let env = state.api_env();
     let scene = origin.model_scene();
-    if let Err(error) =
-        hongguo_api::play_url::fetch_play_scene(&map, scene, crate::device::stream_cap(), &env)
-            .await
+    let policy = super::model_request_policy(state).await;
+    let entrance = (origin == PlaybackOrigin::Player).then_some(ModelPrefetchEntrance::PlayerNext);
+    if let Err(error) = hongguo_api::play_url::fetch_play_scene(
+        &candidates,
+        scene,
+        entrance,
+        crate::device::stream_cap(),
+        policy,
+        &env,
+    )
+    .await
     {
         log::warn!("[Play] {scene:?} 模型预取失败: {error}");
     }

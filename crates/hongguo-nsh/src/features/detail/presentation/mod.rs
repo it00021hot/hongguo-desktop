@@ -7,8 +7,10 @@ pub(super) fn render(state: DetailState) -> View {
         nav,
         result,
         metadata,
+        resolving,
         social,
         resume,
+        selected_episode,
         related,
         session,
         id,
@@ -18,7 +20,7 @@ pub(super) fn render(state: DetailState) -> View {
     let prefill = stored(prefill);
     let upcoming = computed(move || {
         prefill.with(|seed| seed.is_some())
-            && !result.loading()
+            && !resolving.get()
             && result.with(|series| series.is_none())
             && result.error().is_some()
     });
@@ -38,14 +40,14 @@ pub(super) fn render(state: DetailState) -> View {
         metadata.with(|meta| meta.map(|meta| meta.intro.clone()).unwrap_or_default())
     });
     let tab = signal("episodes");
-    let selected_episode = computed(move || {
-        if resume.error().is_some() {
-            return None;
-        }
-        let last = resume.get().flatten();
-        result.with(|series| {
-            series.and_then(|series| crate::features::player::start_episode(series, last).ok())
-        })
+    let resume_error = computed(move || match resume.state() {
+        ResourceState::Ready => resume.with(|value| {
+            value
+                .filter(|value| value.generation == session.identity())
+                .and_then(|value| value.history_error.clone())
+        }),
+        ResourceState::Errored => resume.error(),
+        _ => None,
     });
     let header = move || {
         crate::features::detail::presentation::detail_section()
@@ -72,7 +74,7 @@ pub(super) fn render(state: DetailState) -> View {
         .child(view().mt_5().flex_row().gap_2().style_when(upcoming,|style|style.hidden())
             .child(crate::features::detail::presentation::detail_action(move || selected_episode.get().filter(|index|*index>1).map_or_else(||tr("detail.playFirst"),|index|tr("detail.continueEpisode").replace("{index}",&index.to_string()).into()), ui::Icon::Play, true)
                 .style_when(move ||window().width.0<768.0,|style|style.w_full())
-                .disabled(move || resume.loading() ||selected_episode.get().is_none())
+                .disabled(move || selected_episode.get().is_none())
                 .on_press(move || { if let Some((id,index)) = result.with(|series| series.and_then(|series| selected_episode.get_untracked().map(|episode| (series.series_id.clone(),episode)))) { nav.push(Route::Player(id,index)); } }))
             .child(crate::features::detail::presentation::detail_action(move || tr(if social.collected.get() { "detail.collected" } else { "detail.collect" }), ui::Icon::Collections, false)
                 .style_when(move ||window().width.0<768.0,|style|style.hidden()).disabled(social.busy).selected(social.collected).on_press(move || social.collect()))
@@ -94,9 +96,9 @@ pub(super) fn render(state: DetailState) -> View {
             )))
         .child(ui::transient_notice(social.feedback))
         .child(when(move ||!social.load_error.get().is_empty(),move ||error_state(social.load_error,move ||social.retry())))
-        .child(when(move ||resume.error().is_some(),move ||error_state(move ||resume.error().map_or_else(SharedString::default,|error|error.text()),move ||resume.refetch())))
+        .child(when(move ||resume_error.get().is_some(),move ||error_state(move ||resume_error.get().map_or_else(SharedString::default,|error|error.text()),move ||resume.refetch())))
         .child(when(move ||metadata.with(|meta|meta.is_some_and(|meta|!meta.record_number.is_empty())),move ||text(move ||metadata.with(|meta|meta.map(|meta|meta.record_number.clone()).unwrap_or_default())).mt_4().text_xs().font_weight(FontWeight::NORMAL).text_color(move ||nsh_base::theme().muted_foreground.opacity(0.7))))
-        .child(when(move || result.loading(), move || ui::status(move || tr("common.resolving"))))
+        .child(when(resolving, move || ui::status(move || tr("common.resolving"))))
         .child(when(move || result.error().is_some()&&!upcoming.get(), move || error_state(move || result.error().map_or_else(SharedString::default, |error| error.text()), move || result.refetch())))
         .child(ui::tabs().mt_8()
             .child(ui::tab(move || format!("{} {}", tr("detail.tabEpisodes"), result.with(|series| series.map_or(0, |series| series.episodes.len())))).selected(move || tab.get() == "episodes").on_press(move || tab.set("episodes")))

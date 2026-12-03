@@ -46,7 +46,7 @@ pub struct Series {
     /// 旧档案缓存缺省 0 = 不显示）
     #[serde(default)]
     pub followed_cnt: i64,
-    /// 剧的条目类型（官方 content_type：漫剧 1004 / 真人剧 1 / 书城条目 1001…）：真播批量分组 key 与单集请求 content_type 的持久来源，起播时整剧各集按它注册进取流注册表；0 = 未知（旧档案缓存），取流走单集占位值（服务端对该字段容错）。
+    /// 剧级条目类型，旧档案缺失时为 0。
     #[serde(default)]
     pub content_type: i64,
     #[serde(default)]
@@ -70,6 +70,8 @@ pub struct Episode {
     /// 平台侧的 vid
     #[serde(default)]
     pub vid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback: Option<EpisodePlaybackMetadata>,
     #[serde(default)]
     pub title: String,
     /// 落盘后的文件名（不含扩展名）
@@ -84,4 +86,15 @@ pub struct Episode {
     /// 旧档案缓存缺省 0）
     #[serde(default)]
     pub duration: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpisodePlaybackMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_platform: Option<i64>,
+    #[serde(default)]
+    pub disable_play: bool,
 }

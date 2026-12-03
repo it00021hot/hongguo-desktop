@@ -3,7 +3,7 @@ use std::ops::Range;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::codec_of;
+use super::{codec_of, is_media_url};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Track {
@@ -93,12 +93,7 @@ impl Track {
 }
 
 fn media_url(source: &str) -> Option<String> {
-    let url = reqwest::Url::parse(source).ok()?;
-    (matches!(url.scheme(), "https" | "http")
-        && url.host().is_some()
-        && url.username().is_empty()
-        && url.password().is_none())
-    .then(|| source.to_owned())
+    is_media_url(source).then(|| source.to_owned())
 }
 
 pub(super) fn tracks(model: &Value) -> Option<Tracks<'_>> {

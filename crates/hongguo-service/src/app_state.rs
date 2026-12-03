@@ -25,6 +25,7 @@ pub struct AppStateInner {
     device_generation: AtomicU64,
     pub(crate) registration: crate::cold_start::RegistrationCoordinator,
     pub(crate) prefetch_policy: crate::play_service::PrefetchCache,
+    pub(crate) started_at: std::time::Instant,
     pub(crate) playback_resolution: crate::play_service::resolution::ResolutionState,
     /// 登录流程的 csrf 凭据（send_code 下发，sms_login 消费后清除）。
     /// 不落库：发码会话本身分钟级有效，重启即重新发码。
@@ -48,6 +49,7 @@ impl AppStateInner {
         device: hongguo_signer::device::DeviceProfile,
         settings: Settings,
         queue: DownloadQueue,
+        started_at: std::time::Instant,
     ) -> Self {
         if store.db_path() != std::path::Path::new(":memory:") {
             hongguo_api::metasec::configure_app(Arc::new(SdkSessionStore(store.clone())));
@@ -59,6 +61,7 @@ impl AppStateInner {
             device_generation: AtomicU64::new(0),
             registration: Default::default(),
             prefetch_policy: Default::default(),
+            started_at,
             playback_resolution: Default::default(),
             login_csrf: RwLock::new(None),
             login_mfa: RwLock::new(None),

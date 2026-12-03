@@ -12,15 +12,39 @@ pub mod resume;
 
 pub use hongguo_api::prefetch_policy::DEFAULT_PREFETCH_COUNT;
 pub(crate) use prefetch::PrefetchCache;
-pub use prefetch::prefetch_budget;
+pub use prefetch::{homepage_next_episode_interval, prefetch_budget};
 
-/// 按当前播放来源及预算预取同剧后续集。
-pub fn schedule_following_episodes(
+pub(crate) async fn model_request_policy(
     state: &AppState,
-    series_id: &str,
-    current_vid_index: u32,
-    origin: local::PlaybackOrigin,
-) {
+) -> hongguo_api::params::ModelRequestPolicy {
+    let policy = prefetch::policy(state).await;
+    request_policy_at(state, &policy.rules)
+}
+
+pub(crate) async fn detail_request_policy(
+    state: &AppState,
+    scene: hongguo_api::params::DetailScene,
+) -> hongguo_api::params::DetailRequestPolicy {
+    let policy = prefetch::policy(state).await.rules.detail_request;
+    hongguo_api::params::DetailRequestPolicy { scene, ..policy }
+}
+
+fn request_policy_at(
+    state: &AppState,
+    rules: &hongguo_api::prefetch_policy::PrefetchRules,
+) -> hongguo_api::params::ModelRequestPolicy {
+    let elapsed_ms = state.started_at.elapsed().as_millis();
+    let cold_start_dns = rules
+        .cold_dns_window_ms
+        .is_some_and(|window| window == 0 || (elapsed_ms > 0 && elapsed_ms <= u128::from(window)));
+    hongguo_api::params::ModelRequestPolicy {
+        cold_start_dns,
+        ..rules.model_request
+    }
+}
+
+/// 为独立播放器预取同剧后续集。
+pub fn schedule_following_episodes(state: &AppState, series_id: &str, current_vid_index: u32) {
     let online_state = state.clone();
     let sid = series_id.to_string();
     crate::runtime::spawn(async move {
@@ -33,7 +57,7 @@ pub fn schedule_following_episodes(
             &online_state,
             &sid,
             current_vid_index.saturating_add(1)..=current_vid_index.saturating_add(count),
-            origin,
+            local::PlaybackOrigin::Player,
         )
         .await;
         for offset in 1..=count {

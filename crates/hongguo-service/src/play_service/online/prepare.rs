@@ -1,15 +1,17 @@
 //! 取流准备与预取编排：解析档位、抢取流权、复用/等待在途取流、连播预取。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use hongguo_api::params::PlayerModelScene;
-use hongguo_common::model::VideoDefinition;
+use hongguo_api::params::{
+    ModelPrefetchEntrance, PlayerModelScene, SingleModelRequest, SingleModelSource,
+};
+use hongguo_common::model::{EpisodePlaybackMetadata, VideoDefinition};
 use hongguo_common::{AppError, AppResult};
 use hongguo_stream::{StreamCache, cache};
 use parking_lot::Mutex;
 
-use super::fill::{fill, resume_fill};
+use super::fill::{FillError, fill, finish_fill, resume_fill};
 use crate::app_state::AppState;
 
 /// `(vid, definition) → codec_type`：缓存命中时仍要知道要不要走兼容转码。
@@ -55,16 +57,17 @@ static PREFETCH_SLOTS: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(PREFETCH_CONCURRENCY);
 
 /// 缺少条目类型时先拉本剧分集档案。同一次取流沿用同一设备快照。
-async fn fetch_with_registry(
+pub(crate) async fn fetch_with_registry(
     state: &AppState,
     vid: &str,
     progress_key: &str,
     definition: Option<u32>,
     cap: hongguo_api::stream_pick::DecoderCapability,
+    request: SingleModelRequest<'_>,
 ) -> AppResult<hongguo_api::play_url::PlayInfo> {
     crate::cold_start::wait(state).await?;
     let env = state.api_env();
-    match hongguo_api::play_url::fetch_play_url(vid, definition, cap, &env).await {
+    match hongguo_api::play_url::fetch_play_url(vid, definition, cap, request, &env).await {
         Ok(p) => Ok(p),
         Err(e @ AppError::ContentTypeUnknown(_)) => {
             // progress_key 形如 "{series_id}:{vid_index}"
@@ -72,8 +75,13 @@ async fn fetch_with_registry(
             if series_id.is_empty() || !series_id.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(e);
             }
-            hongguo_api::detail::fetch_episode_list(series_id, &env).await?;
-            hongguo_api::play_url::fetch_play_url(vid, definition, cap, &env).await
+            let detail = super::super::detail_request_policy(
+                state,
+                hongguo_api::params::DetailScene::Player,
+            )
+            .await;
+            hongguo_api::detail::fetch_episode_list(series_id, detail, &env).await?;
+            hongguo_api::play_url::fetch_play_url(vid, definition, cap, request, &env).await
         }
         Err(e) => Err(e),
     }
@@ -91,17 +99,25 @@ pub struct Prepared {
     pub codec: String,
 }
 
+pub(in crate::play_service) struct ModelRequest<'a> {
+    pub scene: PlayerModelScene,
+    pub staged_content_type: Option<i64>,
+    pub episode_metadata: Option<EpisodePlaybackMetadata>,
+    pub from_video_id: Option<&'a str>,
+    pub force_reload: bool,
+}
+
 /// 准备在线播放，返回流地址与档位信息。
 ///
 /// 缓存按 (vid, 档位) 分条目（见 [`hongguo_stream`]），所以切清晰度
 /// 既不用下载、也不会动到正在播的那一档：切回去直接命中内存里的旧数据。
-pub async fn prepare(
+pub(in crate::play_service) async fn prepare(
     state: &AppState,
     vid: &str,
     progress_key: &str,
     definition: Option<u32>,
     prefetch_bytes: Option<u64>,
-    selected_model: Option<(i64, PlayerModelScene)>,
+    model: ModelRequest<'_>,
 ) -> AppResult<Prepared> {
     let vid = vid.trim();
     if vid.is_empty() {
@@ -124,7 +140,9 @@ pub async fn prepare(
     // 贵的那一步（整集下载 + 解密）要等拿到取流权之后才发生。
     let cap = crate::device::stream_cap();
     // 预取已留下流表 + ready 档时，跳过取流表网络往返，直接按既有政策选档起播。
-    if hongguo_api::play_url::cached_play(vid, definition, cap).is_some()
+    let has_model =
+        !model.force_reload && hongguo_api::play_url::cached_play(vid, definition, cap).is_some();
+    if has_model
         && let Ok(selection) = super::super::resolution::select(
             state,
             vid,
@@ -137,19 +155,54 @@ pub async fn prepare(
     {
         // 只续填选中档：其它档若一并升格会把多路整集灌进内存。
         if prefetch_bytes.is_none() {
+            log::debug!(
+                "[Online] 复用播放模型及已就绪媒体 vid={vid} definition={}",
+                selection.play.definition
+            );
             resume_fill(state, vid, selection.play.definition, progress_key);
         }
         return Ok(hit);
     }
-    if let Some((content_type, scene)) = selected_model
-        && hongguo_api::play_url::cached_play(vid, definition, cap).is_none()
+    let playback_policy = if has_model {
+        super::super::prefetch::current_policy(state)
+    } else {
+        super::super::prefetch::policy(state).await
+    };
+    let policy = super::super::request_policy_at(state, &playback_policy.rules);
+    if let Some(content_type) = model.staged_content_type
+        && !has_model
     {
-        let selected = BTreeMap::from([(content_type.to_string(), vec![vid.to_owned()])]);
+        let selected = [(content_type, vid.to_owned())];
         let env = state.api_env();
-        let count = hongguo_api::play_url::fetch_play_scene(&selected, scene, cap, &env).await?;
-        log::info!("[Play] 请求分集模型 vid={vid} scene={scene:?} count={count}");
+        hongguo_api::play_url::fetch_play_scene(
+            &selected,
+            model.scene,
+            Some(ModelPrefetchEntrance::PlayerNext),
+            cap,
+            policy,
+            &env,
+        )
+        .await?;
     }
-    fetch_with_registry(state, vid, progress_key, definition, cap).await?;
+    if prefetch_bytes == Some(0) {
+        return Err(AppError::Media("下一集媒体预取已关闭".into()));
+    }
+    let source = match (model.scene, prefetch_bytes) {
+        (PlayerModelScene::Preload, None) => SingleModelSource::Feed,
+        _ => SingleModelSource::Player,
+    };
+    let request = SingleModelRequest {
+        policy,
+        source,
+        episode_metadata: model.episode_metadata,
+        from_video_id: model.from_video_id,
+        force_reload: model.force_reload,
+    };
+    if prefetch_bytes.is_none() {
+        fetch_with_registry(state, vid, progress_key, definition, cap, request).await?;
+    } else if hongguo_api::play_url::cached_play(vid, definition, cap).is_none() {
+        return Err(AppError::StreamMiss("下一集预取未取得播放模型".into()));
+    }
     let selection = super::super::resolution::select(
         state,
         vid,
@@ -227,10 +280,12 @@ pub async fn prepare(
             log::warn!("[Online] 填充 {owned} 失败: {e}");
             if c.remove_generation(&generation) {
                 prune_codecs(c);
-                hongguo_api::play_url::invalidate_model(&owned);
+                if matches!(e, FillError::Failed(_)) {
+                    hongguo_api::play_url::invalidate_model(&owned);
+                }
             }
         } else {
-            c.end_fetch(&generation);
+            finish_fill(&state, generation, &owned, &owned_key);
         }
     });
 
@@ -273,14 +328,9 @@ pub async fn prefetch_stream(
     crate::cold_start::wait(state).await?;
     let c = cache();
     // 预取与起播共用内置解码约束，缓存中不放入无法播放的流。
-    match fetch_with_registry(state, vid, progress_key, None, crate::device::stream_cap()).await {
-        Ok(_) => {}
-        Err(e) => {
-            // 失败被忽略 = 降级（用户播到时现场取流），warn 留痕供排障定案。
-            log::warn!("[Online] 预取 {vid} 取流表失败（忽略，播到时现场取）: {e}");
-            return Ok(());
-        }
-    };
+    if hongguo_api::play_url::cached_play(vid, None, crate::device::stream_cap()).is_none() {
+        return Ok(());
+    }
     let play = super::super::resolution::select(
         state,
         vid,
@@ -331,10 +381,12 @@ pub async fn prefetch_stream(
             log::warn!("[Online] 预取填充 {owned} 失败: {e}");
             if c.remove_generation(&generation) {
                 prune_codecs(c);
-                hongguo_api::play_url::invalidate_model(&owned);
+                if matches!(e, FillError::Failed(_)) {
+                    hongguo_api::play_url::invalidate_model(&owned);
+                }
             }
         } else {
-            c.end_fetch(&generation);
+            finish_fill(&state, generation, &owned, &owned_key);
         }
     });
     Ok(())

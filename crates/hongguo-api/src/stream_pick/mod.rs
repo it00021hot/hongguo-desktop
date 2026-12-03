@@ -1,5 +1,4 @@
 //! 清晰度择优：从 `video_list` 里挑出最该下的那一条。
-//! ⚠️ 流元数据全在 `video_meta` 子对象、`definition` 带 `p` 后缀——照旧 schema 读会全取到 0；
 //! 播放使用内置解码约束；下载允许按独立的编码能力选择源文件。
 
 mod model;
@@ -16,6 +15,84 @@ use serde_json::Value;
 const UNRANKED_CODEC: u8 = 3;
 /// `bytevc2` 可播时的偏好位（次于 bytevc1；需 `cap.bytevc2`）。
 const BYTEVC2_RANK: u8 = 2;
+const LEGACY_STREAM_KEYS: [&str; 8] = [
+    "video_1", "video_2", "video_3", "video_4", "video_5", "video_6", "video_7", "video_8",
+];
+
+#[derive(Clone, Copy)]
+pub(crate) enum VideoCandidate<'a> {
+    Nested(&'a Value),
+    Legacy(&'a Value),
+}
+
+impl<'a> VideoCandidate<'a> {
+    fn metadata(self) -> Option<&'a Value> {
+        match self {
+            Self::Nested(entry) => entry.get("video_meta"),
+            Self::Legacy(entry) => Some(entry),
+        }
+    }
+
+    fn codec(self) -> Option<&'a str> {
+        self.metadata()?.get("codec_type")?.as_str()
+    }
+
+    pub(crate) fn file_hash(self) -> Option<&'a str> {
+        self.metadata()?.get("file_hash")?.as_str()
+    }
+
+    fn dimension(self, key: &str) -> u32 {
+        self.metadata()
+            .and_then(|metadata| metadata.get(key))
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as u32
+    }
+
+    fn url(self) -> Option<&'a str> {
+        match self {
+            Self::Nested(entry) => main_url(entry),
+            Self::Legacy(entry) => main_url(entry).filter(|url| {
+                entry.get("encrypt_info").is_none_or(Value::is_null) && is_media_url(url)
+            }),
+        }
+    }
+
+    pub(crate) fn score(self) -> StreamScore {
+        let metadata = self.metadata();
+        let definition = metadata
+            .and_then(|value| value.get("definition"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let bitrate = metadata
+            .and_then(|value| value.get("bitrate").or_else(|| value.get("real_bitrate")))
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as u32;
+
+        StreamScore {
+            def_num: parse_definition(definition),
+            pixels: self
+                .dimension("vwidth")
+                .saturating_mul(self.dimension("vheight")),
+            codec_rank: codec_rank(self.codec().unwrap_or_default()),
+            bitrate,
+        }
+    }
+}
+
+fn muxed_streams(model: &Value) -> impl Iterator<Item = VideoCandidate<'_>> {
+    let list = model.get("video_list");
+    let array = list.and_then(Value::as_array);
+    let legacy = list.and_then(Value::as_object);
+    array
+        .into_iter()
+        .flatten()
+        .map(VideoCandidate::Nested)
+        .chain(
+            LEGACY_STREAM_KEYS
+                .into_iter()
+                .filter_map(move |key| legacy?.get(key).map(VideoCandidate::Legacy)),
+        )
+}
 
 /// 编码偏好：HEVC > bytevc1 > bytevc2 > 其余。
 fn codec_rank(codec: &str) -> u8 {
@@ -31,16 +108,22 @@ fn codec_rank(codec: &str) -> u8 {
 
 /// `video_meta.codec_type`，取不到按空串处理。
 fn codec_of(v: &Value) -> &str {
-    v.get("video_meta")
-        .and_then(|m| m.get("codec_type"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
+    VideoCandidate::Nested(v).codec().unwrap_or_default()
 }
 
 fn main_url(v: &Value) -> Option<&str> {
     v.get("main_url")?
         .as_str()
         .filter(|url| !url.trim().is_empty())
+}
+
+fn is_media_url(source: &str) -> bool {
+    reqwest::Url::parse(source).is_ok_and(|url| {
+        matches!(url.scheme(), "https" | "http")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
 }
 
 /// 内置软解器能解的编码：HEVC 系（服务端称 `h265` / `bytevc1`，容器里是 `hvc1` / `hev1`）
@@ -59,7 +142,10 @@ pub fn builtin_decodable(codec: &str) -> bool {
 /// [`DecoderCapability::builtin_only`] 下口径反过来——只有认得出、内置解码器能解的才算，
 /// 没报编码的不赌。
 pub fn is_playable(v: &Value, cap: DecoderCapability) -> bool {
-    let codec = codec_of(v);
+    codec_is_playable(codec_of(v), cap)
+}
+
+fn codec_is_playable(codec: &str, cap: DecoderCapability) -> bool {
     if cap.builtin_only {
         return builtin_decodable(codec)
             && (cap.bytevc2 || !hongguo_media_types::codec::is_bytevc2(codec));
@@ -81,14 +167,15 @@ pub fn refused_codecs(model: &Value, cap: DecoderCapability) -> Option<String> {
         return None;
     }
     let mut offered: Vec<&str> = Vec::new();
-    for stream in model.get("video_list")?.as_array()? {
-        if main_url(stream).is_none() {
+    for stream in muxed_streams(model) {
+        if stream.url().is_none() {
             continue;
         }
-        if is_playable(stream, cap) {
+        let codec = stream.codec().unwrap_or_default();
+        if codec_is_playable(codec, cap) {
             return None;
         }
-        let codec = match codec_of(stream) {
+        let codec = match codec {
             "" => "未标注",
             codec => codec,
         };
@@ -101,35 +188,7 @@ pub fn refused_codecs(model: &Value, cap: DecoderCapability) -> Option<String> {
 
 /// 计算一条流在指定能力模式下的分数。
 pub fn stream_score(v: &Value) -> StreamScore {
-    let meta = v.get("video_meta");
-
-    let definition = meta
-        .and_then(|m| m.get("definition"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-
-    let dim = |key: &str| -> u32 {
-        meta.and_then(|m| m.get(key))
-            .and_then(Value::as_i64)
-            .unwrap_or(0) as u32
-    };
-
-    let codec = meta
-        .and_then(|m| m.get("codec_type"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-
-    let bitrate = meta
-        .and_then(|m| m.get("bitrate").or_else(|| m.get("real_bitrate")))
-        .and_then(Value::as_i64)
-        .unwrap_or(0) as u32;
-
-    StreamScore {
-        def_num: parse_definition(definition),
-        pixels: dim("vwidth").saturating_mul(dim("vheight")),
-        codec_rank: codec_rank(codec),
-        bitrate,
-    }
+    VideoCandidate::Nested(v).score()
 }
 
 /// 解析 `definition` 为数值：优先取 `"1080p"` 里的数字，取不到按常见档位名映射。
@@ -177,36 +236,30 @@ pub use hongguo_common::model::VideoDefinition as Definition;
 /// 不进菜单，过滤必须逐集判断。
 pub fn list_definitions(model: &Value, cap: DecoderCapability) -> Vec<Definition> {
     let mut seen: BTreeSet<Definition> = BTreeSet::new();
-    for v in video_candidates(model, cap) {
-        let score = stream_score(v);
+    for stream in video_candidates(model, cap) {
+        let score = stream.score();
         // def_num 为 0 说明元数据缺失，列出来只会让菜单多一个看不懂的项
         if score.def_num == 0 {
             continue;
         }
-        let meta = v.get("video_meta");
-        let dim = |key: &str| -> u32 {
-            meta.and_then(|m| m.get(key))
-                .and_then(Value::as_i64)
-                .unwrap_or(0) as u32
-        };
         seen.insert(Definition {
             value: score.def_num,
-            width: dim("vwidth"),
-            height: dim("vheight"),
+            width: stream.dimension("vwidth"),
+            height: stream.dimension("vheight"),
         });
     }
 
     seen.into_iter().rev().collect()
 }
 
-pub fn video_candidates(model: &Value, cap: DecoderCapability) -> Vec<&Value> {
-    if let Some(list) = model.get("video_list").and_then(Value::as_array)
-        && !list.is_empty()
-    {
-        return list
-            .iter()
-            .filter(|stream| main_url(stream).is_some() && is_playable(stream, cap))
-            .collect();
+pub(crate) fn video_candidates(model: &Value, cap: DecoderCapability) -> Vec<VideoCandidate<'_>> {
+    let muxed: Vec<_> = muxed_streams(model)
+        .filter(|stream| {
+            stream.url().is_some() && codec_is_playable(stream.codec().unwrap_or_default(), cap)
+        })
+        .collect();
+    if !muxed.is_empty() {
+        return muxed;
     }
     if let Some(tracks) = cap
         .builtin_only
@@ -217,6 +270,7 @@ pub fn video_candidates(model: &Value, cap: DecoderCapability) -> Vec<&Value> {
             .video
             .iter()
             .filter(|stream| tracks.pairing(stream).is_some())
+            .map(VideoCandidate::Nested)
             .collect();
     }
     Vec::new()
@@ -249,33 +303,30 @@ pub fn pick_segment_base(
 }
 
 /// 在候选列表里挑最优流。
-fn best_in(
-    list: &[Value],
+fn best_in<'a>(
+    list: impl Iterator<Item = VideoCandidate<'a>>,
     cap: DecoderCapability,
     target: Option<u32>,
-) -> Option<(StreamScore, &Value)> {
-    let mut best: Option<(StreamScore, &Value)> = None;
-    for v in list {
-        if main_url(v).is_none() {
+) -> Option<(StreamScore, VideoCandidate<'a>)> {
+    let mut best: Option<(StreamScore, VideoCandidate<'a>)> = None;
+    for stream in list {
+        let codec = stream.codec().unwrap_or_default();
+        if stream.url().is_none() || !codec_is_playable(codec, cap) {
             continue;
         }
-        if !is_playable(v, cap) {
-            continue;
-        }
-        let score = stream_score(v);
+        let score = stream.score();
         if target.is_some_and(|t| score.def_num != t) {
             continue;
         }
         log::debug!(
             target: "hongguo_api::stream_pick",
-            "candidate requestedDefinition={target:?} definition={} pixels={} codec={} bitrate={}",
+            "candidate requestedDefinition={target:?} definition={} pixels={} codec={codec} bitrate={}",
             score.def_num,
             score.pixels,
-            codec_of(v),
             score.bitrate
         );
         if best.as_ref().is_none_or(|(b, _)| score > *b) {
-            best = Some((score, v));
+            best = Some((score, stream));
         }
     }
     best
@@ -288,37 +339,116 @@ pub fn pick_stream_at(
     target: Option<u32>,
     cap: DecoderCapability,
 ) -> Option<PlayStream> {
-    let list = model.get("video_list")?.as_array()?;
-    let choose =
-        |cap| best_in(list, cap, target).or_else(|| target.and_then(|_| best_in(list, cap, None)));
+    let choose = |cap| {
+        best_in(muxed_streams(model), cap, target)
+            .or_else(|| target.and_then(|_| best_in(muxed_streams(model), cap, None)))
+    };
     let chosen = choose(cap).or_else(|| cap.download_fallback().and_then(choose));
-    let (score, v) = chosen?;
+    let (score, stream) = chosen?;
+    let codec = stream.codec();
     log::debug!(
         target: "hongguo_api::stream_pick",
         "selected requestedDefinition={target:?} definition={} pixels={} codec={} bitrate={}",
         score.def_num,
         score.pixels,
-        codec_of(v),
+        codec.unwrap_or_default(),
         score.bitrate
     );
     Some(PlayStream {
-        url: main_url(v)?.to_string(),
-        file_hash: v
-            .pointer("/video_meta/file_hash")
-            .and_then(Value::as_str)
+        url: stream.url()?.to_owned(),
+        file_hash: stream
+            .file_hash()
             .filter(|hash| !hash.is_empty())
             .map(str::to_owned),
-        spade: v
-            .get("encrypt_info")
-            .and_then(|e| e.get("spade_a"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        codec: v
-            .get("video_meta")
-            .and_then(|m| m.get("codec_type"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        spade: match stream {
+            VideoCandidate::Nested(entry) => entry
+                .get("encrypt_info")
+                .and_then(|value| value.get("spade_a"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            VideoCandidate::Legacy(_) => String::new(),
+        },
+        codec: codec.map(str::to_owned),
         definition: score.def_num,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DecoderCapability, Definition, list_definitions, pick_segment_base, pick_stream_at,
+        video_candidates,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn legacy_object_uses_flat_metadata_and_numbered_slots() {
+        let track = json!({
+            "main_url": "https://example.test/video-1.mp4",
+            "codec_type": "h265",
+            "definition": "720p",
+            "vwidth": 1280,
+            "vheight": 720,
+            "real_bitrate": 800_000,
+            "file_hash": "known-file"
+        });
+        let mut equal = track.clone();
+        equal["main_url"] = "https://example.test/video-2.mp4".into();
+        let mut unknown = track.clone();
+        unknown["definition"] = "1080p".into();
+        let model = json!({"video_list": {"video_2": equal, "video_1": track, "video_9": unknown}});
+        let cap = DecoderCapability::builtin();
+
+        let selected = pick_stream_at(&model, None, cap).unwrap();
+        assert_eq!(selected.url, "https://example.test/video-1.mp4");
+        assert_eq!(selected.codec.as_deref(), Some("h265"));
+        assert_eq!(selected.file_hash.as_deref(), Some("known-file"));
+        assert_eq!(selected.definition, 720);
+        assert_eq!(video_candidates(&model, cap)[0].score().bitrate, 800_000);
+        assert_eq!(
+            list_definitions(&model, cap),
+            [Definition {
+                value: 720,
+                width: 1280,
+                height: 720,
+            }]
+        );
+    }
+
+    #[test]
+    fn legacy_object_with_no_plain_stream_preserves_segment_base_candidates() {
+        let model = json!({
+            "video_list": {
+                "video_1": {
+                    "main_url": "file:///tmp/local.mp4", "codec_type": "h265", "definition": "1080p"
+                },
+                "video_2": {
+                    "main_url": "https://example.test/protected.mp4", "codec_type": "h265",
+                    "definition": "1080p", "encrypt_info": {}
+                }
+            },
+            "dynamic_video": segment_base_tracks()
+        });
+        let cap = DecoderCapability::builtin();
+
+        assert!(pick_stream_at(&model, None, cap).is_none());
+        assert_eq!(list_definitions(&model, cap)[0].value, 720);
+        assert_eq!(pick_segment_base(&model, None, cap).unwrap().0, 720);
+    }
+
+    fn segment_base_tracks() -> serde_json::Value {
+        json!({
+            "dynamic_type": "segment_base",
+            "dynamic_video_list": [{
+                "main_url": "https://example.test/video.mp4",
+                "base_range_info": {"init_range": "0-10", "index_range": "11-20"},
+                "video_meta": {"codec_type": "h265", "definition": "720p"}
+            }],
+            "dynamic_audio_list": [{
+                "main_url": "https://example.test/audio.mp4",
+                "base_range_info": {"init_range": "0-10", "index_range": "11-20"}
+            }]
+        })
+    }
 }

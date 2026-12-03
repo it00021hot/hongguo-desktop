@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use super::model::{EpisodeList, RelatedItem, RelatedSeries, SeriesCreator, SeriesMeta};
-use hongguo_common::model::Episode;
+use hongguo_common::model::{Episode, EpisodePlaybackMetadata};
 use hongguo_common::utils::json::{check_code_in, int_field, str_field, str_field_any};
 use hongguo_common::{AppError, AppResult};
 
@@ -79,17 +79,55 @@ pub(super) fn parse_related_series(value: &Value) -> AppResult<RelatedSeries> {
 }
 
 /// 从 detail 响应里解析分集。
-pub fn parse_episodes(response: &Value) -> AppResult<EpisodeList> {
+pub fn parse_episodes(response: &Value, series_id: &str) -> AppResult<EpisodeList> {
     check_code_in(response, "详情接口")?;
 
-    let data = response
+    let node = response
         .get("data")
-        .and_then(Value::as_object)
-        .filter(|d| !d.is_empty())
-        .ok_or_else(|| AppError::Media("响应里没有 data".into()))?;
+        .and_then(|data| data.get(series_id))
+        .ok_or_else(|| AppError::Media(format!("分集详情响应里没有剧集 {series_id}")))?;
+    episode_list_of(series_id, node)
+}
 
-    let (sid, node) = data.iter().next().expect("data 已确认非空");
-    episode_list_of(sid, node)
+pub(super) fn parse_single_detail_episodes(
+    response: &Value,
+    series_id: &str,
+) -> AppResult<EpisodeList> {
+    check_code_in(response, "详情接口")?;
+    let node = single_detail_node(response, series_id)
+        .ok_or_else(|| AppError::Media(format!("单剧详情响应里没有剧集 {series_id}")))?;
+    let video_data = node.get("video_data").unwrap_or(node);
+    let returned_id = [video_data.get("series_id_str"), video_data.get("series_id")]
+        .into_iter()
+        .flatten()
+        .find_map(|id| {
+            id.as_str()
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .or_else(|| id.as_u64().map(|value| value.to_string()))
+        });
+    if returned_id.is_some_and(|returned| returned != series_id) {
+        return Err(AppError::Media(format!(
+            "单剧详情响应与剧集 {series_id} 不匹配"
+        )));
+    }
+    episode_list_of_data(series_id, video_data)
+}
+
+fn single_detail_node<'a>(response: &'a Value, series_id: &str) -> Option<&'a Value> {
+    let data = response.get("data")?;
+    data.get(series_id).or_else(|| {
+        [
+            "video_data",
+            "video_list",
+            "series_title",
+            "series_id_str",
+            "series_id",
+        ]
+        .into_iter()
+        .any(|field| data.get(field).is_some())
+        .then_some(data)
+    })
 }
 
 /// 批量形态：`data` 的每个 series 各解析一条（官方预取对 6 部剧打一次
@@ -115,7 +153,12 @@ pub fn parse_episodes_batch(response: &Value) -> AppResult<Vec<EpisodeList>> {
 
 /// 单剧节点 → `EpisodeList`（`parse_episodes` 的主体抽出，批量共用）。
 fn episode_list_of(series_id: &str, node: &Value) -> AppResult<EpisodeList> {
-    let video_data = node.get("video_data").cloned().unwrap_or(Value::Null);
+    let video_data = node.get("video_data").unwrap_or(&Value::Null);
+    episode_list_of_data(series_id, video_data)
+}
+
+fn episode_list_of_data(series_id: &str, video_data: &Value) -> AppResult<EpisodeList> {
+    let video_platform = video_data.get("video_platform").and_then(Value::as_i64);
 
     let list = video_data
         .get("video_list")
@@ -125,10 +168,19 @@ fn episode_list_of(series_id: &str, node: &Value) -> AppResult<EpisodeList> {
     let mut episodes: Vec<Episode> = list
         .iter()
         .filter_map(|item| {
-            let vid = item.get("vid")?.as_str()?.to_string();
+            let vid = item.get("vid")?.as_str()?;
+            let vid_index = u32::try_from(item.get("vid_index")?.as_u64()?).ok()?;
+            if vid.trim().is_empty() || vid_index == 0 {
+                return None;
+            }
             Some(Episode {
-                vid_index: item.get("vid_index").and_then(Value::as_u64).unwrap_or(0) as u32,
-                vid,
+                vid_index,
+                vid: vid.to_owned(),
+                playback: Some(EpisodePlaybackMetadata {
+                    content_type: item.get("content_type").and_then(Value::as_i64),
+                    video_platform,
+                    disable_play: item.get("disable_play").and_then(Value::as_bool) == Some(true),
+                }),
                 title: item
                     .get("title")
                     .and_then(Value::as_str)
@@ -154,13 +206,13 @@ fn episode_list_of(series_id: &str, node: &Value) -> AppResult<EpisodeList> {
     }
     episodes.sort_by_key(|e| e.vid_index);
 
-    let cover = str_field_any(&video_data, &["series_cover", "cover_url"]);
+    let cover = str_field_any(video_data, &["series_cover", "cover_url"]);
     Ok(EpisodeList {
         series_id: series_id.to_string(),
         highlight: (episodes.len() == 1)
-            .then(|| crate::highlight::parse(&video_data, None, series_id))
+            .then(|| crate::highlight::parse(video_data, None, series_id))
             .flatten(),
-        title: str_field_any(&video_data, &["series_title"]),
+        title: str_field_any(video_data, &["series_title"]),
         cover,
         episodes,
         followed_cnt: video_data
@@ -178,8 +230,7 @@ fn episode_list_of(series_id: &str, node: &Value) -> AppResult<EpisodeList> {
 /// `video_data` 包一层不同，这个端点是平铺的），两层都兜一下。
 pub fn parse_series_meta(response: &Value, series_id: &str) -> AppResult<SeriesMeta> {
     check_code_in(response, "详情元信息接口")?;
-    let node = response
-        .pointer(&format!("/data/{series_id}"))
+    let node = single_detail_node(response, series_id)
         .or_else(|| {
             response
                 .get("data")
@@ -311,4 +362,65 @@ fn parse_creators(vd: &Value) -> Vec<SeriesCreator> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod episode_tests {
+    use super::{parse_episodes, parse_episodes_batch, parse_single_detail_episodes};
+    use serde_json::json;
+
+    #[test]
+    fn archive_ignores_invalid_episode_rows_and_keeps_the_selected_child_metadata() {
+        let response = json!({"data": {"100": {"video_data": {
+            "video_platform": 3,
+            "video_list": [
+                {"vid":"blank-index"},
+                {"vid":"zero", "vid_index":0},
+                {"vid":"negative", "vid_index":-1},
+                {"vid":"overflow", "vid_index":4294967297_u64},
+                {"vid":"  ", "vid_index":1},
+                {"vid":"episode-one", "vid_index":1, "content_type":1004}
+            ]
+        }}}});
+        let series = parse_episodes_batch(&response).expect("one valid episode archive");
+        let episodes = &series[0].episodes;
+        assert_eq!(episodes.len(), 1);
+        let episode = &episodes[0];
+        assert_eq!(episode.vid, "episode-one");
+        assert_eq!(episode.vid_index, 1);
+        let playback = episode.playback.expect("metadata from this archive");
+        assert_eq!(playback.content_type, Some(1004));
+        assert_eq!(playback.video_platform, Some(3));
+    }
+
+    #[test]
+    fn single_archive_selects_the_requested_series() {
+        let response = json!({"data": {
+            "100": {"video_data": {"video_list": [{"vid":"other", "vid_index":1}]}},
+            "200": {"video_data": {"video_list": [{"vid":"wanted", "vid_index":1}]}}
+        }});
+        let list = parse_episodes(&response, "200").expect("requested series");
+        assert_eq!(list.episodes[0].vid, "wanted");
+        assert!(parse_episodes(&response, "300").is_err());
+        assert!(parse_single_detail_episodes(&response, "300").is_err());
+    }
+
+    #[test]
+    fn direct_single_detail_supplies_episodes_from_the_same_response() {
+        let video_data = json!({"series_id_str":"100", "video_platform":3,
+            "video_list": [{"vid":"wanted", "vid_index":1, "content_type":1004, "disable_play":true}]
+        });
+        for response in [
+            json!({"data":{"100":video_data}}),
+            json!({"data":{"video_data":video_data}}),
+            json!({"data":video_data}),
+        ] {
+            let list = parse_single_detail_episodes(&response, "100").expect("valid single detail");
+            assert_eq!(list.episodes[0].vid, "wanted");
+            let playback = list.episodes[0].playback.unwrap();
+            assert_eq!(playback.content_type, Some(1004));
+            assert!(playback.disable_play);
+            assert!(parse_single_detail_episodes(&response, "200").is_err());
+        }
+    }
 }

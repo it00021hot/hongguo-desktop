@@ -64,9 +64,11 @@ pub struct PlayRequest {
     /// 用户点击自动：清除当前官方作用域的手选记忆。
     #[serde(default)]
     pub reset_definition: bool,
+    #[serde(default)]
+    pub from_video_id: Option<String>,
 }
 
-/// 播放地址响应。发给前端 `playResponseSchema`，键名 camelCase。
+/// 播放准备成功后的流地址和播放信息。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayResponse {
@@ -78,12 +80,6 @@ pub struct PlayResponse {
     /// 建议的续播位置（秒）
     #[serde(default)]
     pub resume_at: f64,
-    #[serde(default)]
-    pub error: String,
-    /// `error` 非空时它的种类（[`AppError::i18n_key`](crate::AppError::i18n_key)），否则为空。
-    /// 前端按种类取译文，并据此分辨「重试也没用」的失败（如只提供内置解码器解不了的编码）。
-    #[serde(default)]
-    pub error_kind: String,
     /// 实际生效的清晰度档位
     #[serde(default)]
     pub definition: u32,

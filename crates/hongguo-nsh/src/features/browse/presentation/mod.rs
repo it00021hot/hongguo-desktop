@@ -4,7 +4,11 @@ use super::{
     model::Query,
     search::{self, Search},
 };
-use crate::{i18n::tr, navigation::Navigation, ui};
+use crate::{
+    i18n::tr,
+    navigation::{DetailPrefill, Navigation},
+    ui,
+};
 use nsh_core::prelude::*;
 use std::collections::HashMap;
 
@@ -248,12 +252,22 @@ pub(super) fn content(
                             crate::features::browse::presentation::browse_grid(
                                 cards,
                                 move |id| {
-                                    if let Some(seed) = feed.with(|page| {
-                                        page.and_then(|page| {
-                                            page.page.items.iter().find(|item| item.series_id == id)
+                                    let (scope, from_search) =
+                                        query.with(|query| (query.scope(), !query.term.is_empty()));
+                                    let seed = feed.with(|loaded| {
+                                        let page = loaded.filter(|loaded| loaded.scope == scope)?;
+                                        let item = page
+                                            .page
+                                            .items
+                                            .iter()
+                                            .find(|item| item.series_id == id)?;
+                                        Some(if from_search {
+                                            DetailPrefill::from_search_result(item)
+                                        } else {
+                                            DetailPrefill::from_rank(item)
                                         })
-                                        .map(crate::navigation::DetailPrefill::from_rank)
-                                    }) {
+                                    });
+                                    if let Some(seed) = seed {
                                         nav.detail(seed);
                                     }
                                 },

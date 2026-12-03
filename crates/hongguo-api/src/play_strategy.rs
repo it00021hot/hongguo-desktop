@@ -5,7 +5,6 @@ use serde_json::Value;
 use crate::client::ApiEnv;
 use crate::resolution_policy::{Strategy, decode};
 use hongguo_common::{AppError, AppResult};
-use hongguo_signer::device::fingerprint_for_cdid;
 
 /// 播放策略端点（官方播放器栈，api5 sinfonlinea 边缘）。
 pub const PLAY_STRATEGY_PATH: &str = "/reading/media/play/strategy/";
@@ -13,44 +12,18 @@ pub const PLAY_STRATEGY_PATH: &str = "/reading/media/play/strategy/";
 /// 播放器栈 origin（play/strategy 官方实流落点）。
 pub const MEDIA_API_ORIGIN: &str = "https://api5-normal-sinfonlinea.fqnovel.com";
 
-/// 播放策略接口单独自报的版本。业务 query 的版本身份在 signer，是 74332 / 7.4.3.32。
-const MEDIA_VERSION_CODE_STR: &str = "74232";
+const DESKTOP_DEVICE_LEVEL: u8 = 3;
 
 /// 服务端未下发 `query_gap` 时的轮询间隔（官方响应默认值）。
 pub const DEFAULT_QUERY_GAP_SECS: u64 = 300;
 
-/// 派生播放器栈口径的档案副本：版本族与 UA 覆写为 74232 世代（query
-/// 由签名器从档案拼出，覆写必须在签名前），其余指纹字段原样。
-fn media_stack_env(env: &ApiEnv) -> ApiEnv {
-    let mut device = env.device.clone();
-    device.set("version_code", MEDIA_VERSION_CODE_STR);
-    device.set("version_name", "7.4.2.32");
-    device.set("manifest_version_code", MEDIA_VERSION_CODE_STR);
-    device.set("update_version_code", MEDIA_VERSION_CODE_STR);
-    device.set("pv_player", MEDIA_VERSION_CODE_STR);
-    let ua = fingerprint_for_cdid(device.get("cdid"))
-        .register_ua()
-        .replacen(
-            hongguo_signer::REGISTER_VERSION_CODE_STR,
-            MEDIA_VERSION_CODE_STR,
-            1,
-        );
-    device.set_user_agent(&ua);
-    let mut media_env = env.clone();
-    media_env.device = device;
-    media_env
-}
-
 pub async fn fetch_play_strategy(env: &ApiEnv) -> AppResult<Strategy> {
-    let media_env = media_stack_env(env);
     let biz = [
-        ("device_level".to_string(), "3".to_string()),
-        ("device_score".to_string(), "0".to_string()),
-        ("need_personal_recommend".to_string(), "1".to_string()),
+        ("device_level".into(), DESKTOP_DEVICE_LEVEL.to_string()),
+        ("device_score".into(), 0_i32.to_string()),
     ];
     let bytes =
-        crate::client::api_call_full(MEDIA_API_ORIGIN, PLAY_STRATEGY_PATH, None, &biz, &media_env)
-            .await?;
+        crate::client::api_call_full(MEDIA_API_ORIGIN, PLAY_STRATEGY_PATH, None, &biz, env).await?;
     parse_strategy(&bytes)
 }
 

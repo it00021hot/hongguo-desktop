@@ -1,6 +1,9 @@
 use crate::AppState;
 use hongguo_api::{calendar, danmaku, detail, discover, new_drama, rank, recommend, search};
 use hongguo_common::AppResult;
+use hongguo_common::model::Series;
+
+pub use hongguo_api::params::{SeriesMetaContext, SeriesMetaViewport};
 
 pub async fn highlight_album(
     album_id: &str,
@@ -84,7 +87,56 @@ pub async fn suggestions(query: &str, state: &AppState) -> AppResult<Vec<search:
 }
 
 pub async fn metadata(id: &str, state: &AppState) -> AppResult<detail::SeriesMeta> {
-    detail::fetch_series_meta(id, &state.api_env()).await
+    metadata_with_context(id, SeriesMetaContext::default(), state).await
+}
+
+pub async fn metadata_with_context(
+    id: &str,
+    context: SeriesMetaContext,
+    state: &AppState,
+) -> AppResult<detail::SeriesMeta> {
+    let policy = crate::play_service::detail_request_policy(
+        state,
+        hongguo_api::params::DetailScene::Preload,
+    )
+    .await;
+    detail::fetch_series_meta_with_context(
+        id,
+        policy.disable_video_relate_book,
+        context,
+        &state.api_env(),
+    )
+    .await
+}
+
+pub struct SearchSeriesDetail {
+    pub metadata: detail::SeriesMeta,
+    pub series: Option<Series>,
+}
+
+pub async fn search_series_detail(
+    id: &str,
+    context: SeriesMetaContext,
+    state: &AppState,
+) -> AppResult<SearchSeriesDetail> {
+    let policy = crate::play_service::detail_request_policy(
+        state,
+        hongguo_api::params::DetailScene::Preload,
+    )
+    .await;
+    let detail = detail::fetch_series_detail(
+        id,
+        policy.disable_video_relate_book,
+        context,
+        &state.api_env(),
+    )
+    .await?;
+    Ok(SearchSeriesDetail {
+        metadata: detail.metadata,
+        series: detail
+            .episodes
+            .map(crate::series_service::resolver::series_from_list),
+    })
 }
 
 pub async fn related(id: &str, state: &AppState) -> AppResult<detail::RelatedSeries> {

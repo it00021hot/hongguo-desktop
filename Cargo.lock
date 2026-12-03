@@ -1669,6 +1669,7 @@ name = "hongguo-api"
 version = "0.9.5"
 dependencies = [
  "aes 0.9.4",
+ "base64 0.23.1",
  "chrono",
  "flate2",
  "futures-util",

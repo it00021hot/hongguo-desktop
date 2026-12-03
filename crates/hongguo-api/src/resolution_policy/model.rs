@@ -11,6 +11,8 @@ pub struct SeriesOptions {
     pub show: bool,
     pub opt_cache: bool,
     pub supported_definitions: String,
+    pub request_all_definition: bool,
+    pub request_mp4_align: bool,
 }
 
 impl Default for SeriesOptions {
@@ -21,6 +23,8 @@ impl Default for SeriesOptions {
             show: true,
             opt_cache: true,
             supported_definitions: String::new(),
+            request_all_definition: true,
+            request_mp4_align: false,
         }
     }
 }

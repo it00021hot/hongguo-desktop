@@ -12,23 +12,20 @@ pub const APP_ID: &str = "8662";
 pub const CHANNEL_ID: &str = "1588093228";
 
 /// 官方客户端版本身份（全仓唯一出处，query / 注册模板 / UA 一律引用这三常量，禁止散写魔法值）。
-/// 7.4.3.32 `SingleAppContext.getVersionCode` 写死 `0x1225c`，`getVersion` 写死 `7.4.3.32`。
-/// `NetUtil.putCommonParamsWithLevel` 的 `version_code` / `version_name` 走这两个方法，
-/// 不读 manifest meta。`manifest_version_code` 是 `PackageInfo.versionCode`（同样 74332），
-/// `update_version_code` 是 manifest meta `UPDATE_VERSION_CODE`（同样 74332）。
-pub const APP_VERSION_CODE: u64 = 74332;
-pub const APP_VERSION_CODE_STR: &str = "74332";
-pub const APP_VERSION_NAME: &str = "7.4.3.32";
+/// 官网 Android 7.4.7.32 包的 versionCode 与 UPDATE_VERSION_CODE 均为 74732。
+pub const APP_VERSION_CODE: u64 = 74732;
+pub const APP_VERSION_CODE_STR: &str = "74732";
+pub const APP_VERSION_NAME: &str = "7.4.7.32";
 
-/// 官方 App 的构建渠道。7.4.3.32 `assets/ss.properties` 的 `meta_umeng_channel=update_64`，
+/// 官方 App 的构建渠道。`assets/ss.properties` 的 `meta_umeng_channel=update_64`，
 /// `SingleAppContext.getChannel` 读它，`NetUtil` 写进 query 的 `channel`。
 pub const BUILD_CHANNEL: &str = "update_64";
 
 /// 注册指纹钉定的版本身份。这个包的注册和取流用同一套 `getVersion` / `getVersionCode`，
 /// 两边必须同值：Medusa 把 `version_name` 写进密文，和 query 不一致会被判伪造。
-pub const REGISTER_VERSION_CODE: u64 = 74332;
-pub const REGISTER_VERSION_CODE_STR: &str = "74332";
-pub const REGISTER_VERSION_NAME: &str = "7.4.3.32";
+pub const REGISTER_VERSION_CODE: u64 = APP_VERSION_CODE;
+pub const REGISTER_VERSION_CODE_STR: &str = APP_VERSION_CODE_STR;
+pub const REGISTER_VERSION_NAME: &str = APP_VERSION_NAME;
 
 /// 与设备档案配套的 UA（App 版本段引用 [`APP_VERSION_CODE_STR`]，机型段与档案指纹一致，改机型要整组同换）。
 /// UA 尾段为官方统一的 `tt-ok/3.12.13.20` 形态；匿名请求的机型段会在服务端过风控名单，跟着换。

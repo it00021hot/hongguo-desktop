@@ -3,7 +3,10 @@
 //! `#[serde(rename = "…")]` 显式声明服务端字面量（服务端命名风格不统一）。
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 
+use base64::Engine;
+use hongguo_common::model::EpisodePlaybackMetadata;
 use serde::Serialize;
 
 /// commentapi 互动体系的枚举值（服务端契约：错一个数字即 103008「无社区功能」
@@ -95,11 +98,13 @@ pub mod emoticon {
     pub const SCENE_TYPE_OWN: i64 = 4;
 }
 
-/// 分集详情接口路径。
-pub const DETAIL_PATH: &str = "/novel/player/multi_video_detail/preload/v1";
+const SCOPED_DETAIL_PATH: &str = "/novel/player/multi_video_detail/preload/v1";
+const PLAYER_DETAIL_PATH: &str = "/novel/player/multi_video_detail/player/v1";
+const UNSCOPED_DETAIL_PATH: &str = "/novel/player/multi_video_detail/v1/";
 
 pub const PLAYER_MODEL_PATH: &str = "/novel/player/multi_video_model/player/v1";
 const PRELOAD_MODEL_PATH: &str = "/novel/player/multi_video_model/preload/v1";
+const UNSCOPED_MODEL_PATH: &str = "/novel/player/multi_video_model/v1/";
 
 /// 单集取流路径。
 pub const SINGLE_MODEL_PATH: &str = "/novel/player/video_model/v1/";
@@ -107,13 +112,50 @@ pub const SINGLE_MODEL_PATH: &str = "/novel/player/video_model/v1/";
 /// 详情页头部元信息端点。
 pub const VIDEO_DETAIL_PATH: &str = "/novel/player/video_detail/v1/";
 
+/// 分集档案的场景路由（官方 `multi_video_detail/:dr_scene/v1` 的路径段与 `dr_scene` 字段同值）：
+/// 播放器内补拉走 `player`，预取与详情页走 `preload`。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DetailScene {
+    #[default]
+    Preload,
+    Player,
+}
+
+impl DetailScene {
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::Preload => SCOPED_DETAIL_PATH,
+            Self::Player => PLAYER_DETAIL_PATH,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Preload => "preload",
+            Self::Player => "player",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DetailRequestPolicy {
+    pub scoped: bool,
+    pub scene: DetailScene,
+    pub disable_digg_stat: bool,
+    pub disable_video_relate_book: bool,
+}
+
 /// 分集详情 biz_param（字段名 = 服务端字面量）。
 #[derive(Debug, Clone, Serialize)]
 pub struct DetailBizParam {
+    #[serde(rename = "caller_scene", skip_serializing_if = "Option::is_none")]
+    pub caller_scene: Option<&'static str>,
     #[serde(rename = "detail_page_version")]
     pub detail_page_version: i64,
     #[serde(rename = "disable_digg_stat")]
     pub disable_digg_stat: bool,
+    #[serde(rename = "disable_video_relate_book")]
+    pub disable_video_relate_book: bool,
     #[serde(rename = "image_shrink_datas_str")]
     pub image_shrink_datas_str: String,
     #[serde(rename = "need_all_video_definition")]
@@ -136,19 +178,29 @@ pub struct DetailBizParam {
 pub struct DetailPayload {
     #[serde(rename = "biz_param")]
     pub biz_param: DetailBizParam,
-    #[serde(rename = "dr_scene")]
-    pub dr_scene: &'static str,
+    #[serde(rename = "dr_scene", skip_serializing_if = "Option::is_none")]
+    pub dr_scene: Option<&'static str>,
     #[serde(rename = "series_id")]
     pub series_id: String,
 }
 
 /// 构造分集详情请求体。图片缩略规格与屏宽随设备档案
 ///（官方 1080 屏发 1081/99，宽度跟随设备屏宽，本仓档案 1078 与 tab/v 同源）。
-pub fn detail_payload(series_id: &str) -> DetailPayload {
-    DetailPayload {
+pub(crate) fn detail_request(
+    series_id: &str,
+    policy: DetailRequestPolicy,
+) -> (&'static str, DetailPayload) {
+    let path = if policy.scoped {
+        policy.scene.path()
+    } else {
+        UNSCOPED_DETAIL_PATH
+    };
+    let payload = DetailPayload {
         biz_param: DetailBizParam {
+            caller_scene: None,
             detail_page_version: 0,
-            disable_digg_stat: false,
+            disable_digg_stat: policy.disable_digg_stat,
+            disable_video_relate_book: policy.disable_video_relate_book,
             image_shrink_datas_str: "W3siaW1hZ2VfdHlwZSI6MywiaW1hZ2Vfd2lkdGgiOjEwNzgsInNocmlua190eXBlIjozfSx7ImltYWdlX3R5cGUiOjQsImltYWdlX3dpZHRoIjo5OSwic2hyaW5rX3R5cGUiOjR9XQ==".to_string(),
             need_all_video_definition: false,
             need_mp4_align: false,
@@ -157,9 +209,27 @@ pub fn detail_payload(series_id: &str) -> DetailPayload {
             use_os_player: false,
             use_server_dns: false,
         },
-        dr_scene: "preload",
+        dr_scene: policy.scoped.then_some(policy.scene.as_str()),
         series_id: series_id.to_string(),
+    };
+    (path, payload)
+}
+
+pub(crate) fn detail_request_with_context(
+    series_id: &str,
+    policy: DetailRequestPolicy,
+    context: SeriesMetaContext,
+) -> Result<(&'static str, DetailPayload), serde_json::Error> {
+    let (path, mut payload) = detail_request(series_id, policy);
+    let biz = &mut payload.biz_param;
+    if context.from_search {
+        biz.caller_scene = Some("search");
     }
+    if let Some(viewport) = context.viewport {
+        biz.screen_width_px = viewport.screen_width_px.to_string();
+        biz.image_shrink_datas_str = encode_detail_images(viewport)?;
+    }
+    Ok((path, payload))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -180,6 +250,11 @@ pub struct PlayerModelBizParam {
     pub use_os_player: bool,
     #[serde(rename = "use_server_dns")]
     pub use_server_dns: bool,
+    #[serde(
+        rename = "use_server_dns_scene",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub use_server_dns_scene: Option<&'static str>,
     #[serde(rename = "video_platform")]
     pub video_platform: i64,
 }
@@ -200,37 +275,102 @@ impl PlayerModelScene {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ModelRequestPolicy {
+    pub scoped_batch: bool,
+    pub grouped_ids: bool,
+    pub request_all_definition: bool,
+    pub request_mp4_align: bool,
+    pub cold_start_dns: bool,
+    pub model_wait: ModelWaitPolicy,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ModelWaitPolicy {
+    pub timeout: Option<std::time::Duration>,
+    pub homepage_next: bool,
+    pub player_next: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ModelPrefetchEntrance {
+    HomepageNext = 2,
+    PlayerNext = 3,
+}
+
+impl Default for ModelRequestPolicy {
+    fn default() -> Self {
+        Self {
+            scoped_batch: false,
+            grouped_ids: false,
+            request_all_definition: true,
+            request_mp4_align: false,
+            cold_start_dns: false,
+            model_wait: ModelWaitPolicy::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PlayerModelPayload {
     #[serde(rename = "biz_param")]
     pub biz_param: PlayerModelBizParam,
-    #[serde(rename = "dr_scene")]
-    pub dr_scene: PlayerModelScene,
-    #[serde(rename = "mixed_video_id_map")]
-    pub mixed_video_id_map: BTreeMap<String, Vec<String>>,
+    #[serde(rename = "dr_scene", skip_serializing_if = "Option::is_none")]
+    pub dr_scene: Option<PlayerModelScene>,
+    #[serde(rename = "mixed_video_id_map", skip_serializing_if = "Option::is_none")]
+    pub mixed_video_id_map: Option<BTreeMap<String, Vec<String>>>,
+    #[serde(rename = "video_id", skip_serializing_if = "Option::is_none")]
+    pub video_id: Option<String>,
 }
 
-pub fn player_model_payload(
-    mixed_video_id_map: &BTreeMap<String, Vec<String>>,
+pub(crate) fn player_model_request(
+    episodes: &[(i64, String)],
     scene: PlayerModelScene,
-) -> PlayerModelPayload {
-    PlayerModelPayload {
-        biz_param: player_model_biz_param(),
-        dr_scene: scene,
-        mixed_video_id_map: mixed_video_id_map.clone(),
-    }
+    policy: ModelRequestPolicy,
+) -> (&'static str, PlayerModelPayload) {
+    let path = if policy.scoped_batch {
+        scene.path()
+    } else {
+        UNSCOPED_MODEL_PATH
+    };
+    let map = policy.grouped_ids.then(|| {
+        let mut grouped = BTreeMap::<_, Vec<_>>::new();
+        for (content_type, vid) in episodes {
+            grouped
+                .entry(content_type.to_string())
+                .or_default()
+                .push(vid.clone());
+        }
+        grouped
+    });
+    // CSV 只由无场景 RPC 从预取上下文拷入请求。
+    let video_id = (!policy.scoped_batch && !policy.grouped_ids).then(|| {
+        episodes
+            .iter()
+            .map(|(_, vid)| vid.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    });
+    let payload = PlayerModelPayload {
+        biz_param: player_model_biz_param(policy),
+        dr_scene: policy.scoped_batch.then_some(scene),
+        mixed_video_id_map: map,
+        video_id,
+    };
+    (path, payload)
 }
 
-fn player_model_biz_param() -> PlayerModelBizParam {
+fn player_model_biz_param(policy: ModelRequestPolicy) -> PlayerModelBizParam {
     PlayerModelBizParam {
         detail_page_version: 0,
         device_level: 3,
         disable_digg_stat: false,
         disable_video_relate_book: false,
-        need_all_video_definition: true,
-        need_mp4_align: false,
+        need_all_video_definition: policy.request_all_definition,
+        need_mp4_align: policy.request_mp4_align,
         use_os_player: false,
-        use_server_dns: false,
+        use_server_dns: policy.cold_start_dns,
+        use_server_dns_scene: policy.cold_start_dns.then_some("cold_start_stage"),
         video_platform: 1024,
     }
 }
@@ -257,8 +397,15 @@ pub struct SingleModelBizParam {
     pub use_os_player: bool,
     #[serde(rename = "use_server_dns")]
     pub use_server_dns: bool,
+    #[serde(
+        rename = "use_server_dns_scene",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub use_server_dns_scene: Option<&'static str>,
     #[serde(rename = "video_platform")]
     pub video_platform: i64,
+    #[serde(rename = "video_id_type", skip_serializing_if = "Option::is_none")]
+    pub video_id_type: Option<i64>,
 }
 
 /// 官方单集取流请求体（端点 [`SINGLE_MODEL_PATH`]）。
@@ -266,29 +413,53 @@ pub struct SingleModelBizParam {
 pub struct SingleModelPayload {
     #[serde(rename = "biz_param")]
     pub biz_param: SingleModelBizParam,
-    #[serde(rename = "content_type")]
-    pub content_type: i64,
+    #[serde(rename = "content_type", skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<i64>,
     #[serde(rename = "video_id")]
     pub video_id: String,
 }
 
-pub fn single_model_payload(video_id: &str, content_type: i64) -> SingleModelPayload {
-    const PLAYER_SOURCE: i64 = 4;
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(i64)]
+pub enum SingleModelSource {
+    #[default]
+    Player = 4,
+    Feed = 9,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SingleModelRequest<'a> {
+    pub policy: ModelRequestPolicy,
+    pub source: SingleModelSource,
+    pub episode_metadata: Option<EpisodePlaybackMetadata>,
+    pub from_video_id: Option<&'a str>,
+    pub force_reload: bool,
+}
+
+pub(crate) fn single_model_payload(
+    video_id: &str,
+    content_type: i64,
+    platform: i64,
+    request: SingleModelRequest<'_>,
+) -> SingleModelPayload {
+    let policy = request.policy;
     SingleModelPayload {
         biz_param: SingleModelBizParam {
             detail_page_version: 0,
             device_level: 3,
             disable_digg_stat: false,
             disable_video_relate_book: false,
-            from_video_id: String::new(),
-            need_all_video_definition: true,
-            need_mp4_align: false,
-            source: PLAYER_SOURCE,
-            use_os_player: false,
-            use_server_dns: false,
-            video_platform: 3,
+            from_video_id: request.from_video_id.unwrap_or_default().to_owned(),
+            need_all_video_definition: policy.request_all_definition,
+            need_mp4_align: policy.request_mp4_align,
+            source: request.source as i64,
+            use_os_player: request.force_reload,
+            use_server_dns: policy.cold_start_dns,
+            use_server_dns_scene: policy.cold_start_dns.then_some("cold_start_stage"),
+            video_platform: platform,
+            video_id_type: (!policy.grouped_ids).then_some(0),
         },
-        content_type,
+        content_type: policy.grouped_ids.then_some(content_type),
         video_id: video_id.to_string(),
     }
 }
@@ -306,6 +477,11 @@ pub struct VideoDetailBizParam {
     pub disable_video_relate_book: bool,
     #[serde(rename = "from_video_id")]
     pub from_video_id: String,
+    #[serde(
+        rename = "image_shrink_datas_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub image_shrink_datas_str: Option<String>,
     #[serde(rename = "need_all_video_definition")]
     pub need_all_video_definition: bool,
     #[serde(rename = "need_mp4_align")]
@@ -332,23 +508,312 @@ pub struct VideoDetailPayload {
     pub series_id: String,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SeriesMetaContext {
+    pub from_search: bool,
+    pub viewport: Option<SeriesMetaViewport>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SeriesMetaViewport {
+    pub screen_width_px: NonZeroU32,
+    pub widget_width_px: NonZeroU32,
+}
+
 /// 构造详情页头部元信息请求体。
-pub fn video_detail_payload(series_id: &str) -> VideoDetailPayload {
+pub fn video_detail_payload(
+    series_id: &str,
+    disable_video_relate_book: bool,
+) -> VideoDetailPayload {
     VideoDetailPayload {
         biz_param: VideoDetailBizParam {
             caller_scene: "single_col",
             detail_page_version: 1,
             disable_digg_stat: false,
-            disable_video_relate_book: false,
+            disable_video_relate_book,
             from_video_id: String::new(),
+            image_shrink_datas_str: None,
             need_all_video_definition: false,
             need_mp4_align: false,
-            screen_width_px: "1078".to_string(),
+            screen_width_px: "1078".to_owned(),
             source: 4,
             use_os_player: false,
             use_server_dns: false,
             video_id_type: 1,
         },
         series_id: series_id.to_string(),
+    }
+}
+
+pub(crate) fn video_detail_payload_with_context(
+    series_id: &str,
+    disable_video_relate_book: bool,
+    context: SeriesMetaContext,
+) -> Result<VideoDetailPayload, serde_json::Error> {
+    let mut payload = video_detail_payload(series_id, disable_video_relate_book);
+    let biz = &mut payload.biz_param;
+    if context.from_search {
+        biz.caller_scene = "search";
+        biz.detail_page_version = 0;
+    }
+    if let Some(viewport) = context.viewport {
+        biz.screen_width_px = viewport.screen_width_px.to_string();
+        biz.image_shrink_datas_str = Some(encode_detail_images(viewport)?);
+    }
+    Ok(payload)
+}
+
+fn encode_detail_images(viewport: SeriesMetaViewport) -> Result<String, serde_json::Error> {
+    #[derive(Serialize)]
+    struct ImageShrinkData {
+        #[serde(rename = "image_type")]
+        image_type: u8,
+        #[serde(rename = "image_width")]
+        image_width: NonZeroU32,
+        #[serde(rename = "shrink_type")]
+        shrink_type: u8,
+    }
+
+    const SINGLE_COLUMN: u8 = 3;
+    const WIDGET: u8 = 4;
+    const BASE64_LINE_WIDTH: usize = 76;
+    let json = serde_json::to_vec(&[
+        ImageShrinkData {
+            image_type: SINGLE_COLUMN,
+            image_width: viewport.screen_width_px,
+            shrink_type: SINGLE_COLUMN,
+        },
+        ImageShrinkData {
+            image_type: WIDGET,
+            image_width: viewport.widget_width_px,
+            shrink_type: WIDGET,
+        },
+    ])?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(json);
+    let mut wrapped =
+        String::with_capacity(encoded.len() + encoded.len().div_ceil(BASE64_LINE_WIDTH));
+    for start in (0..encoded.len()).step_by(BASE64_LINE_WIDTH) {
+        let end = (start + BASE64_LINE_WIDTH).min(encoded.len());
+        wrapped.push_str(&encoded[start..end]);
+        wrapped.push('\n');
+    }
+    Ok(wrapped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DetailRequestPolicy, DetailScene, ModelRequestPolicy, PlayerModelScene, SeriesMetaContext,
+        SeriesMetaViewport, SingleModelRequest, SingleModelSource, detail_request,
+        detail_request_with_context, player_model_request, single_model_payload,
+        video_detail_payload_with_context,
+    };
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde_json::{Value, json, to_value};
+
+    #[test]
+    fn detail_requests_send_scene_only_on_the_scoped_route() {
+        let (path, request) = detail_request("first,second", DetailRequestPolicy::default());
+        let request = to_value(request).expect("detail fixture");
+        assert_eq!(path, "/novel/player/multi_video_detail/v1/");
+        assert_eq!(request["series_id"], "first,second");
+        assert!(request.get("dr_scene").is_none());
+        assert_eq!(request["biz_param"]["disable_digg_stat"], false);
+        assert_eq!(request["biz_param"]["disable_video_relate_book"], false);
+
+        let (path, request) = detail_request(
+            "first,second",
+            DetailRequestPolicy {
+                scoped: true,
+                scene: DetailScene::Preload,
+                disable_digg_stat: true,
+                disable_video_relate_book: true,
+            },
+        );
+        let request = to_value(request).expect("scoped detail fixture");
+        assert_eq!(path, "/novel/player/multi_video_detail/preload/v1");
+        assert_eq!(request["dr_scene"], "preload");
+        assert_eq!(request["biz_param"]["disable_digg_stat"], true);
+        assert_eq!(request["biz_param"]["disable_video_relate_book"], true);
+
+        let (path, request) = detail_request(
+            "first",
+            DetailRequestPolicy {
+                scoped: true,
+                scene: DetailScene::Player,
+                ..DetailRequestPolicy::default()
+            },
+        );
+        let request = to_value(request).expect("player detail fixture");
+        assert_eq!(path, "/novel/player/multi_video_detail/player/v1");
+        assert_eq!(request["dr_scene"], "player");
+    }
+
+    #[test]
+    fn search_detail_requests_send_measured_images_and_preserve_the_default_request() {
+        let generic =
+            video_detail_payload_with_context("series", false, SeriesMetaContext::default())
+                .expect("default metadata request");
+        let generic = to_value(generic).expect("serialized metadata request");
+        assert_eq!(generic["biz_param"]["caller_scene"], "single_col");
+        assert_eq!(generic["biz_param"]["detail_page_version"], 1);
+        assert_eq!(generic["biz_param"]["screen_width_px"], "1078");
+        assert!(generic["biz_param"].get("image_shrink_datas_str").is_none());
+
+        let context = SeriesMetaContext {
+            from_search: true,
+            viewport: Some(SeriesMetaViewport {
+                screen_width_px: 1280_u32.try_into().expect("screen width"),
+                widget_width_px: 72_u32.try_into().expect("widget width"),
+            }),
+        };
+        let search = video_detail_payload_with_context("series", true, context)
+            .expect("search metadata request");
+        let search = to_value(search).expect("serialized search request");
+        let biz = &search["biz_param"];
+        assert_eq!(biz["caller_scene"], "search");
+        assert_eq!(biz["detail_page_version"], 0);
+        assert_eq!(biz["source"], 4);
+        assert_eq!(biz["video_id_type"], 1);
+        assert_eq!(biz["disable_video_relate_book"], true);
+        assert_eq!(biz["screen_width_px"], "1280");
+        let wrapped = biz["image_shrink_datas_str"].as_str().expect("shrink data");
+        assert!(wrapped.ends_with('\n'));
+        assert_eq!(wrapped.lines().next().map(str::len), Some(76));
+        let decoded = STANDARD
+            .decode(wrapped.replace('\n', ""))
+            .expect("base64 images");
+        let images: Value = serde_json::from_slice(&decoded).expect("image sizing JSON");
+        assert_eq!(
+            images,
+            json!([
+                {"image_type": 3, "image_width": 1280, "shrink_type": 3},
+                {"image_type": 4, "image_width": 72, "shrink_type": 4}
+            ])
+        );
+
+        let (_, archive) =
+            detail_request_with_context("series", DetailRequestPolicy::default(), context)
+                .expect("search archive request");
+        let archive = to_value(archive).expect("serialized search archive request");
+        assert_eq!(archive["biz_param"]["caller_scene"], "search");
+        assert_eq!(archive["biz_param"]["source"], 7);
+        assert_eq!(archive["biz_param"]["screen_width_px"], "1280");
+        assert_eq!(archive["biz_param"]["image_shrink_datas_str"], wrapped);
+
+        let (_, default_archive) = detail_request("series", DetailRequestPolicy::default());
+        let default_archive =
+            to_value(default_archive).expect("serialized default archive request");
+        assert!(default_archive["biz_param"].get("caller_scene").is_none());
+        assert_eq!(default_archive["biz_param"]["screen_width_px"], "1078");
+    }
+
+    #[test]
+    fn batch_model_uses_the_route_and_id_fields_selected_by_both_switches() {
+        let episodes = [(1004, "first"), (1, "second"), (1004, "third")]
+            .map(|(content_type, vid)| (content_type, vid.to_owned()));
+        let grouped = json!({ "1": ["second"], "1004": ["first", "third"] });
+        let cases = [
+            (
+                true,
+                true,
+                PlayerModelScene::Player,
+                "/novel/player/multi_video_model/player/v1",
+                json!({ "dr_scene": "player", "mixed_video_id_map": grouped }),
+            ),
+            (
+                true,
+                false,
+                PlayerModelScene::Preload,
+                "/novel/player/multi_video_model/preload/v1",
+                json!({ "dr_scene": "preload" }),
+            ),
+            (
+                false,
+                true,
+                PlayerModelScene::Player,
+                "/novel/player/multi_video_model/v1/",
+                json!({ "mixed_video_id_map": grouped }),
+            ),
+            (
+                false,
+                false,
+                PlayerModelScene::Preload,
+                "/novel/player/multi_video_model/v1/",
+                json!({ "video_id": "first,second,third" }),
+            ),
+        ];
+        for (scoped_batch, grouped_ids, scene, expected_path, expected_fields) in cases {
+            let policy = ModelRequestPolicy {
+                scoped_batch,
+                grouped_ids,
+                request_all_definition: false,
+                request_mp4_align: true,
+                ..ModelRequestPolicy::default()
+            };
+            let (path, payload) = player_model_request(&episodes, scene, policy);
+            let mut body = to_value(payload).unwrap();
+            let biz = body.as_object_mut().unwrap().remove("biz_param").unwrap();
+            assert_eq!(path, expected_path);
+            assert_eq!(
+                body, expected_fields,
+                "scoped={scoped_batch}, grouped={grouped_ids}"
+            );
+            assert_eq!(biz["need_all_video_definition"], false);
+            assert_eq!(biz["need_mp4_align"], true);
+        }
+    }
+
+    #[test]
+    fn grouped_single_model_serializes_content_type_and_reload_context() {
+        let request = SingleModelRequest {
+            policy: ModelRequestPolicy {
+                grouped_ids: true,
+                request_all_definition: false,
+                request_mp4_align: true,
+                cold_start_dns: true,
+                ..ModelRequestPolicy::default()
+            },
+            source: SingleModelSource::Feed,
+            episode_metadata: None,
+            from_video_id: Some("previous"),
+            force_reload: true,
+        };
+        let body = to_value(single_model_payload("current", 1004, 3, request)).unwrap();
+
+        assert_eq!(body["video_id"], "current");
+        assert_eq!(body["content_type"], 1004);
+        let biz = &body["biz_param"];
+        assert!(biz.get("video_id_type").is_none());
+        assert_eq!(biz["from_video_id"], "previous");
+        assert_eq!(biz["source"], 9);
+        assert_eq!(biz["use_os_player"], true);
+        assert_eq!(biz["need_all_video_definition"], false);
+        assert_eq!(biz["need_mp4_align"], true);
+        assert_eq!(biz["use_server_dns"], true);
+        assert_eq!(biz["use_server_dns_scene"], "cold_start_stage");
+    }
+
+    #[test]
+    fn ungrouped_single_model_serializes_nested_id_type_and_default_context() {
+        let body = to_value(single_model_payload(
+            "current",
+            1004,
+            3,
+            SingleModelRequest::default(),
+        ))
+        .unwrap();
+
+        assert_eq!(body["video_id"], "current");
+        assert!(body.get("content_type").is_none());
+        let biz = &body["biz_param"];
+        assert_eq!(biz["video_id_type"], 0);
+        assert_eq!(biz["from_video_id"], "");
+        assert_eq!(biz["source"], 4);
+        assert_eq!(biz["use_os_player"], false);
+        assert_eq!(biz["need_all_video_definition"], true);
+        assert_eq!(biz["need_mp4_align"], false);
+        assert!(!biz["use_server_dns"].as_bool().unwrap());
+        assert!(biz.get("use_server_dns_scene").is_none());
     }
 }

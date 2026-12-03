@@ -8,5 +8,13 @@ pub async fn resolve(
     input: &str,
     state: &crate::AppState,
 ) -> hongguo_common::AppResult<hongguo_common::model::Series> {
-    resolver::resolve_series(input, &state.api_env()).await
+    resolve_with_context(input, Default::default(), state).await
+}
+
+pub async fn resolve_with_context(
+    input: &str,
+    context: hongguo_api::params::SeriesMetaContext,
+    state: &crate::AppState,
+) -> hongguo_common::AppResult<hongguo_common::model::Series> {
+    resolver::resolve_series(input, context, state).await
 }

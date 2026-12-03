@@ -2,7 +2,7 @@
 //! `impl DownloadQueue` 上，方法可以直接互相调用。
 
 use super::DownloadQueue;
-use hongguo_common::model::{QueueStatus, TaskStatus};
+use hongguo_common::model::{DownloadTask, QueueStatus, TaskStatus};
 use std::path::Path;
 
 impl DownloadQueue {
@@ -42,12 +42,23 @@ impl DownloadQueue {
 
     /// 某剧某集已完成任务的成品路径。
     pub fn completed_path(&self, series_id: &str, vid_index: u32) -> Option<String> {
-        self.tasks
-            .read()
-            .iter()
-            .find(|t| t.series_id == series_id && t.vid_index == vid_index && t.is_done())
-            .map(|t| t.file_path.clone())
+        completed(&self.tasks.read(), series_id, vid_index).map(|t| t.file_path.clone())
     }
+
+    /// 已下载成品随任务保存的剧集信息。
+    pub fn completed_task(&self, series_id: &str, vid_index: u32) -> Option<DownloadTask> {
+        completed(&self.tasks.read(), series_id, vid_index).cloned()
+    }
+}
+
+fn completed<'a>(
+    tasks: &'a [DownloadTask],
+    series_id: &str,
+    vid_index: u32,
+) -> Option<&'a DownloadTask> {
+    tasks
+        .iter()
+        .find(|t| t.series_id == series_id && t.vid_index == vid_index && t.is_done())
 }
 
 fn same_path(selected: &Path, tracked: &Path) -> bool {

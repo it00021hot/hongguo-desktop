@@ -215,13 +215,18 @@ async fn run_one(
     // 下载固定取最高档：清晰度切换是播放时的交互，下载侧没有这个概念；
     // 保持普通下载偏好，仅在没有普通候选、内置解码器可用时封存 ByteVC2。
     crate::cold_start::wait(state).await?;
-    let play = hongguo_api::play_url::fetch_play_url(
+    let play = crate::play_service::online::fetch_with_registry(
+        state,
         &task.vid,
+        &format!("{}:{}", task.series_id, task.vid_index),
         None,
         hongguo_api::stream_pick::DecoderCapability::download(
             hongguo_media_platform::capability::bytevc2_decode_available(),
         ),
-        &state.api_env(),
+        hongguo_api::params::SingleModelRequest {
+            policy: crate::play_service::model_request_policy(state).await,
+            ..hongguo_api::params::SingleModelRequest::default()
+        },
     )
     .await?;
 

@@ -103,13 +103,15 @@ pub(super) async fn resolve_archive(
 }
 
 pub(crate) fn start_episode(series: &Series, last: Option<u32>) -> AppResult<u32> {
-    last.and_then(|last| {
-        series
-            .episodes
-            .iter()
-            .find(|episode| episode.vid_index == last)
-    })
-    .or_else(|| series.episodes.first())
-    .map(|episode| episode.vid_index)
-    .ok_or_else(|| AppError::NotFound("剧集暂无可播放分集".into()))
+    let playable = series.episodes.iter().filter(|episode| {
+        episode.vid_index > 0
+            && !episode.vid.trim().is_empty()
+            && episode
+                .playback
+                .is_none_or(|metadata| !metadata.disable_play)
+    });
+    last.and_then(|index| playable.clone().find(|episode| episode.vid_index == index))
+        .or_else(|| playable.min_by_key(|episode| episode.vid_index))
+        .map(|episode| episode.vid_index)
+        .ok_or_else(|| AppError::NotFound("剧集暂无可播放分集".into()))
 }

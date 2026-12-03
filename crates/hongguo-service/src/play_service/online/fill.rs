@@ -2,7 +2,6 @@
 //! 三级调度器（需求优先 → 顺序前沿 → 收尾回绕）与预取动态预算。
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use hongguo_api::client::{STREAM_RETRY_ATTEMPTS, stream_retry_backoff};
 use hongguo_common::model::Settings;
@@ -17,6 +16,26 @@ use crate::app_state::AppState;
 /// 填充门闸：数据填充段（真正抢带宽的下载+解密）同时只允许一路。渐进注册（探针链）**不排门闸**——
 /// 它越早完成，切剧能命中缓存的面越大；拿着门闸的调用方在 `begin_fetch` 已登记取流权，不会重复发请求。
 static FILL_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+pub(super) enum FillError {
+    PrefetchBudgetExhausted,
+    Failed(AppError),
+}
+
+impl From<AppError> for FillError {
+    fn from(error: AppError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl std::fmt::Display for FillError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PrefetchBudgetExhausted => formatter.write_str("预取预算不足以读取媒体元数据"),
+            Self::Failed(error) => std::fmt::Display::fmt(error, formatter),
+        }
+    }
+}
 
 /// 下载一集、解密、整段推进缓存：先渐进（首帧不等整集），计划构建失败回落整集；数据填充段经
 /// [`FILL_GATE`] 串行填充；当前集可填整集，其他集受预取预算限制。
@@ -34,7 +53,7 @@ pub(super) async fn fill(
     play: &hongguo_api::play_url::PlayInfo,
     settings: &Settings,
     prefetch_bytes: Option<u64>,
-) -> AppResult<()> {
+) -> Result<(), FillError> {
     let prefetch = prefetch_bytes.is_some();
     // 让位规则：用户滚走后条目虽被保留（弹回来秒切），但它的下载必须立即让位——
     // 串行队列只有一路，被切走剧的整集下载拖住队头，当前剧就只能干等。预取（有界头部）除外。
@@ -113,7 +132,7 @@ pub(super) async fn fill(
                 }
             }
             if let Some(e) = last_err {
-                return Err(e);
+                return Err(e.into());
             }
             reporter.done();
             log::info!(
@@ -178,82 +197,59 @@ enum FillBudget {
     Yield,
 }
 
-/// 续填在「预取填充还握着取流权」时的退避重试：预取正好在头部预算处收尾，
-/// 这一次 begin_fetch 会失败；不重试就会留下「头部之后永远没人续填」的缝。
-const RESUME_RETRY_ATTEMPTS: u8 = 16;
-const RESUME_RETRY_DELAY: Duration = Duration::from_millis(50);
-
-/// 条目转正为当前集后的**续填**：渐进已注册、URL/代理存在条目里，直接把余下字节按序填满（当前集优先级，不礼让）。
-/// 没有它，只填了头部的条目在被切上后，播放追上填充前沿就只能超时——「滚回来就黑屏」的另一半。
 pub fn resume_fill(state: &AppState, vid: &str, definition: u32, progress_key: &str) {
-    resume_fill_inner(state, vid, definition, progress_key, RESUME_RETRY_ATTEMPTS);
+    if let Some((generation, _)) = cache().open_ready_stream(vid, definition) {
+        resume_generation(state, generation, vid, progress_key);
+    }
 }
 
-fn resume_fill_inner(
+pub(super) fn finish_fill(
     state: &AppState,
+    generation: StreamGeneration,
     vid: &str,
-    definition: u32,
     progress_key: &str,
-    attempts_left: u8,
+) {
+    if cache().end_fetch(&generation) {
+        resume_generation(state, generation, vid, progress_key);
+    }
+}
+
+fn resume_generation(
+    state: &AppState,
+    generation: StreamGeneration,
+    vid: &str,
+    progress_key: &str,
 ) {
     let c = cache();
-    if c.current() != vid || !c.needs_resume(vid, definition) {
-        return;
-    }
-    let Some(generation) = c.begin_fetch(vid, definition) else {
-        // 已有填充方（多半是收尾中的预取）：退避后再试，别让 loader 在填充前沿干等超时。
-        if attempts_left == 0 {
-            log::warn!("[Online] {vid}@{definition} 续填一直抢不到取流权（退避重试耗尽）");
-            return;
-        }
-        let state = state.clone();
-        let owned = vid.to_string();
-        let owned_key = progress_key.to_string();
-        crate::runtime::spawn(async move {
-            tokio::time::sleep(RESUME_RETRY_DELAY).await;
-            resume_fill_inner(&state, &owned, definition, &owned_key, attempts_left - 1);
-        });
+    let Some(prog) = c.request_resume(&generation) else {
         return;
     };
-    let Some((sparse, prog)) = c.resume_parts(&generation) else {
-        c.end_fetch(&generation);
-        return;
-    };
-    let proxy = prog.proxy.clone();
-    let cdn_url = prog.cdn_url.clone();
     let state = state.clone();
     let owned = vid.to_string();
     let owned_key = progress_key.to_string();
     let disk = prog.media_cache_key.clone().map(MediaCache::for_key);
-    // 同步入口，可能被协议/回调线程调用：必须用共用任务运行时（红线）。
     crate::runtime::spawn(async move {
-        let reporter = ProgressReporter::new(event_sink(state.events()), owned_key);
-        let cancelled = || !c.is_current_generation(&generation) || c.current() != owned;
-        let client = match hongguo_api::client::build_client(&proxy) {
-            Ok(cl) => cl,
-            Err(e) => {
-                log::warn!("[Online] 续填 {owned} 建 client 失败: {e}");
-                c.end_fetch(&generation);
-                return;
-            }
-        };
-        // 预算与预填同一套规则：转正后（当前集）无上限填满；尚未转正的（下一集提前续填）仍只填头部。
-        let prefetch_bytes = if c.current() == owned {
-            None
-        } else {
-            let budget = crate::play_service::prefetch_budget(&state).await;
-            Some(if budget.count == 0 { 0 } else { budget.bytes })
-        };
-        let cap = || fill_budget(c, &owned, &prog, prefetch_bytes);
+        let reporter = ProgressReporter::new(event_sink(state.events()), owned_key.clone());
         let source = MediaSource {
-            url: &cdn_url,
+            url: &prog.cdn_url,
             disk: disk.as_ref(),
         };
-        let result = fill_remaining_with_client(
-            &client, &sparse, &prog, &source, &reporter, &cancelled, &cap,
-        )
-        .await;
-        c.end_fetch(&generation);
+        let result = match hongguo_api::client::build_client(&prog.proxy) {
+            Ok(client) => {
+                fill_remaining_with_client(
+                    &client,
+                    &prog.sparse,
+                    &prog,
+                    &source,
+                    &reporter,
+                    &|| !c.is_current_generation(&generation) || c.current() != owned,
+                    &|| FillBudget::Unbounded,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        finish_fill(&state, generation, &owned, &owned_key);
         match result {
             Ok(()) => log::info!("[Online] {owned} 续填完成"),
             Err(e) => log::warn!("[Online] {owned} 续填中断（条目保留，可播已填部分）: {e}"),
@@ -279,7 +275,14 @@ impl MediaSource<'_> {
         if sparse.covers(start, end) {
             return Ok(sparse_snapshot(sparse, start, end));
         }
-        let bytes = hongguo_api::client::get_video_range(client, self.url, start, end - 1).await?;
+        let bytes = hongguo_api::client::get_video_range_for_file(
+            client,
+            self.url,
+            start,
+            end - 1,
+            sparse.len(),
+        )
+        .await?;
         sparse.write(start, &bytes);
         if let Some(disk) = self.disk {
             return Ok(disk.remember(sparse.len(), start, bytes).await);
@@ -294,10 +297,13 @@ async fn build_progressive(
     settings: &Settings,
     budget: &(dyn Fn() -> Option<u64> + Sync),
     report: &(dyn Fn(u64, u64) + Sync),
-) -> AppResult<(
-    Arc<hongguo_video::streaming::SparseBuffer>,
-    Arc<ProgressiveStream>,
-)> {
+) -> Result<
+    (
+        Arc<hongguo_video::streaming::SparseBuffer>,
+        Arc<ProgressiveStream>,
+    ),
+    FillError,
+> {
     use hongguo_api::client::probe_video_len;
     use hongguo_video::streaming::{SparseBuffer, StreamingPlan, locate_moov, top_boxes_end};
 
@@ -320,9 +326,12 @@ async fn build_progressive(
                 && !sparse.covers(start, end)
                 && end - start > bytes.saturating_sub(sparse.downloaded())
             {
-                return Err(AppError::Media("预取预算不足以读取媒体元数据".into()));
+                return Err(FillError::PrefetchBudgetExhausted);
             }
-            source.fetch(client, sparse, start, end).await
+            source
+                .fetch(client, sparse, start, end)
+                .await
+                .map_err(FillError::from)
         }
     };
 
@@ -353,7 +362,7 @@ async fn build_progressive(
         }
     }
     let Some((moov_start, moov_size)) = located else {
-        return Err(AppError::Media("首探与盒游走都没找到 moov".into()));
+        return Err(AppError::Media("首探与盒游走都没找到 moov".into()).into());
     };
     // 精确补齐 moov 本体（首探/游走段只保证拿到它的头）
     if !sparse.covers(moov_start, moov_start + moov_size) {

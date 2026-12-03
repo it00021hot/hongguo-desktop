@@ -20,6 +20,11 @@ impl Failure {
     pub(crate) fn can_retry(&self) -> bool {
         self.retryable
     }
+
+    pub(crate) fn is_empty_response(&self) -> bool {
+        self.key == "error.emptyResponse"
+    }
+
     pub(crate) fn text(&self) -> nsh_core::element::SharedString {
         let translated = crate::i18n::tr(self.key);
         if translated.as_str() == self.key {

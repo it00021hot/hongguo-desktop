@@ -4,7 +4,7 @@ use super::{
     *,
 };
 use crate::bridge;
-use hongguo_common::{AppError, model::Series};
+use hongguo_common::model::Series;
 use std::convert::Infallible;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -82,7 +82,7 @@ pub(super) fn install(
                     Action::Destination(Destination::Last) => Ok(Transition::Last),
                     Action::Destination(Destination::Series { id, kind }) => {
                         match resolve(id).await {
-                            Ok(series) => first_episode(&series)
+                            Ok(series) => crate::features::player::start_episode(&series, None)
                                 .map(|episode| Transition::Series(series, episode, kind))
                                 .map_err(|error| bridge::Failure::from(error).text()),
                             Err(error) => Err(error.text()),
@@ -149,13 +149,4 @@ pub(super) fn install(
             }
         }
     });
-}
-
-fn first_episode(series: &Series) -> Result<u32, AppError> {
-    series
-        .episodes
-        .iter()
-        .map(|episode| episode.vid_index)
-        .min()
-        .ok_or_else(|| AppError::NotFound("剧集暂无可播放分集".into()))
 }

@@ -7,8 +7,6 @@ use parking_lot::Mutex;
 
 use super::progressive::ProgressiveStream;
 use hongguo_common::model::VideoDefinition;
-use hongguo_video::streaming::SparseBuffer;
-
 /// 一档正在准备的流。
 pub struct StreamEntry {
     /// 已解密的明文缓冲（整集模式）
@@ -20,7 +18,7 @@ pub struct StreamEntry {
     /// 本集提供的全部档位，供播放菜单读取
     pub(crate) definitions: Mutex<Vec<VideoDefinition>>,
     /// 是否正在取流。播放页对同一集会发两次 `play_series`，第二个必须转等待而不是重复下载。
-    pub(crate) fetching: Mutex<bool>,
+    fetch: Mutex<FetchState>,
     /// 最近一次被用到的时刻（LRU 指纹）：`get`/创建即触碰，逐出策略据此判断「这条流还在被播放器读」。
     pub(crate) last_used: Mutex<std::time::Instant>,
 }
@@ -33,10 +31,17 @@ impl Default for StreamEntry {
             size: Mutex::new(0),
             progressive: Mutex::new(None),
             definitions: Mutex::new(Vec::new()),
-            fetching: Mutex::new(false),
+            fetch: Mutex::new(FetchState::Idle),
             last_used: Mutex::new(std::time::Instant::now()),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FetchState {
+    Idle,
+    Filling,
+    ResumeRequested,
 }
 
 /// 条目的内存占位（字节）：渐进流 = 稀疏缓冲实际分配 + 解密计划常驻
@@ -224,11 +229,11 @@ impl StreamCache {
     /// Acquire exclusive fill ownership for this exact cache entry.
     pub fn begin_fetch(&self, vid: &str, definition: u32) -> Option<StreamGeneration> {
         let entry = self.get_or_create(vid, definition);
-        let mut fetching = entry.fetching.lock();
-        if *fetching {
+        let mut fetch = entry.fetch.lock();
+        if *fetch != FetchState::Idle {
             return None;
         }
-        *fetching = true;
+        *fetch = FetchState::Filling;
         Some(StreamGeneration {
             key: StreamKey {
                 vid: vid.to_owned(),
@@ -238,17 +243,18 @@ impl StreamCache {
         })
     }
 
-    /// 取流结束（无论成功失败），放开门。
-    pub fn end_fetch(&self, generation: &StreamGeneration) {
-        if let Some(entry) = self.entry_for_generation(generation) {
-            *entry.fetching.lock() = false;
-        }
+    /// 释放写入权，返回该代正在等待的前台续填请求。
+    pub fn end_fetch(&self, generation: &StreamGeneration) -> bool {
+        self.entry_for_generation(generation).is_some_and(|entry| {
+            std::mem::replace(&mut *entry.fetch.lock(), FetchState::Idle)
+                == FetchState::ResumeRequested
+        })
     }
 
     /// 这一档是否正在取流。
     pub fn is_fetching(&self, vid: &str, definition: u32) -> bool {
         self.get(vid, definition)
-            .is_some_and(|e| *e.fetching.lock())
+            .is_some_and(|entry| *entry.fetch.lock() != FetchState::Idle)
     }
 
     /// A failed background writer must never remove a replacement entry.
@@ -386,26 +392,23 @@ impl StreamCache {
             })
     }
 
-    /// 是否还有未填的渐进数据。取流权由 begin_fetch 单独判断，避免漏掉正在退出的旧写入方。
-    pub fn needs_resume(&self, vid: &str, definition: u32) -> bool {
-        let Some(entry) = self.get(vid, definition) else {
-            return false;
-        };
-        let Some(prog) = entry.progressive.lock().clone() else {
-            return false;
-        };
-        prog.sparse.downloaded() < prog.sparse.len()
-    }
-
-    /// 取续填所需的数据面（稀疏缓冲 + 渐进计划）。仅 [`Self::needs_resume`]
-    /// 为真时有值；续填的编排（取流权/事件上报）在 play_service 侧。
-    pub fn resume_parts(
-        &self,
-        generation: &StreamGeneration,
-    ) -> Option<(Arc<SparseBuffer>, Arc<ProgressiveStream>)> {
+    /// 只续填前台的同代渐进流。已有写入方时，由它在退出时交接。
+    pub fn request_resume(&self, generation: &StreamGeneration) -> Option<Arc<ProgressiveStream>> {
+        if *self.current.lock() != generation.key.vid {
+            return None;
+        }
         let entry = self.entry_for_generation(generation)?;
-        let prog = entry.progressive.lock().clone()?;
-        Some((prog.sparse.clone(), prog))
+        let mut fetch = entry.fetch.lock();
+        let stream = entry.progressive.lock().clone()?;
+        if stream.sparse.downloaded() >= stream.sparse.len() {
+            return None;
+        }
+        if *fetch != FetchState::Idle {
+            *fetch = FetchState::ResumeRequested;
+            return None;
+        }
+        *fetch = FetchState::Filling;
+        Some(stream)
     }
 
     /// Cache entries and their resident payload/plan byte cost, matching eviction accounting.
@@ -426,6 +429,7 @@ impl StreamCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hongguo_video::streaming::SparseBuffer;
 
     #[test]
     fn media_generation_rejects_eviction_and_same_key_replacement() {
@@ -444,7 +448,8 @@ mod tests {
         cache.remove(vid, definition);
         assert!(!cache.is_current_generation(&original));
         let new_writer = cache.begin_fetch(vid, definition).unwrap();
-        cache.end_fetch(&original_writer);
+        assert!(!cache.end_fetch(&original_writer));
+        assert!(cache.request_resume(&original_writer).is_none());
         assert!(cache.is_fetching(vid, definition));
         assert!(!cache.store(&original_writer, &[3; 24]));
         assert!(!cache.remove_generation(&original_writer));
@@ -477,12 +482,18 @@ mod tests {
         assert!(!cache.set_progressive(&writer, progress));
         assert!(!cache.store(&writer, &[2; 16]));
 
-        assert!(cache.needs_resume(vid, definition));
-        assert!(cache.begin_fetch(vid, definition).is_none());
-
-        cache.end_fetch(&writer);
-        assert!(cache.begin_fetch(vid, definition).is_some());
+        assert!(cache.request_resume(&writer).is_none());
+        cache.set_current(vid);
+        assert!(cache.request_resume(&writer).is_none());
+        assert!(cache.request_resume(&writer).is_none());
+        cache.set_current("different-episode");
+        assert!(cache.end_fetch(&writer));
+        assert!(cache.request_resume(&writer).is_none());
+        assert!(!cache.is_fetching(vid, definition));
+        cache.set_current(vid);
+        assert!(cache.request_resume(&writer).is_some());
         sparse.write(8, &[0; 8]);
-        assert!(!cache.needs_resume(vid, definition));
+        assert!(!cache.end_fetch(&writer));
+        assert!(cache.request_resume(&writer).is_none());
     }
 }

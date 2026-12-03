@@ -14,9 +14,9 @@ pub use segmented::{PlaybackWindow, SegmentedEpisode};
 
 pub use fill::resume_fill;
 pub use plain::fetch_plain_with;
-pub use prepare::{
-    Prepared, invalidate_stream, prefetch_stream, prepare, schedule_next_episode_prefetch,
-};
+pub(crate) use prepare::fetch_with_registry;
+pub(super) use prepare::{ModelRequest, prepare};
+pub use prepare::{Prepared, invalidate_stream, prefetch_stream, schedule_next_episode_prefetch};
 pub use progress::{OnlineProgressEvent, ProgressReporter, ProgressSink};
 
 use hongguo_stream::cache;

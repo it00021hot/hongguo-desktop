@@ -13,6 +13,7 @@ pub enum DataRoot<'a> {
 }
 
 pub fn open(data_root: DataRoot<'_>) -> AppResult<AppState> {
+    let started_at = std::time::Instant::now();
     if let DataRoot::Mobile(root) = data_root {
         paths::set_absolute_data_root(root);
     }
@@ -26,7 +27,9 @@ pub fn open(data_root: DataRoot<'_>) -> AppResult<AppState> {
     let (device, _) = device::adopt_sync(&store);
     settings_service::apply_cache_root(&settings);
     let queue = DownloadQueue::restore(tasks, settings.max_concurrency);
-    Ok(Arc::new(AppStateInner::new(store, device, settings, queue)))
+    Ok(Arc::new(AppStateInner::new(
+        store, device, settings, queue, started_at,
+    )))
 }
 
 fn default_settings(data_root: DataRoot<'_>) -> Settings {

@@ -25,7 +25,7 @@ pub(crate) fn observe(
     session: SessionHandle,
     nav: Navigation,
     series: Resource<hongguo_common::model::Series, bridge::Failure>,
-    resume: Resource<Option<u32>, bridge::Failure>,
+    selected_episode: Memo<Option<u32>>,
 ) -> DetailSocial {
     let memory = session.social_memory();
     let account = computed(move || {
@@ -42,7 +42,7 @@ pub(crate) fn observe(
     let target = computed(move || {
         series.with(|series| {
             series.and_then(|series| {
-                let index = super::super::start_episode(series, resume.get().flatten()).ok()?;
+                let index = selected_episode.get()?;
                 series
                     .episodes
                     .iter()

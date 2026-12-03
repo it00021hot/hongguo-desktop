@@ -3,7 +3,7 @@
 //! ⚠️ 服务端签名失效返回 HTTP 200 + 0 字节——必须检查响应体长度，
 //! 只看状态码会把失败当成功。
 
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::Proxy;
 
@@ -253,6 +253,28 @@ pub(crate) async fn api_call_playback_v5(
     payload: Vec<u8>,
     env: &ApiEnv,
 ) -> AppResult<Vec<u8>> {
+    Ok(api_call_playback_response(origin, pathname, payload, env)
+        .await?
+        .bytes)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PlaybackServerClock {
+    pub(crate) at_response: SystemTime,
+    pub(crate) received_at: Instant,
+}
+
+pub(crate) struct PlaybackResponse {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) clock: Option<PlaybackServerClock>,
+}
+
+pub(crate) async fn api_call_playback_response(
+    origin: &str,
+    pathname: &str,
+    payload: Vec<u8>,
+    env: &ApiEnv,
+) -> AppResult<PlaybackResponse> {
     let mut extra = vec![
         ("x-ss-dp".to_string(), READING_DP.into()),
         ("lc".to_string(), LC.into()),
@@ -292,17 +314,44 @@ pub(crate) async fn api_call_playback_v5(
         .body(signed.body.unwrap_or_default())
         .send()
         .await
-        .map_err(|e| AppError::Network(e.without_url().to_string()))?;
+        .map_err(playback_transport_error)?;
     let status = resp.status();
     if !status.is_success() {
         return Err(AppError::Network(format!("HTTP {status}")));
     }
+    let clock = playback_server_clock(&resp, origin);
+    let response_meta = log::log_enabled!(log::Level::Debug).then(|| {
+        let headers = resp.headers();
+        let declared_length = headers
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        let server_trace_id = headers
+            .get("x-tt-logid")
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| {
+                !value.is_empty()
+                    && value.len() <= 128
+                    && value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            })
+            .map(str::to_owned);
+        (resp.version(), declared_length, server_trace_id)
+    });
     let bytes = resp
         .bytes()
         .await
         .map(|b| b.to_vec())
-        .map_err(|e| AppError::Network(e.without_url().to_string()))?;
+        .map_err(playback_transport_error)?;
     log::debug!("[PlayUrl] {pathname} HTTP {status}, {} bytes", bytes.len());
+    if bytes.is_empty()
+        && let Some((protocol, declared_length, server_trace_id)) = response_meta
+    {
+        log::debug!(
+            "[PlayUrl] 空响应 path={pathname} protocol={protocol:?} declaredLength={declared_length:?} serverTraceId={server_trace_id:?}"
+        );
+    }
     dump_signed_play_req(
         "playback_v5",
         origin,
@@ -311,7 +360,39 @@ pub(crate) async fn api_call_playback_v5(
         env,
         bytes.len(),
     );
-    Ok(bytes)
+    Ok(PlaybackResponse { bytes, clock })
+}
+
+fn playback_server_clock(resp: &reqwest::Response, origin: &str) -> Option<PlaybackServerClock> {
+    let received_at = Instant::now();
+    if resp.url().scheme() != "https"
+        || resp.url().origin() != reqwest::Url::parse(origin).ok()?.origin()
+    {
+        return None;
+    }
+    let dates = resp.headers().get_all(reqwest::header::DATE);
+    let mut dates = dates.iter();
+    let date = dates.next()?.to_str().ok()?;
+    if dates.next().is_some() {
+        return None;
+    }
+    let seconds = chrono::DateTime::parse_from_rfc2822(date).ok()?.timestamp();
+    let seconds = u64::try_from(seconds).ok()?;
+    let at_response = UNIX_EPOCH.checked_add(Duration::from_secs(seconds))?;
+    Some(PlaybackServerClock {
+        at_response,
+        received_at,
+    })
+}
+
+fn playback_transport_error(error: reqwest::Error) -> AppError {
+    let interrupted = error.is_connect() || error.is_timeout() || error.is_body();
+    let message = error.without_url().to_string();
+    if interrupted {
+        AppError::Transport(message)
+    } else {
+        AppError::Network(message)
+    }
 }
 
 /// [`api_call_full`] 的带额外头版本。
@@ -570,17 +651,16 @@ pub async fn probe_video_len(client: &reqwest::Client, url: &str) -> AppResult<u
             resp.status()
         )));
     }
-    let cr = resp
-        .headers()
-        .get(reqwest::header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| AppError::Network("206 响应缺少 Content-Range".into()))?;
-    // 形如 `bytes 0-0/123456`；`*` 表示总量未知
-    cr.rsplit('/')
-        .next()
-        .and_then(|t| t.parse::<u64>().ok())
-        .filter(|t| *t > 0)
-        .ok_or_else(|| AppError::Network(format!("Content-Range 无法解析总长: {cr}")))
+    let (_, total) = read_partial_response(resp, 0, 0, RangeExtent::Available).await?;
+    total.ok_or_else(|| AppError::Network("Range 探测没有返回资源总长".into()))
+}
+
+/// 普通读取允许服务器按真实 EOF 截断；索引分块与已探明文件大小的缓存要求完整覆盖。
+#[derive(Clone, Copy)]
+enum RangeExtent {
+    Available,
+    Exact,
+    File(u64),
 }
 
 /// 取直链的一段密文（失败重试 3 次；CDN 忽略 Range 回 200 时按字节
@@ -591,11 +671,25 @@ pub async fn get_video_range(
     start: u64,
     end: u64,
 ) -> AppResult<Vec<u8>> {
-    get_video_range_with_backup(client, url, None, start, end)
+    request_video_range(client, url, None, start, end, RangeExtent::Available)
         .await
         .map(|(bytes, _)| bytes)
 }
 
+/// 为已探明长度的稀疏媒体文件读取完整区间，写缓存前验证资源长度和区间。
+pub async fn get_video_range_for_file(
+    client: &reqwest::Client,
+    url: &str,
+    start: u64,
+    end: u64,
+    file_size: u64,
+) -> AppResult<Vec<u8>> {
+    request_video_range(client, url, None, start, end, RangeExtent::File(file_size))
+        .await
+        .map(|(bytes, _)| bytes)
+}
+
+/// 分轨索引给出的区间必须完整，主址返回缺块时仍可试同轨备址。
 pub async fn get_video_range_with_backup(
     client: &reqwest::Client,
     url: &str,
@@ -603,16 +697,30 @@ pub async fn get_video_range_with_backup(
     start: u64,
     end: u64,
 ) -> AppResult<(Vec<u8>, bool)> {
+    request_video_range(client, url, backup, start, end, RangeExtent::Exact).await
+}
+
+async fn request_video_range(
+    client: &reqwest::Client,
+    url: &str,
+    backup: Option<&str>,
+    start: u64,
+    end: u64,
+    extent: RangeExtent,
+) -> AppResult<(Vec<u8>, bool)> {
+    if start > end || matches!(extent, RangeExtent::File(size) if end >= size) {
+        return Err(AppError::Network("请求的媒体区间越界".into()));
+    }
     let mut last_err = None;
     for attempt in 0..STREAM_RETRY_ATTEMPTS {
         let started = std::time::Instant::now();
         let mut used_backup = false;
-        let mut received = get_video_range_once(client, url, start, end).await;
+        let mut received = get_video_range_once(client, url, start, end, extent).await;
         if received.is_err()
             && let Some(backup) = backup
         {
             used_backup = true;
-            received = get_video_range_once(client, backup, start, end).await;
+            received = get_video_range_once(client, backup, start, end, extent).await;
         }
         match received {
             Ok(bytes) => {
@@ -636,6 +744,7 @@ async fn get_video_range_once(
     url: &str,
     start: u64,
     end: u64,
+    extent: RangeExtent,
 ) -> AppResult<Vec<u8>> {
     let send = |referer: bool| {
         let mut req = client
@@ -655,49 +764,122 @@ async fn get_video_range_once(
         resp = send_range_request(send(true), start, end).await?;
     }
     let status = resp.status();
-    if status != reqwest::StatusCode::PARTIAL_CONTENT && status != reqwest::StatusCode::OK {
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        return read_partial_response(resp, start, end, extent)
+            .await
+            .map(|(bytes, _)| bytes);
+    }
+    if status != reqwest::StatusCode::OK {
         return Err(AppError::Network(format!(
             "CDN 不支持 Range 请求: HTTP {status}"
         )));
     }
 
+    let total = resp.content_length();
+    if let RangeExtent::File(size) = extent
+        && total.is_some_and(|length| length != size)
+    {
+        return Err(AppError::Network("媒体资源的长度发生变化".into()));
+    }
+    // 200：CDN 忽略了 Range 回全量——边收边切，收满即断流。
+    let mut cutter = RangeCutter::new(start, end);
     use futures_util::StreamExt;
     let mut stream = resp.bytes_stream();
-    let stalled = || {
-        AppError::Network(format!(
-            "Range {start}-{end} 读取停滞超过 {}s（无新字节）",
-            VIDEO_RANGE_STALL_TIMEOUT.as_secs()
-        ))
-    };
-    if status == reqwest::StatusCode::PARTIAL_CONTENT {
-        // 206：响应体就是请求的那段
-        let mut bytes = Vec::with_capacity((end - start + 1) as usize);
-        loop {
-            match tokio::time::timeout(VIDEO_RANGE_STALL_TIMEOUT, stream.next()).await {
-                Ok(Some(Ok(chunk))) => bytes.extend_from_slice(&chunk),
-                Ok(Some(Err(e))) => return Err(AppError::Network(e.without_url().to_string())),
-                Ok(None) => break,
-                Err(_) => return Err(stalled()),
-            }
+    while let Some(chunk) = tokio::time::timeout(VIDEO_RANGE_STALL_TIMEOUT, stream.next())
+        .await
+        .map_err(|_| range_stalled(start, end))?
+    {
+        let chunk = chunk.map_err(|error| AppError::Network(error.without_url().to_string()))?;
+        if cutter.push(&chunk) {
+            break;
         }
-        Ok(bytes)
-    } else {
-        // 200：CDN 忽略了 Range 回全量——边收边切，收满即断流
-        let mut cutter = RangeCutter::new(start, end);
-        loop {
-            match tokio::time::timeout(VIDEO_RANGE_STALL_TIMEOUT, stream.next()).await {
-                Ok(Some(Ok(chunk))) => {
-                    if cutter.push(&chunk) {
-                        break;
-                    }
-                }
-                Ok(Some(Err(e))) => return Err(AppError::Network(e.without_url().to_string())),
-                Ok(None) => break,
-                Err(_) => return Err(stalled()),
-            }
-        }
-        cutter.finish()
     }
+    cutter.finish(extent)
+}
+
+fn range_stalled(start: u64, end: u64) -> AppError {
+    AppError::Network(format!(
+        "Range {start}-{end} 读取停滞超过 {}s（无新字节）",
+        VIDEO_RANGE_STALL_TIMEOUT.as_secs()
+    ))
+}
+
+async fn read_partial_response(
+    resp: reqwest::Response,
+    start: u64,
+    end: u64,
+    extent: RangeExtent,
+) -> AppResult<(Vec<u8>, Option<u64>)> {
+    use futures_util::StreamExt;
+    let (expected, total) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|header| partial_range(header, start, end, extent))
+        .ok_or_else(|| AppError::Network("206 响应的 Content-Range 与请求不符".into()))?;
+    let wrong_length = || AppError::Network("206 响应体长度与 Content-Range 不符".into());
+    if resp
+        .content_length()
+        .is_some_and(|length| length != expected as u64)
+    {
+        return Err(wrong_length());
+    }
+    let mut bytes = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = tokio::time::timeout(VIDEO_RANGE_STALL_TIMEOUT, stream.next())
+        .await
+        .map_err(|_| range_stalled(start, end))?
+    {
+        let chunk = chunk.map_err(|error| AppError::Network(error.without_url().to_string()))?;
+        if chunk.len() > expected - bytes.len() {
+            return Err(wrong_length());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() != expected {
+        return Err(wrong_length());
+    }
+    Ok((bytes, total))
+}
+
+fn partial_range(
+    header: &str,
+    start: u64,
+    end: u64,
+    extent: RangeExtent,
+) -> Option<(usize, Option<u64>)> {
+    fn decimal(field: &str) -> Option<u64> {
+        if field.bytes().all(|byte| byte.is_ascii_digit()) {
+            field.parse().ok()
+        } else {
+            None
+        }
+    }
+    let (unit, range) = header.split_once(' ')?;
+    let (interval, total) = range.split_once('/')?;
+    let (first, last) = interval.split_once('-')?;
+    let (first, last) = (decimal(first)?, decimal(last)?);
+    let total = if total == "*" {
+        None
+    } else {
+        Some(decimal(total)?)
+    };
+    if !unit.eq_ignore_ascii_case("bytes")
+        || first != start
+        || last < first
+        || total.is_some_and(|size| last >= size)
+    {
+        return None;
+    }
+    let expected_last = match extent {
+        RangeExtent::Available => total.map_or(end, |size| end.min(size - 1)),
+        RangeExtent::File(size) if total.is_some_and(|reported| size != reported) => return None,
+        RangeExtent::File(_) | RangeExtent::Exact => end,
+    };
+    if last != expected_last {
+        return None;
+    }
+    Some((usize::try_from((last - first).checked_add(1)?).ok()?, total))
 }
 
 /// 发一次 Range 请求，只对「等响应头」计时；body 的停滞由调用方逐块计时。
@@ -727,7 +909,7 @@ impl RangeCutter {
     fn new(start: u64, end: u64) -> Self {
         Self {
             skip_left: start,
-            want: (end - start + 1) as usize,
+            want: usize::try_from((end - start).saturating_add(1)).unwrap_or(usize::MAX),
             out: Vec::new(),
         }
     }
@@ -736,7 +918,7 @@ impl RangeCutter {
     fn push(&mut self, chunk: &[u8]) -> bool {
         let mut rest = chunk;
         if self.skip_left > 0 {
-            let skip = (self.skip_left as usize).min(rest.len());
+            let skip = self.skip_left.min(rest.len() as u64) as usize;
             rest = &rest[skip..];
             self.skip_left -= skip as u64;
         }
@@ -748,9 +930,12 @@ impl RangeCutter {
     }
 
     /// 取出切好的区间；一个字节都没落到说明 start 越界，按错误处理。
-    fn finish(self) -> AppResult<Vec<u8>> {
+    fn finish(self, extent: RangeExtent) -> AppResult<Vec<u8>> {
         if self.out.is_empty() {
             return Err(AppError::Network("200 全量响应未覆盖请求区间的起点".into()));
+        }
+        if !matches!(extent, RangeExtent::Available) && self.out.len() != self.want {
+            return Err(AppError::Network("200 全量响应未覆盖请求的完整区间".into()));
         }
         Ok(self.out)
     }

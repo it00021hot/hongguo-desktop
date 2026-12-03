@@ -2,7 +2,7 @@ use super::local_video::{FileInfo, file_name};
 use crate::{bootstrap::Session, media::MediaLease};
 use hongguo_common::{
     AppError, AppResult,
-    model::{LocalHistoryItem, PlayRequest, PlayResponse, VideoDefinition},
+    model::{DownloadTask, LocalHistoryItem, PlayRequest, Series, VideoDefinition},
 };
 pub(super) use hongguo_service::play_service::local::{PlaybackIntent, PlaybackOrigin};
 use std::{path::PathBuf, sync::Arc, time::Instant};
@@ -148,18 +148,33 @@ pub(super) async fn prepare(
     let downloaded = session
         .state
         .queue()
-        .completed_path(&id, episode)
-        .is_some_and(|path| std::path::Path::new(&path).is_file());
+        .completed_task(&id, episode)
+        .filter(|task| std::path::Path::new(&task.file_path).is_file());
     let response = hongguo_service::play_service::local::resolve_play(
         &session.state,
-        &play_request(&id, episode, downloaded, definition, reset_definition),
+        &play_request(
+            &id,
+            episode,
+            downloaded.is_some(),
+            definition,
+            reset_definition,
+        ),
         intent,
     )
     .await?;
-    check_response(&response)?;
-    let series = hongguo_service::series_service::registry::cached(&session.state, &id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(id.clone()))?;
+    if !response.direct {
+        return Err(AppError::CodecUnsupported(response.codec));
+    }
+    let mut archive =
+        hongguo_service::series_service::registry::cached(&session.state, &id).await?;
+    if !response.online
+        && let Some(task) = downloaded
+        && hongguo_common::media_url::local_play_url(&task.file_path).as_deref()
+            == Some(&response.url)
+    {
+        include_downloaded_episode(&mut archive, task);
+    }
+    let series = archive.ok_or_else(|| AppError::NotFound(id.clone()))?;
     let current = series
         .episodes
         .iter()
@@ -223,6 +238,27 @@ pub(super) async fn prepare(
     })
 }
 
+fn include_downloaded_episode(archive: &mut Option<Series>, task: DownloadTask) {
+    let series = archive.get_or_insert_with(|| Series {
+        series_id: task.series_id,
+        title: task.series_title,
+        ..Default::default()
+    });
+    if !series
+        .episodes
+        .iter()
+        .any(|item| item.vid_index == task.vid_index)
+    {
+        series.episodes.push(hongguo_common::model::Episode {
+            vid_index: task.vid_index,
+            vid: task.vid,
+            title: task.ep_title,
+            ..Default::default()
+        });
+        series.episodes.sort_unstable_by_key(|item| item.vid_index);
+    }
+}
+
 async fn prepare_lease(
     session: Arc<Session>,
     source: &str,
@@ -254,20 +290,6 @@ async fn prepare_lease(
     Ok((Arc::new(lease), None))
 }
 
-fn check_response(response: &PlayResponse) -> AppResult<()> {
-    if response.error.is_empty() {
-        if response.direct {
-            Ok(())
-        } else {
-            Err(AppError::CodecUnsupported(response.codec.clone()))
-        }
-    } else if response.error_kind == AppError::CodecUnsupported(String::new()).i18n_key() {
-        Err(AppError::CodecUnsupported(response.error.clone()))
-    } else {
-        Err(AppError::Media(response.error.clone()))
-    }
-}
-
 fn play_request(
     id: &str,
     episode: u32,
@@ -282,6 +304,7 @@ fn play_request(
         prefer_online: reset || definition.is_some() || !downloaded,
         definition,
         reset_definition: reset,
+        from_video_id: None,
     }
 }
 

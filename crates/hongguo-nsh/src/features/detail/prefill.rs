@@ -6,6 +6,7 @@ pub(crate) struct DetailPrefill {
     pub cover: String,
     pub tags: Vec<String>,
     pub desc: String,
+    pub(super) from_search: bool,
 }
 
 impl DetailPrefill {
@@ -26,8 +27,17 @@ impl DetailPrefill {
             cover: item.cover.clone(),
             tags: item.tags.clone(),
             desc: item.description.clone(),
+            from_search: false,
         }
     }
+
+    pub(crate) fn from_search_result(item: &hongguo_service::contracts::rank::RankItem) -> Self {
+        Self {
+            from_search: true,
+            ..Self::from_rank(item)
+        }
+    }
+
     pub(crate) fn from_work(item: &hongguo_service::contracts::danmaku::CreatorWork) -> Self {
         Self {
             series_id: item.series_id.clone(),
@@ -35,6 +45,7 @@ impl DetailPrefill {
             cover: item.cover.clone(),
             tags: item.tags.clone(),
             desc: item.intro.clone(),
+            from_search: false,
         }
     }
     pub(crate) fn from_calendar(item: &hongguo_service::contracts::calendar::CalendarItem) -> Self {
@@ -44,6 +55,7 @@ impl DetailPrefill {
             cover: item.cover.clone(),
             tags: item.rec_tags.clone(),
             desc: item.description.clone(),
+            from_search: false,
         }
     }
     pub(crate) fn from_related(item: &hongguo_service::contracts::detail::RelatedItem) -> Self {
@@ -58,6 +70,7 @@ impl DetailPrefill {
                 .map(str::to_owned)
                 .collect(),
             desc: item.video_desc.clone(),
+            from_search: false,
         }
     }
     pub(super) fn series(&self) -> hongguo_common::model::Series {

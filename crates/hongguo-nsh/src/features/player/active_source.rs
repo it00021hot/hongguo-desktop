@@ -17,6 +17,7 @@ pub(super) struct Request {
 pub(super) struct ActiveSource {
     pub(super) resource: Source,
     request: Request,
+    force_reload: Stored<bool>,
 }
 
 impl ActiveSource {
@@ -26,6 +27,7 @@ impl ActiveSource {
         staging: Staging,
         files: Option<Stored<Playlist>>,
     ) -> Self {
+        let force_reload = stored(false);
         let resource = resource(
             move || {
                 Some((
@@ -37,6 +39,7 @@ impl ActiveSource {
             move |((id, episode), definition, reset_definition), _| {
                 let session = session.with(|session| session.clone());
                 let start_position = request.pending_seek.get_untracked();
+                let reload = force_reload.replace(false);
                 if let Some(files) = files {
                     let target = files.with(|files| {
                         (
@@ -58,9 +61,15 @@ impl ActiveSource {
                         .await
                     });
                 }
-                if let Some(playback) = staging.take(&session, &id, episode) {
+                let staged = staging.take(&session, &id, episode);
+                if !reload && let Some(playback) = staged {
                     return bridge::request(async move { Ok(playback) });
                 }
+                let intent = if reload {
+                    prepare::PlaybackIntent::Reload(request.origin)
+                } else {
+                    prepare::PlaybackIntent::Active(request.origin)
+                };
                 bridge::request(prepare::prepare(
                     session,
                     id,
@@ -68,18 +77,27 @@ impl ActiveSource {
                     definition,
                     reset_definition,
                     start_position,
-                    prepare::PlaybackIntent::Active(request.origin),
+                    intent,
                 ))
             },
         );
-        Self { resource, request }
+        Self {
+            resource,
+            request,
+            force_reload,
+        }
     }
 
     pub(super) fn retry(self, position: Signal<(f64, f64)>) {
-        error_state::retry(self.resource.error().as_ref(), || {
+        let failure = self.resource.error();
+        error_state::retry(failure.as_ref(), || {
+            let reload = failure
+                .as_ref()
+                .is_none_or(|error| !error.is_empty_response());
             let current = self
                 .with_selected(|playback| {
-                    if playback.online
+                    if reload
+                        && playback.online
                         && let Some(history) = playback.history()
                     {
                         hongguo_service::play_service::online::invalidate_stream(
@@ -92,6 +110,7 @@ impl ActiveSource {
             self.request
                 .pending_seek
                 .set(current.then(|| position.get_untracked().0));
+            self.force_reload.replace(reload);
             self.resource.refetch();
         });
     }

@@ -7,9 +7,11 @@ mod parse;
 
 use serde_json::Value;
 
+use crate::params::DetailRequestPolicy;
+use hongguo_common::model::Episode;
 use hongguo_common::{AppError, AppResult};
 
-pub use model::{EpisodeList, RelatedSeries, SeriesCreator, SeriesMeta};
+pub use model::{EpisodeList, RelatedSeries, SeriesCreator, SeriesDetail, SeriesMeta};
 // 保持公共路径 `detail::RelatedItem` 可用；公开再导出后 rustc 不再按 unused_imports 处理
 pub use model::RelatedItem;
 pub use parse::{parse_episodes, parse_episodes_batch, parse_series_meta};
@@ -79,75 +81,67 @@ pub async fn fetch_related_series(
 /// 取一部剧的分集列表。
 pub async fn fetch_episode_list(
     series_id: &str,
+    policy: DetailRequestPolicy,
     env: &super::client::ApiEnv,
 ) -> AppResult<EpisodeList> {
-    let payload = serde_json::to_vec(&crate::params::detail_payload(series_id))
-        .map_err(|e| AppError::Signer(e.to_string()))?;
+    fetch_episode_list_with_context(series_id, policy, Default::default(), env).await
+}
 
-    // sinfoninec 域 + gzip body（sinfonlineb 旧形态已整体回空）
-    let bytes = crate::client::api_call_reading(
-        crate::client::SINFONLINEC_API_ORIGIN,
-        crate::params::DETAIL_PATH,
-        Some(payload),
-        &[],
-        env,
-    )
-    .await?;
-
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| AppError::Media(format!("解析响应失败: {e}")))?;
-    register_episode_types(&value);
-    parse_episodes(&value)
+pub async fn fetch_episode_list_with_context(
+    series_id: &str,
+    policy: DetailRequestPolicy,
+    context: crate::params::SeriesMetaContext,
+    env: &super::client::ApiEnv,
+) -> AppResult<EpisodeList> {
+    let value = fetch_episode_details(series_id, policy, context, env).await?;
+    let list = parse_episodes(&value, series_id)?;
+    register_episode_types(&list.episodes);
+    Ok(list)
 }
 
 /// 批量拉多部剧的分集档案（官方预取形态）：一次 `multi_video_detail/preload`，
 /// `series_id` 是**逗号串**（官方 6 部一发）；单部残缺由解析层跳过。
 pub async fn fetch_episode_lists_batch(
     series_ids: &[String],
+    policy: DetailRequestPolicy,
     env: &super::client::ApiEnv,
 ) -> AppResult<Vec<EpisodeList>> {
     let joined = series_ids.join(",");
-    let payload = serde_json::to_vec(&crate::params::detail_payload(&joined))
-        .map_err(|e| AppError::Signer(e.to_string()))?;
+    let value = fetch_episode_details(&joined, policy, Default::default(), env).await?;
+    let lists = parse_episodes_batch(&value)?;
+    for list in &lists {
+        register_episode_types(&list.episodes);
+    }
+    Ok(lists)
+}
+
+async fn fetch_episode_details(
+    series_ids: &str,
+    policy: DetailRequestPolicy,
+    context: crate::params::SeriesMetaContext,
+    env: &super::client::ApiEnv,
+) -> AppResult<Value> {
+    let (path, payload) =
+        crate::params::detail_request_with_context(series_ids, policy, context)
+            .map_err(|error| AppError::Media(format!("分集请求序列化失败: {error}")))?;
+    let payload = serde_json::to_vec(&payload).map_err(|e| AppError::Media(e.to_string()))?;
     let bytes = crate::client::api_call_reading(
         crate::client::SINFONLINEC_API_ORIGIN,
-        crate::params::DETAIL_PATH,
+        path,
         Some(payload),
         &[],
         env,
     )
     .await?;
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| AppError::Media(format!("解析批量详情响应失败: {e}")))?;
-    register_episode_types(&value);
-    parse_episodes_batch(&value)
+    serde_json::from_slice(&bytes)
+        .map_err(|e| AppError::Media(format!("解析分集详情响应失败: {e}")))
 }
 
-/// 档案响应里的 vid → content_type 进注册表（批量取流分组 key 的来源之一）。
-fn register_episode_types(response: &Value) {
-    let Some(data) = response.get("data").and_then(Value::as_object) else {
-        return;
-    };
-    for node in data.values() {
-        let Some(video_data) = node.get("video_data") else {
-            continue;
-        };
-        let ct = video_data
-            .get("content_type")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        if ct == 0 {
-            continue;
-        }
-        for ep in video_data
-            .get("video_list")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-        {
-            if let Some(vid) = ep.get("vid").and_then(Value::as_str) {
-                crate::play_url::register_content_type(vid, ct);
-            }
+/// 每个分集的播放参数进注册表。
+fn register_episode_types(episodes: &[Episode]) {
+    for episode in episodes {
+        if let Some(playback) = episode.playback {
+            crate::play_url::register_episode_playback(&episode.vid, playback);
         }
     }
 }
@@ -159,11 +153,66 @@ pub const VIDEO_DETAIL_PATH: &str = "/novel/player/video_detail/v1/";
 /// 拉详情页头部元信息。失败交调用方降级（头部缺这几行不影响主功能）。
 pub async fn fetch_series_meta(
     series_id: &str,
+    disable_video_relate_book: bool,
     env: &super::client::ApiEnv,
 ) -> AppResult<SeriesMeta> {
-    // body 照官方（audit 纪律）：screen_width_px 是字符串形态
-    let body = serde_json::to_vec(&crate::params::video_detail_payload(series_id))
-        .map_err(|e| AppError::Signer(e.to_string()))?;
+    fetch_series_meta_with_context(
+        series_id,
+        disable_video_relate_book,
+        Default::default(),
+        env,
+    )
+    .await
+}
+
+pub async fn fetch_series_meta_with_context(
+    series_id: &str,
+    disable_video_relate_book: bool,
+    context: crate::params::SeriesMetaContext,
+    env: &super::client::ApiEnv,
+) -> AppResult<SeriesMeta> {
+    let value = fetch_single_detail(series_id, disable_video_relate_book, context, env).await?;
+    parse_series_meta(&value, series_id)
+}
+
+pub async fn fetch_series_detail(
+    series_id: &str,
+    disable_video_relate_book: bool,
+    context: crate::params::SeriesMetaContext,
+    env: &super::client::ApiEnv,
+) -> AppResult<SeriesDetail> {
+    let value = fetch_single_detail(series_id, disable_video_relate_book, context, env).await?;
+    let metadata = parse_series_meta(&value, series_id)?;
+    let episodes = match parse::parse_single_detail_episodes(&value, series_id) {
+        Ok(list) => {
+            register_episode_types(&list.episodes);
+            log::debug!(
+                "[Series] 使用单剧详情分集，series_id={series_id} episodes={}",
+                list.episodes.len()
+            );
+            Some(list)
+        }
+        Err(error) => {
+            log::debug!("[Series] 单剧详情未提供可用分集，series_id={series_id}: {error}");
+            None
+        }
+    };
+    Ok(SeriesDetail { metadata, episodes })
+}
+
+async fn fetch_single_detail(
+    series_id: &str,
+    disable_video_relate_book: bool,
+    context: crate::params::SeriesMetaContext,
+    env: &super::client::ApiEnv,
+) -> AppResult<Value> {
+    let body = crate::params::video_detail_payload_with_context(
+        series_id,
+        disable_video_relate_book,
+        context,
+    )
+    .and_then(|payload| serde_json::to_vec(&payload))
+    .map_err(|error| AppError::Media(format!("详情请求序列化失败: {error}")))?;
 
     let bytes = super::client::api_call_reading(
         super::client::SINFONLINEC_API_ORIGIN,
@@ -173,7 +222,5 @@ pub async fn fetch_series_meta(
         env,
     )
     .await?;
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| AppError::Media(format!("解析详情元信息失败: {e}")))?;
-    parse_series_meta(&value, series_id)
+    serde_json::from_slice(&bytes).map_err(|e| AppError::Media(format!("解析详情元信息失败: {e}")))
 }

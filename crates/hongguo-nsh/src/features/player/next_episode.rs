@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{bootstrap::Session, bridge, features::SessionHandle};
 use nsh_core::{element::Spawned, prelude::*};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 type EpisodeKey = (String, u32);
 
@@ -136,12 +136,75 @@ impl Context {
 }
 
 pub(super) fn bind(context: Context, staging: Staging, auto_next: impl Fn() + 'static) {
-    bind_prefetch(context, staging.origin);
-    bind_preparation(context, staging);
+    let homepage_model = match staging.origin {
+        prepare::PlaybackOrigin::Feed => Some(bind_homepage_prefetch(context)),
+        prepare::PlaybackOrigin::Player => {
+            bind_prefetch(context);
+            None
+        }
+    };
+    bind_preparation(context, staging, homepage_model);
     bind_handoff(context, staging, auto_next);
 }
 
-fn bind_prefetch(context: Context, origin: prepare::PlaybackOrigin) {
+fn bind_homepage_prefetch(context: Context) -> Signal<Option<EpisodeKey>> {
+    let owner = Owner::current();
+    let ready = signal(None::<EpisodeKey>);
+    let requested = stored(None::<EpisodeKey>);
+    let preparing = stored(None::<Spawned<()>>);
+    effect(move || {
+        let origin = context.selection.get();
+        let (at, duration) = context.position.get();
+        if context.source.loading() {
+            return;
+        }
+        let Some(next) = context.source.with(|playback| {
+            playback
+                .filter(|playback| playback.matches(&origin.0, origin.1))
+                .and_then(|playback| playback.next_episode)
+        }) else {
+            return;
+        };
+        let target = (origin.0.clone(), next);
+        if requested.with(|slot| slot.as_ref() == Some(&target)) {
+            return;
+        }
+        let state = context.session.with(|session| session.state.clone());
+        let due = hongguo_service::play_service::homepage_next_episode_interval(&state)
+            .is_some_and(|interval| homepage_next_episode_due(at, duration, interval));
+        if !due {
+            return;
+        }
+        requested.replace(Some(target.clone()));
+        ready.set(None);
+        if let Some(task) = preparing.replace(None) {
+            task.cancel();
+        }
+        let task = owner.run(move || {
+            spawn(async move {
+                let (series, current) = origin.clone();
+                let result = bridge::request(async move {
+                    hongguo_service::play_service::local::prefetch_homepage_next_model(
+                        &state, &series, current, next,
+                    )
+                    .await
+                })
+                .await;
+                if context.selection.get_untracked() == origin {
+                    match result {
+                        Ok(true) => ready.set(Some(target)),
+                        Ok(false) => (),
+                        Err(error) => log::warn!("[Player] 首页下一集模型预取失败: {error}"),
+                    }
+                }
+            })
+        });
+        preparing.replace(Some(task));
+    });
+    ready
+}
+
+fn bind_prefetch(context: Context) {
     let armed = stored(None::<EpisodeKey>);
     effect(move || {
         let (series, episode) = context.selection.get();
@@ -162,13 +225,15 @@ fn bind_prefetch(context: Context, origin: prepare::PlaybackOrigin) {
         }
         armed.replace(Some(key));
         let state = context.session.with(|session| session.state.clone());
-        hongguo_service::play_service::schedule_following_episodes(
-            &state, &series, episode, origin,
-        );
+        hongguo_service::play_service::schedule_following_episodes(&state, &series, episode);
     });
 }
 
-fn bind_preparation(context: Context, staging: Staging) {
+fn bind_preparation(
+    context: Context,
+    staging: Staging,
+    homepage_model: Option<Signal<Option<EpisodeKey>>>,
+) {
     let owner = Owner::current();
     let armed = stored(None::<EpisodeKey>);
     let preparing = stored(None::<Spawned<()>>);
@@ -184,7 +249,11 @@ fn bind_preparation(context: Context, staging: Staging) {
         };
         let target = (origin.0.clone(), next_episode);
         let already = armed.with(|slot| slot.as_ref() == Some(&target));
-        if !transport::should_stage_next(remaining, true, already) {
+        let should_stage = homepage_model.map_or_else(
+            || transport::should_stage_next(remaining, true, already),
+            |ready| !already && ready.with(|slot| slot.as_ref() == Some(&target)),
+        );
+        if !should_stage {
             return;
         }
         armed.replace(Some(target.clone()));
@@ -206,6 +275,19 @@ fn bind_preparation(context: Context, staging: Staging) {
         });
         preparing.replace(Some(task));
     });
+}
+
+fn homepage_next_episode_due(position: f64, duration: f64, interval: u64) -> bool {
+    let (Ok(position), Ok(duration)) = (
+        Duration::try_from_secs_f64(position),
+        Duration::try_from_secs_f64(duration),
+    ) else {
+        return false;
+    };
+    let duration_ms = duration.as_millis();
+    duration_ms != 0
+        && duration_ms.saturating_sub(position.as_millis())
+            <= Duration::from_secs(interval).as_millis()
 }
 
 async fn prepare_staged(

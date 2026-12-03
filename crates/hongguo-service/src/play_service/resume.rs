@@ -5,7 +5,6 @@
 use hongguo_api::history::WatchHistoryItem;
 use hongguo_common::AppResult;
 use hongguo_common::model::playback::{RESUME_THRESHOLD_SECS, resume_position};
-use hongguo_store::Store;
 
 /// 起点决策，返回 `(集号, 起播秒)`；无断点时 `(1, 0.0)`。云端行的 vid_index 0/1 基混杂
 ///（早期客户端上报 0 基），按既有口径对 0 钳 1。
@@ -14,15 +13,16 @@ pub fn resolve_recent_entry(
     series_id: &str,
     history: &[WatchHistoryItem],
 ) -> AppResult<(u32, f64)> {
-    recent_entry(&state.store, series_id, history).map(|(index, at, _)| (index, at))
+    Ok(recent_position(state, series_id, history)?.unwrap_or((1, 0.0)))
 }
 
-fn recent_entry(
-    store: &Store,
+pub fn recent_position(
+    state: &crate::AppState,
     series_id: &str,
     history: &[WatchHistoryItem],
-) -> AppResult<(u32, f64, f64)> {
-    let local = store
+) -> AppResult<Option<(u32, f64)>> {
+    let local = state
+        .store
         .series_last_position(series_id)?
         .filter(|(_, p)| p.current_time > RESUME_THRESHOLD_SECS)
         .map(|(idx, p)| (idx, p.current_time, p.duration, p.updated_at));
@@ -38,19 +38,22 @@ fn recent_entry(
 fn decide_entry(
     local: Option<(u32, f64, f64, i64)>,
     cloud: Option<&WatchHistoryItem>,
-) -> (u32, f64, f64) {
-    match (local, cloud) {
-        (Some((_, _, _, updated_at)), Some(h)) if h.updated_at_ms > updated_at => (
-            h.vid_index.max(1) as u32,
-            resume_position(h.position_ms as f64 / 1000.0, h.duration_ms as f64 / 1000.0),
-            h.duration_ms as f64 / 1000.0,
-        ),
-        (Some(entry), _) => (entry.0, resume_position(entry.1, entry.2), entry.2),
-        (None, Some(h)) => (
-            h.vid_index.max(1) as u32,
-            resume_position(h.position_ms as f64 / 1000.0, h.duration_ms as f64 / 1000.0),
-            h.duration_ms as f64 / 1000.0,
-        ),
-        (None, None) => (1, 0.0, 0.0),
+) -> Option<(u32, f64)> {
+    let cloud = cloud.and_then(|item| {
+        let index = u32::try_from(item.vid_index.max(1)).ok()?;
+        Some((index, item))
+    });
+    if let Some((index, at, duration, updated_at)) = local
+        && cloud.is_none_or(|(_, item)| updated_at >= item.updated_at_ms)
+    {
+        return Some((index, resume_position(at, duration)));
     }
+    let (index, item) = cloud?;
+    Some((
+        index,
+        resume_position(
+            item.position_ms as f64 / 1000.0,
+            item.duration_ms as f64 / 1000.0,
+        ),
+    ))
 }

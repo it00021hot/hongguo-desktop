@@ -6,7 +6,11 @@ use hongguo_common::model::Series;
 use hongguo_common::{AppError, AppResult};
 
 /// 解析剧集：输入是纯数字剧集 ID。
-pub async fn resolve_series(input: &str, env: &hongguo_api::client::ApiEnv) -> AppResult<Series> {
+pub(super) async fn resolve_series(
+    input: &str,
+    context: hongguo_api::params::SeriesMetaContext,
+    state: &crate::AppState,
+) -> AppResult<Series> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(AppError::InvalidArgs("请输入剧集 ID".into()));
@@ -17,7 +21,18 @@ pub async fn resolve_series(input: &str, env: &hongguo_api::client::ApiEnv) -> A
         ));
     }
 
-    let list = hongguo_api::detail::fetch_episode_list(trimmed, env).await?;
+    let policy = crate::play_service::detail_request_policy(
+        state,
+        hongguo_api::params::DetailScene::Preload,
+    )
+    .await;
+    let list = hongguo_api::detail::fetch_episode_list_with_context(
+        trimmed,
+        policy,
+        context,
+        &state.api_env(),
+    )
+    .await?;
     log::info!(
         "[Series] 官方接口命中《{}》共 {} 集",
         list.title,

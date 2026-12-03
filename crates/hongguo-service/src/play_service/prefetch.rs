@@ -49,6 +49,10 @@ pub(super) fn current_policy(state: &AppState) -> PrefetchPolicy {
         .clone()
 }
 
+pub fn homepage_next_episode_interval(state: &AppState) -> Option<u64> {
+    current_policy(state).rules.homepage_next_interval
+}
+
 pub(super) async fn policy(state: &AppState) -> PrefetchPolicy {
     let generation = state.device_generation();
     let now = Instant::now();
@@ -71,6 +75,15 @@ pub(super) async fn policy(state: &AppState) -> PrefetchPolicy {
         .get_or_init(|| async {
             let rules =
                 fetch_prefetch_rules(&env, previous.as_ref().map(|value| &value.rules)).await;
+            log::info!(
+                "[Prefetch] 取流配置 场景路由={} 内容类型分组={} 全档={} mp4对齐={} 等预取={:?} 冷启动DNS={}",
+                rules.model_request.scoped_batch,
+                rules.model_request.grouped_ids,
+                rules.model_request.request_all_definition,
+                rules.model_request.request_mp4_align,
+                rules.model_request.model_wait.timeout,
+                rules.cold_dns_window_ms.is_some(),
+            );
             let mut slot = state.prefetch_policy.0.lock();
             if Arc::ptr_eq(&slot.cell, &cell) {
                 slot.refresh_at = Instant::now() + REFRESH_INTERVAL;

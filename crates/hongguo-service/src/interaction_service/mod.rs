@@ -34,11 +34,24 @@ pub async fn load(state: AppState, target: Target, logged_in: bool) -> AppResult
         .account
         .ok_or_else(|| AppError::Auth("未登录".into()))?;
     let env = state.api_env();
+    let metadata = async {
+        let policy = crate::play_service::detail_request_policy(
+            &state,
+            hongguo_api::params::DetailScene::Preload,
+        )
+        .await;
+        hongguo_api::detail::fetch_series_meta(
+            &target.series_id,
+            policy.disable_video_relate_book,
+            &env,
+        )
+        .await
+    };
     let (interactions, shelf, follows, meta) = tokio::try_join!(
         interact::fetch_interaction_state(&env),
         interact::fetch_bookshelf(&account.user_id, &env),
         crate::follow_service::list(&state, ""),
-        hongguo_api::detail::fetch_series_meta(&target.series_id, &env),
+        metadata,
     )?;
     let video = interactions
         .items

@@ -115,23 +115,16 @@ pub(crate) fn parse_register(bytes: &[u8]) -> AppResult<RegisterResult> {
             .unwrap_or_default()
     };
     let device_id = get_str("device_id_str");
-    let device_id = if device_id.is_empty() {
-        get_str("device_id")
-    } else {
-        device_id
-    };
     let install_id = get_str("install_id_str");
-    let install_id = if install_id.is_empty() {
-        get_str("install_id")
-    } else {
-        install_id
-    };
     if device_id == "0" {
         return Err(AppError::Media(
             "注册被服务端静默拒绝（device_id=0）".into(),
         ));
     }
-    for (field, value) in [("device_id", &device_id), ("install_id", &install_id)] {
+    for (field, value) in [
+        ("device_id_str", &device_id),
+        ("install_id_str", &install_id),
+    ] {
         if !is_registered_id(value) {
             return Err(AppError::Media(format!("注册响应缺少有效的 {field}")));
         }
@@ -179,21 +172,21 @@ fn register_query(req_id: &str) -> String {
 /// 首次安装时间回拨天数上限：真实安装都是过去时（pm clear 不清 firstInstallTime），按 cdid 确定性取 1~30 天。
 const FIRST_INSTALL_BACK_MAX_DAYS: u64 = 30;
 
-/// 官方 App 身份字段（7.4.3.32 APK 实值；`sig_hash` = `md5(cert_der)`）。
-/// bdinstall：`h90.j`（`sdk_version`/`git_hash`/`sdk_flavor`/`sdk_target_version`/
+/// 官方 App 身份字段（7.4.7.32 APK 实值；`sig_hash` = `md5(cert_der)`）。
+/// bdinstall：`j90.j`（`sdk_version`/`git_hash`/`sdk_flavor`/`sdk_target_version`/
 /// `sdk_version_code`）+ `assets/ss.properties` 的 `release_build`。
 const OFFICIAL_DISPLAY_NAME: &str = "红果免费短剧";
 const OFFICIAL_SIG_HASH: &str = "56a962410c494bbaf0b58dba20cae56f";
-const OFFICIAL_GIT_HASH: &str = "27660d0";
-const OFFICIAL_SDK_VERSION: &str = "4.3.2-rc.44";
-const OFFICIAL_SDK_VERSION_CODE: i64 = 4_030_294;
+const OFFICIAL_GIT_HASH: &str = "30e8a4b";
+const OFFICIAL_SDK_VERSION: &str = "4.3.2-rc.44.1-bugfix";
+const OFFICIAL_SDK_VERSION_CODE: i64 = 403_024_451;
 const OFFICIAL_SDK_TARGET_VERSION: i64 = 30;
 const OFFICIAL_SDK_FLAVOR: &str = "cnInner";
-const OFFICIAL_RELEASE_BUILD: &str = "652bb85_20261028";
+const OFFICIAL_RELEASE_BUILD: &str = "0a352dc_20261126";
 
 /// 注册代际：`version_code` + bdinstall SDK 指纹。SDK 常量变更时 bump，
 /// 触发库内档案按全新安装语义迁移（旧指纹注册的设备会被静默拒发货）。
-pub const REGISTER_REGIME: &str = "74332:4.3.2-rc.44";
+pub const REGISTER_REGIME: &str = "74732:4.3.2-rc.44.1-bugfix";
 
 /// 构造 AppLog 注册 JSON 明文（官方实流密文体逐字段对齐）。设备耦合字段
 /// 取池指纹；App 身份字段钉官方实值；`ipv6_list` 与首次安装时间按 cdid 确定性生成。
