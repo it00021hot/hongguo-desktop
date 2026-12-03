@@ -9,6 +9,14 @@
 - 只写用户可感知的变化：新功能、行为改进、修掉的问题。重构、依赖升级、纯文档不进这里
   （对用户有可感影响才提一句）。
 
+## [0.9.7] - 2026-12-03
+
+### ⚡ 优化
+
+- 优化在线播放的取流与预取流程，改善部分剧集无法开始播放的问题。
+
+English: Improved online stream selection and prefetching to help some episodes start playing.
+
 ## [0.9.6] - 2026-12-01
 
 ### 🐛 修复
