@@ -220,11 +220,11 @@ pub fn activate_staged(
     let cache = hongguo_stream::cache();
     if cache.current() != vid {
         cache.set_current(vid);
-        online::resume_fill(state, vid, definition, &format!("{series_id}:{episode}"));
         if origin == PlaybackOrigin::Player {
             super::schedule_following_episodes(state, series_id, episode);
         }
     }
+    online::resume_fill(state, vid, definition, &format!("{series_id}:{episode}"));
 }
 
 /// Reclaim a retained stream for foreground playback. Without its cache entry

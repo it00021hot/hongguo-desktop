@@ -82,7 +82,7 @@ pub(crate) fn mobile_channel_tab(
         .selected_style(ui::palette::selected_label)
         .hover(ui::palette::highlighted_label)
         .active(|style| style.opacity(0.75))
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .transition()
         .duration(move || {
             if reduce_motion() {

@@ -92,7 +92,7 @@ pub(crate) fn surface_height(variant: ButtonVariant, height: f32) -> nsh_base::B
         })
         .selected_style(super::palette::selected)
         .disabled_style(super::palette::disabled)
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
 }
 
 pub(crate) fn field(label: impl IntoReactive<SharedString>) -> nsh_base::Input {

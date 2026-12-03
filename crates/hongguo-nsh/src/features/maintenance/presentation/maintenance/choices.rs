@@ -30,7 +30,7 @@ pub(crate) fn maintenance_select(
                     theme().background
                 }
             })
-            .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+            .focus_visible(crate::ui::palette::keyboard_focus)
             .child(
                 text(move || {
                     let selected = value.get();
@@ -94,7 +94,7 @@ pub(crate) fn maintenance_mode(
         .selected_style(crate::ui::palette::selected)
         .disabled_style(|style| style.opacity(0.5))
         .hover(|style| style.bg(move || theme().accent))
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .transition()
         .duration(move || {
             if reduce_motion() {

@@ -110,7 +110,7 @@ pub(crate) fn browse_expander(
         .self_start()
         .text_color(move || theme().muted_foreground)
         .hover(|style| style.text_color(move || theme().foreground))
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .child(icon(Icon::Filters))
         .child(
             text(move || tr("browse.filters"))
@@ -224,7 +224,7 @@ fn card(item: Memo<BrowseCard>) -> nsh_base::ButtonElement {
         .border_color(move || theme().border)
         .bg(move || theme().background)
         .hover(|style| style.border_color(move || theme().foreground.opacity(0.3)))
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .active(|style| style.opacity(0.8))
         .transition()
         .duration(move || {

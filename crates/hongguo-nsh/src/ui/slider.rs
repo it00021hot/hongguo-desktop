@@ -7,7 +7,7 @@ pub(crate) fn slider(label: impl IntoReactive<SharedString>) -> nsh_base::Slider
     let label = label.into_reactive();
     nsh_base::slider()
         .accessibility_label(move || Some(label.get()))
-        .thumb_class("hover:opacity-90 active:opacity-80 focus:outline-2 focus:outline-ring")
+        .thumb_class("hover:opacity-90 active:opacity-80 focus-visible:opacity-75")
         .disabled_style(|style| style.opacity(0.45))
         .track_style(|style| {
             style

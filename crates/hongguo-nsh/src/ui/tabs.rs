@@ -33,7 +33,7 @@ pub(crate) fn mobile_navigation_item(
         })
         .text_color(move || theme().muted_foreground)
         .active(|style| style.opacity(0.7))
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .child(
             text(move || label.get())
                 .text_size(px(15.0))
@@ -63,7 +63,7 @@ pub(crate) fn tab(label: impl IntoReactive<SharedString>) -> nsh_base::TabElemen
         .selected_style(super::palette::selected)
         .hover(super::palette::highlighted)
         .active(|style| style.opacity(0.8))
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .disabled_style(|style| style.opacity(0.45))
         .transition()
         .duration(move || {

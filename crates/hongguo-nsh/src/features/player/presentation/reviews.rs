@@ -193,7 +193,7 @@ fn ReviewOptions(props: ReviewOptionsProps, cx: Scope<ReviewOptionsEvent>) -> im
                         .items_center()
                         .justify_center()
                         .rounded_md()
-                        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+                        .focus_visible(crate::ui::palette::keyboard_focus)
                         .child(dynamic(move || {
                             star(
                                 value

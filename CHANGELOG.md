@@ -9,6 +9,16 @@
 - 只写用户可感知的变化：新功能、行为改进、修掉的问题。重构、依赖升级、纯文档不进这里
   （对用户有可感影响才提一句）。
 
+## [0.9.6] - 2026-12-01
+
+### 🐛 修复
+
+- 修复点选部分剧集时取流失败的问题（如《别人御兽，我御天使第五季》第 142 集）。
+- 修复预取内容转为正在播放时，剩余视频数据偶尔没有继续加载的问题。
+- 移除非输入控件的键盘焦点边框，保留搜索等输入框的焦点提示。
+
+English: Fixed playback startup for some episodes and a race that could stall play after prefetch. Removed focus borders from non-input controls while keeping input focus indicators.
+
 ## [0.9.5] - 2026-11-30
 
 ### 🐛 修复

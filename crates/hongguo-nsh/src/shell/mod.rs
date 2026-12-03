@@ -405,7 +405,7 @@ fn desktop_bottom_nav(nav: Navigation) -> View {
                                 .bg(move || theme().accent)
                                 .text_color(move || theme().foreground)
                         })
-                        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+                        .focus_visible(crate::ui::palette::keyboard_focus)
                         .child(icon(glyph).size_5())
                         .child(
                             text(label)

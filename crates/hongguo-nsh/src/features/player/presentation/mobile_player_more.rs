@@ -228,7 +228,7 @@ fn row(label: impl IntoReactive<SharedString>, glyph: Option<Icon>) -> nsh_base:
         .min_h(move || px(if is_desktop() { 44.0 } else { 48.0 }))
         .hover(|style| style.bg(move || theme().accent))
         .active(|style| style.opacity(0.8))
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .disabled_style(|style| style.opacity(0.4))
         .transition()
         .duration(move || if reduce_motion() { 0.0 } else { FAST_MS })
@@ -270,7 +270,7 @@ fn more_switch(checked: Signal<bool>) -> nsh_base::SwitchElement {
                 .transition()
                 .duration(move || if reduce_motion() { 0.0 } else { FAST_MS })
         })
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .disabled_style(|style| style.opacity(0.4))
 }
 
@@ -298,6 +298,6 @@ fn close_button() -> nsh_base::ButtonElement {
         .rounded(px(2.0))
         .opacity(0.8)
         .hover(|style| style.opacity(1.0))
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .child(icon(Icon::Close).size_4())
 }

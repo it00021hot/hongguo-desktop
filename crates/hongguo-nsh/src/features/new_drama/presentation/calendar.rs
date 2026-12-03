@@ -82,7 +82,7 @@ pub(crate) fn calendar_date(
                 .border_color(crate::ui::palette::selection_background)
         })
         .hover(crate::ui::palette::highlighted)
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .transition()
         .duration(move || if reduce_motion() { 0.0 } else { FAST_MS })
         .child(
@@ -183,11 +183,7 @@ pub(crate) fn calendar_row(
                                         .justify_center()
                                         .text_color(move || theme().muted_foreground)
                                         .hover(|style| style.text_color(move || theme().foreground))
-                                        .focus(|style| {
-                                            style
-                                                .outline(px(2.0))
-                                                .outline_color(move || theme().ring)
-                                        })
+                                        .focus_visible(crate::ui::palette::keyboard_focus)
                                         .child(
                                             text(move || tr("rank.detail"))
                                                 .text_xs()
@@ -387,7 +383,7 @@ fn action(
             })
         })
         .active(|style| style.opacity(0.8))
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .disabled_style(|style| style.opacity(0.5))
         .transition()
         .duration(move || if reduce_motion() { 0.0 } else { FAST_MS })

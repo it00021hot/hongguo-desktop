@@ -168,7 +168,7 @@ fn MoreChoices(props: MoreChoicesProps, cx: Scope<MoreChoicesEvent>) -> impl Int
                 .checked_style(crate::ui::palette::selected)
                 .hover(crate::ui::palette::highlighted)
                 .active(|style| style.opacity(0.8))
-                .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+                .focus_visible(crate::ui::palette::keyboard_focus)
                 .disabled_style(|style| style.opacity(0.4))
                 .transition()
                 .duration(move || if reduce_motion() { 0.0 } else { super::FAST_MS })

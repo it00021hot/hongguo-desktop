@@ -98,7 +98,7 @@ pub(crate) fn personal_card_pick(
                 .size(px(14.0))
                 .text_color(move || theme().primary_foreground)
         }))
-        .focus_visible(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .absolute()
         .inset_0()
         .z_index(20)

@@ -41,7 +41,7 @@ pub(crate) fn picker_tab(
         .font_weight(FontWeight::SEMIBOLD)
         .selected_style(|style| style.text_color(move || theme().primary))
         .hover(|style| style.text_color(move || theme().foreground))
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .child(text(move || label.get()).text_sm().line_height(px(20.0)))
         .child(when(
             move || count.get() > 0,
@@ -89,7 +89,7 @@ pub(crate) fn picker_close(label: impl IntoReactive<SharedString>) -> nsh_base::
                 .bg(move || theme().accent)
                 .text_color(move || theme().accent_foreground)
         })
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .child(icon(Icon::Dropdown))
 }
 
@@ -151,7 +151,7 @@ pub(crate) fn picker_season(current: impl IntoReactive<bool>, unreleased: bool) 
                 }
             })
         })
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .transition()
         .duration(move || if reduce_motion() { 0.0 } else { FAST_MS })
 }
@@ -185,7 +185,7 @@ pub(crate) fn picker_reserve(
             }
         })
         .hover(move |style| style.opacity(if reserved.get() { 1.0 } else { 0.9 }))
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .disabled_style(move |style| style.opacity(if reserved.get() { 1.0 } else { 0.6 }))
         .child(icon(Icon::Reservations).size_3())
         .child(

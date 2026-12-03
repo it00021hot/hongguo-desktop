@@ -304,7 +304,7 @@ pub(crate) fn library_check(
                         .bg(move || theme().primary_foreground)
                 })),
         )
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .hit_slop(if is_desktop() { 4.0 } else { 16.0 })
 }
 

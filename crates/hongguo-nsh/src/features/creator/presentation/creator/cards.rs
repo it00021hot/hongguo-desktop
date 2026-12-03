@@ -86,7 +86,7 @@ fn card(item: Memo<CreatorCard>, hovered: Signal<bool>) -> nsh_base::ButtonEleme
         .overflow_hidden()
         .rounded(crate::ui::radii::card())
         .bg(move || theme().color("poster-surface").expect("poster surface"))
-        .focus(|style| style.outline(px(2.0)).outline_color(move || theme().ring))
+        .focus_visible(crate::ui::palette::keyboard_focus)
         .child(
             view()
                 .relative()

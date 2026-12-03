@@ -28,6 +28,23 @@ pub(crate) fn highlighted(style: StyleRefinement) -> StyleRefinement {
         .aria_pressed(selected)
 }
 
+/// Keyboard navigation uses a surface tint, not an outline. Pointer focus
+/// doesn't change the control's resting or selected appearance.
+pub(crate) fn keyboard_focus(style: StyleRefinement) -> StyleRefinement {
+    fn focused_selection(style: StyleRefinement) -> StyleRefinement {
+        style
+            .bg(move || theme().primary.opacity(0.26))
+            .text_color(selection_foreground)
+    }
+
+    style
+        .bg(move || theme().accent)
+        .text_color(move || theme().accent_foreground)
+        .selected(focused_selection)
+        .checked(focused_selection)
+        .aria_pressed(focused_selection)
+}
+
 pub(crate) fn selected_label(style: StyleRefinement) -> StyleRefinement {
     style
         .bg(move || theme().background)
