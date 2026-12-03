@@ -199,6 +199,21 @@ pub(in crate::play_service) async fn prepare(
         force_reload: model.force_reload,
     };
     if prefetch_bytes.is_none() {
+        // 官方「继续观看 / 最近阅读」入口先入队批量预取（`ww4.p` + `NsShortVideoApi.enqueue`），
+        // 播放器的 `b.i` 再按 vid 复用该预取；单集端点只在这条预取没覆盖时兜底。
+        if !has_model && policy.scoped_batch {
+            let content_type = hongguo_api::play_url::feed_content_type(vid).unwrap_or(1);
+            let env = state.api_env();
+            let _ = hongguo_api::play_url::fetch_play_scene(
+                &[(content_type, vid.to_owned())],
+                PlayerModelScene::Preload,
+                None,
+                cap,
+                policy,
+                &env,
+            )
+            .await;
+        }
         fetch_with_registry(state, vid, progress_key, definition, cap, request).await?;
     } else if hongguo_api::play_url::cached_play(vid, definition, cap).is_none() {
         return Err(AppError::StreamMiss("下一集预取未取得播放模型".into()));

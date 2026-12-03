@@ -419,26 +419,8 @@ pub async fn fetch_play_url(
     let (model, play) = match select_single_response(&response, vid, ct, definition, cap) {
         Ok(selection) => selection,
         Err(error) => {
-            if !matches!(error, AppError::EmptyResponse(_)) {
-                return Err(error);
-            }
-            log::warn!("[PlayUrl] 单集空响应请求体 vid={vid} {request_body}");
-            // 单集端点对同一 vid 不发货、批量端点有货时补一次批量（官方预取同走批量路由）。
-            if request.policy.scoped_batch
-                && let Ok(stored) = fetch_play_scene(
-                    &[(ct, vid.to_owned())],
-                    PlayerModelScene::Player,
-                    None,
-                    cap,
-                    request.policy,
-                    env,
-                )
-                .await
-                && stored > 0
-                && let Some(play) = cached_play(vid, definition, cap)
-            {
-                log::info!("[PlayUrl] 单集空响应改用批量路由取流 vid={vid}");
-                return Ok(play);
+            if matches!(error, AppError::EmptyResponse(_)) {
+                log::warn!("[PlayUrl] 单集空响应请求体 vid={vid} {request_body}");
             }
             return Err(error);
         }
