@@ -1,5 +1,5 @@
 use super::SelectOption;
-use crate::ui::{Icon, icon, radii};
+use crate::ui::{Icon, icon, motion::FAST_MS, palette, radii};
 use nsh_base::{PopoverEvent, SheetEvent, theme};
 use nsh_core::prelude::*;
 mod options;
@@ -59,6 +59,7 @@ pub(crate) fn ChoiceSelect(
         }
     };
     let trigger = move || {
+        let custom_trigger = props.trigger.get_untracked().is_some();
         view()
             .element_ref(&reference)
             .role(nsh_core::AccessibilityRole::Combobox)
@@ -80,8 +81,15 @@ pub(crate) fn ChoiceSelect(
                 }
             })
             .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width.0))
-            .focus_visible(crate::ui::palette::keyboard_focus)
-            .child(if props.trigger.get_untracked().is_some() {
+            .group_named("choice-trigger")
+            .focus_visible(|style| {
+                if custom_trigger {
+                    palette::keyboard_focus(style)
+                } else {
+                    style
+                }
+            })
+            .child(if custom_trigger {
                 props.trigger.place(|trigger| trigger)
             } else {
                 view()
@@ -96,11 +104,52 @@ pub(crate) fn ChoiceSelect(
                     .rounded(radii::control)
                     .border_1()
                     .border_color(move || theme().input)
-                    .bg(move || theme().card)
-                    .text_color(move || theme().foreground)
+                    .bg(move || {
+                        if open.get() {
+                            palette::selection_background()
+                        } else {
+                            theme().card
+                        }
+                    })
+                    .text_color(move || {
+                        if open.get() {
+                            palette::selection_foreground()
+                        } else {
+                            theme().card_foreground
+                        }
+                    })
                     .style_when(move || disabled.get(), |style| style.opacity(0.45))
-                    .hover(|style| style.bg(move || theme().accent))
-                    .focus_visible(crate::ui::palette::keyboard_focus)
+                    .hover(|style| {
+                        style.bg(move || {
+                            if open.get() {
+                                palette::selection_background()
+                            } else if disabled.get() {
+                                theme().card
+                            } else {
+                                theme().accent
+                            }
+                        })
+                    })
+                    .group_focus_visible_named("choice-trigger", |style| {
+                        style
+                            .bg(move || {
+                                if open.get() {
+                                    palette::selection_background()
+                                } else {
+                                    theme().accent
+                                }
+                            })
+                            .text_color(move || {
+                                if open.get() {
+                                    palette::selection_foreground()
+                                } else {
+                                    theme().accent_foreground
+                                }
+                            })
+                    })
+                    .transition()
+                    .duration(move || if reduce_motion() { 0.0 } else { FAST_MS })
+                    .ease_out()
                     .child(
                         text(move || {
                             let current = value.get();

@@ -109,7 +109,15 @@ pub(crate) fn maintenance_action(
     label: impl IntoReactive<SharedString>,
     glyph: MaintenanceIcon,
 ) -> nsh_base::ButtonElement {
-    surface(ButtonVariant::Primary)
+    action(label, glyph, ButtonVariant::Primary)
+}
+
+fn action(
+    label: impl IntoReactive<SharedString>,
+    glyph: MaintenanceIcon,
+    variant: ButtonVariant,
+) -> nsh_base::ButtonElement {
+    surface(variant)
         .flex_row()
         .gap_2()
         .min_h(crate::ui::controls::control_height)
@@ -123,18 +131,9 @@ pub(crate) fn maintenance_action(
 pub(crate) fn maintenance_destructive(
     label: impl IntoReactive<SharedString>,
 ) -> nsh_base::ButtonElement {
-    maintenance_action(label, MaintenanceIcon::Delete)
+    action(label, MaintenanceIcon::Delete, ButtonVariant::Destructive)
         .px_2p5()
-        .min_h(crate::ui::controls::control_height)
-        .h(crate::ui::controls::control_height)
         .py_1p5()
-        .bg(move || theme().destructive)
-        .text_color(move || {
-            theme()
-                .color("destructive-foreground")
-                .expect("destructive foreground")
-        })
-        .hover(|style| style.bg(move || theme().destructive.opacity(0.9)))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -168,9 +167,7 @@ pub(crate) fn maintenance_badge(
         .text_color(move || match tone.get() {
             MaintenanceTone::Secondary => theme().secondary_foreground,
             MaintenanceTone::Success => theme().color("success").expect("success token"),
-            MaintenanceTone::Destructive => theme()
-                .color("destructive-foreground")
-                .expect("destructive foreground"),
+            MaintenanceTone::Destructive => crate::ui::palette::destructive_foreground(),
         })
         .child(text(label).text_xs().font_weight(FontWeight::MEDIUM))
 }

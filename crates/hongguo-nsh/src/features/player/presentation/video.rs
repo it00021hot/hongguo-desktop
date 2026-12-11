@@ -2,7 +2,10 @@ use crate::ui::ButtonVariant;
 use crate::ui::Icon;
 use crate::ui::icon;
 use nsh_base::theme;
+use nsh_core::element::StyleRefinement;
 use nsh_core::prelude::*;
+
+const DISABLED_CONTROL_OPACITY: f32 = 0.45;
 
 pub(crate) fn player_ink() -> nsh_core::element::AdaptiveColor {
     theme()
@@ -240,31 +243,39 @@ pub(crate) fn player_episode_label(label: impl IntoReactive<SharedString>) -> Te
 }
 
 pub(crate) fn player_surface() -> nsh_base::ButtonElement {
+    let highlight = || {
+        theme()
+            .color("video-controls-hover")
+            .expect("video controls hover token")
+    };
+    let selected_ink = || {
+        theme()
+            .color("video-controls-selected")
+            .expect("video controls selected token")
+    };
     crate::ui::controls::surface(ButtonVariant::Quiet)
         .flex_shrink_0()
-        .bg(move || {
-            theme()
-                .color("video-controls-hover")
-                .expect("video hover token")
-                .opacity(0.0)
-        })
+        .bg(nsh_core::Color::TRANSPARENT)
         .min_h(px(if is_desktop() { 32.0 } else { 48.0 }))
         .px_2()
         .py_1()
         .text_color(player_ink)
-        .hover(|style| {
-            style.bg(move || {
-                theme()
-                    .color("video-controls-hover")
-                    .expect("video controls hover token")
-            })
+        .hover(|style| style.bg(highlight))
+        .selected_style(|style| style.text_color(selected_ink))
+        .focus_visible(|style| {
+            let selected = |style: StyleRefinement| style.bg(highlight).text_color(selected_ink);
+            style
+                .bg(highlight)
+                .text_color(player_ink)
+                .selected(selected)
+                .checked(selected)
+                .aria_pressed(selected)
         })
-        .selected_style(|style| {
-            style.text_color(move || {
-                theme()
-                    .color("video-controls-selected")
-                    .expect("video controls selected token")
-            })
+        .disabled_style(|style| {
+            style
+                .bg(nsh_core::Color::TRANSPARENT)
+                .text_color(player_ink)
+                .opacity(DISABLED_CONTROL_OPACITY)
         })
 }
 

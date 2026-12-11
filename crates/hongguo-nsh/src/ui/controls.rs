@@ -19,6 +19,7 @@ pub(crate) enum ButtonVariant {
     Primary,
     Secondary,
     Quiet,
+    Destructive,
 }
 
 pub(crate) fn button(
@@ -53,6 +54,11 @@ pub(crate) fn surface(variant: ButtonVariant) -> nsh_base::ButtonElement {
 }
 
 pub(crate) fn surface_height(variant: ButtonVariant, height: f32) -> nsh_base::ButtonElement {
+    let destructive_hover = || {
+        theme()
+            .color("destructive-hover")
+            .expect("destructive hover token")
+    };
     nsh_base::button()
         .min_h(px(height))
         .hit_slop(EdgeInsets::all(px(if is_desktop() {
@@ -69,9 +75,11 @@ pub(crate) fn surface_height(variant: ButtonVariant, height: f32) -> nsh_base::B
             ButtonVariant::Primary => theme().primary,
             ButtonVariant::Secondary => theme().secondary,
             ButtonVariant::Quiet => theme().background.opacity(0.0),
+            ButtonVariant::Destructive => theme().destructive,
         })
         .text_color(move || match variant {
             ButtonVariant::Primary => theme().primary_foreground,
+            ButtonVariant::Destructive => super::palette::destructive_foreground(),
             _ => theme().foreground,
         })
         .transition()
@@ -81,18 +89,28 @@ pub(crate) fn surface_height(variant: ButtonVariant, height: f32) -> nsh_base::B
             style
                 .bg(move || match variant {
                     ButtonVariant::Primary => theme().primary.opacity(0.9),
+                    ButtonVariant::Destructive => destructive_hover(),
                     _ => theme().accent,
                 })
                 .selected(super::palette::selected)
         })
-        .active(|style| {
-            style
-                .opacity(0.8)
-                .scale(move || if reduce_motion() { 1.0 } else { PRESS_SCALE })
+        .active(move |style| {
+            let style = match variant {
+                ButtonVariant::Destructive => style.bg(move || {
+                    theme()
+                        .color("destructive-active")
+                        .expect("destructive active token")
+                }),
+                _ => style.opacity(0.8),
+            };
+            style.scale(move || if reduce_motion() { 1.0 } else { PRESS_SCALE })
         })
         .selected_style(super::palette::selected)
         .disabled_style(super::palette::disabled)
-        .focus_visible(crate::ui::palette::keyboard_focus)
+        .focus_visible(move |style| match variant {
+            ButtonVariant::Destructive => style.bg(destructive_hover),
+            _ => super::palette::keyboard_focus(style),
+        })
 }
 
 pub(crate) fn field(label: impl IntoReactive<SharedString>) -> nsh_base::Input {

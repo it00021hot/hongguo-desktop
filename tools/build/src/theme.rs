@@ -32,24 +32,30 @@ pub(crate) fn check() -> Result<()> {
                 "{name}: redundant feature palette {role}; use canonical theme roles"
             );
         }
-        for (foreground, background) in [
-            ("foreground", "background"),
-            ("card-foreground", "card"),
-            ("popover-foreground", "popover"),
-            ("secondary-foreground", "secondary"),
-            ("accent-foreground", "accent"),
-            ("primary-foreground", "primary"),
-            ("selection-foreground", "selection"),
-            ("muted-foreground", "background"),
-            ("muted-foreground", "popover"),
-            ("muted-foreground", "muted"),
+        for (foreground, background, minimum) in [
+            ("foreground", "background", 4.5),
+            ("card-foreground", "card", 4.5),
+            ("popover-foreground", "popover", 4.5),
+            ("secondary-foreground", "secondary", 4.5),
+            ("accent-foreground", "accent", 4.5),
+            ("primary-foreground", "primary", 4.5),
+            ("selection-foreground", "selection", 4.5),
+            ("muted-foreground", "background", 4.5),
+            ("muted-foreground", "popover", 4.5),
+            ("muted-foreground", "muted", 4.5),
+            ("destructive-foreground", "destructive", 4.5),
+            ("destructive-foreground", "destructive-hover", 4.5),
+            ("destructive-foreground", "destructive-active", 4.5),
+            ("ring", "background", 3.0),
+            ("ring", "card", 3.0),
+            ("ring", "popover", 3.0),
         ] {
             let a = luminance(theme, foreground)?;
             let b = luminance(theme, background)?;
             let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
             ensure!(
-                contrast >= 4.5,
-                "{name}: {foreground}/{background} contrast {contrast:.2}:1 is below 4.5:1"
+                contrast >= minimum,
+                "{name}: {foreground}/{background} contrast {contrast:.2}:1 is below {minimum}:1"
             );
         }
     }

@@ -2,6 +2,12 @@
 use nsh_base::theme;
 use nsh_core::{element::StyleRefinement, prelude::*};
 
+pub(crate) fn destructive_foreground() -> AdaptiveColor {
+    theme()
+        .color("destructive-foreground")
+        .expect("destructive foreground token")
+}
+
 pub(crate) fn selection_background() -> AdaptiveColor {
     theme().color("selection").expect("selection token")
 }
