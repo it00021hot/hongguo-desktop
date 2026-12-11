@@ -12,9 +12,9 @@ use std::{
     time::Duration,
 };
 
-use nsh_base::{ComboboxEvent, SelectEntry, SelectItem, combobox};
+use nsh_base::{ComboboxEvent, OpenChangeReason, SelectEntry, SelectItem, combobox};
 use nsh_core::{
-    AccessibilityRole, MountItem, Size,
+    AccessibilityRole, Command, MountItem, Size,
     platform::{Idiom, Os},
     prelude::*,
 };
@@ -36,6 +36,10 @@ struct HarnessProps {
     default_query: Option<String>,
     /// A clear button `Clear` while an item is selected.
     cleanable: bool,
+    /// The app sets `open`, following `onOpenChange` except when a press
+    /// outside asks to close the list, which it keeps open; `onClose` is
+    /// logged as `close`.
+    refuse_press_outside: bool,
 }
 
 fn props() -> HarnessProps {
@@ -46,6 +50,7 @@ fn props() -> HarnessProps {
         controlled_query: false,
         default_query: None,
         cleanable: false,
+        refuse_press_outside: false,
     }
 }
 
@@ -68,7 +73,8 @@ fn tags() -> Vec<SelectItem> {
 /// A combobox of tags under a 160 × 30 trigger `Pick`, rows drawn as their
 /// titles (`renderItem`) and at half opacity while highlighted (`focus:`),
 /// a footer `Done`; the app's value as `Value: …`, its query as `Query: …`,
-/// what it heard as `Log: …`.
+/// what it heard as `Log: …`; F9 closes the list as the app (its `open`,
+/// when it sets one).
 #[component]
 fn Harness(props: HarnessProps) -> impl IntoElement {
     let value = signal(
@@ -89,6 +95,9 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         }
     };
     let controlled = props.controlled;
+    let open = signal(false);
+    on_key("f9", move |_| open.set(false));
+    let refuse_press_outside = props.refuse_press_outside;
     let mut el = combobox()
         .items(tags())
         .multiple(props.multiple)
@@ -116,6 +125,14 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .on_open_change(move |e: &ComboboxEvent| {
             if let ComboboxEvent::OpenChange(next, reason) = e {
                 push(format!("openChange:{next}:{reason:?}"));
+                if !(refuse_press_outside && *reason == OpenChangeReason::PressOutside) {
+                    open.set(*next);
+                }
+            }
+        })
+        .on_close(move || {
+            if refuse_press_outside {
+                push("close".into());
             }
         })
         .w(px(200.0));
@@ -130,6 +147,9 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     if let Some(q) = props.default_query.clone() {
         el = el.default_query(SharedString::from(q));
     }
+    if refuse_press_outside {
+        el = el.open(move || Some(open.get()));
+    }
     view()
         .pt(px(100.0))
         .pl(px(40.0))
@@ -137,6 +157,9 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(
             view()
                 .test_id("elsewhere")
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
                 .w(px(40.0))
                 .h(px(40.0))
                 .on_press(|| {}),
@@ -623,6 +646,39 @@ fn tab_closes_the_list_and_the_focus_moves_on() {
 }
 
 #[test]
+fn closed_by_the_app_after_it_kept_it_open_the_keyboard_goes_back_to_the_input() {
+    let mut app = start(HarnessProps {
+        refuse_press_outside: true,
+        ..props()
+    });
+    let input = app.screen().id("role:combobox").unwrap();
+    // Tab gives the input the keyboard, Down opens the list.
+    app.key("tab");
+    app.key("down");
+    app.wait_for("role:listbox").unwrap();
+    app.log_ends("openChange:true:TriggerPress");
+    // A press outside asks to close it; the app keeps it open.
+    app.press("id:elsewhere").unwrap();
+    app.log_ends("openChange:false:PressOutside");
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().count("role:listbox").unwrap(), 1, "kept open");
+    // The app closes it itself: the keyboard goes back to the input (a
+    // press that focused a button of the popup, as on Windows and Linux,
+    // leaves it there), where Down opens it again.
+    app.key("f9");
+    app.gone("role:listbox");
+    app.log_ends("close");
+    let focused_input = app
+        .screen()
+        .commands()
+        .iter()
+        .any(|(id, c)| *id == input && *c == Command::Focus);
+    assert!(focused_input, "the log: {}", app.log());
+    app.key("down");
+    app.wait_for("role:listbox").unwrap();
+}
+
+#[test]
 fn a_press_on_an_item_chooses_it_while_the_input_has_the_keyboard() {
     let mut app = start(HarnessProps {
         controlled: true,
@@ -670,4 +726,161 @@ fn the_tap_that_focuses_the_input_on_a_phone_opens_the_list_once() {
         "the log: {}",
         app.log()
     );
+}
+
+/// A combobox the app describes by its help line.
+#[component]
+fn DescribedTags() -> impl IntoElement {
+    let help = element_ref();
+    view()
+        .child(
+            combobox()
+                .test_id("tags")
+                .items(vec![SelectItem::new("rust", "Rust")])
+                .accessibility_label("Tags")
+                .accessibility_described_by(help)
+                .trigger_button(text("Pick"))
+                .w(px(200.0)),
+        )
+        .child(text("Up to three tags.").element_ref(&help))
+}
+
+#[test]
+fn its_help_line_is_read_on_the_input() {
+    let config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DescribedTags>())
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("role:combobox[Tags]"),
+        Ok(Some(screen.id("text:Up to three tags.").unwrap()))
+    );
+    assert_eq!(
+        screen.accessibility_description("role:combobox[Tags]"),
+        Ok(Some("Up to three tags.".to_owned()))
+    );
+    // The input takes the focus: the combobox around it is not described.
+    assert_eq!(screen.accessibility_described_by("id:tags"), Ok(None));
+}
+
+#[test]
+fn a_press_on_the_input_after_typing_keeps_the_list_and_the_query() {
+    let mut app = start(props());
+    app.type_text("role:combobox", "Ru").unwrap();
+    app.wait_for("role:option[Ruby]").unwrap();
+    // Placing the caret in the query: the list and the query stay.
+    app.press("role:combobox").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.wait_for("role:option[Ruby]").unwrap();
+    assert!(
+        !app.log().contains("openChange:false"),
+        "the log: {}",
+        app.log()
+    );
+}
+
+#[test]
+fn the_pointer_passing_over_the_typed_highlight_leaves_it() {
+    let mut app = start(props());
+    app.type_text("role:combobox", "Rub").unwrap();
+    app.wait_for("role:option[Ruby]").unwrap();
+    // Typing highlighted Ruby: the pointer brushing over its row and
+    // leaving the rows does not take the highlight with it.
+    app.see_row(">Ruby");
+    app.hover("role:option[Ruby]").unwrap();
+    app.hover("text:Done").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.see_row(">Ruby");
+    app.key("enter");
+    app.log_ends("change:ruby openChange:false:Select confirm:ruby");
+}
+
+/// A combobox whose item titles include non-BMP characters (surrogate pairs in
+/// UTF-16).
+#[component]
+fn NonBmpTitles() -> impl IntoElement {
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            combobox()
+                .items(vec![
+                    SelectItem::new("launch", "🚀 Launch"),
+                    SelectItem::new("japan", "🇯🇵 Japan"),
+                ])
+                .accessibility_label("Targets")
+                .trigger_button(text("Pick"))
+                .w(px(200.0)),
+        )
+        .child(
+            view()
+                .test_id("elsewhere")
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
+                .w(px(40.0))
+                .h(px(40.0))
+                .on_press(|| {}),
+        )
+}
+
+#[test]
+fn focusing_the_input_selects_the_chosen_title_using_utf16_length() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<NonBmpTitles>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app.wait_for("text:Pick").unwrap();
+    let input = app.screen().id("role:combobox").unwrap();
+
+    // "🚀 Launch": 8 chars / 9 UTF-16 code units.
+    // "🇯🇵 Japan": 8 chars / 10 UTF-16 code units (two regional indicators).
+    for (title, expected_end) in [("🚀 Launch", 9), ("🇯🇵 Japan", 10)] {
+        app.press("text:Pick").unwrap();
+        app.wait_for("role:listbox").unwrap();
+        app.press(&format!("role:option[{title}]")).unwrap();
+        app.wait_for_gone("role:listbox", Duration::from_secs(5))
+            .unwrap();
+        app.wait_for(&format!("text:{title}")).unwrap();
+
+        // Blur the input, then focus it again so `on_focus` selects the chosen
+        // title.
+        app.press("id:elsewhere").unwrap();
+        app.clear_commands();
+        app.press_key("tab").unwrap();
+        app.wait_until(
+            "the input selecting the chosen title",
+            Duration::from_secs(5),
+            |s| {
+                s.commands()
+                    .iter()
+                    .any(|(id, c)| *id == input && matches!(c, Command::SetSelection { .. }))
+            },
+        )
+        .unwrap();
+
+        let selections: Vec<_> = app
+            .screen()
+            .commands()
+            .iter()
+            .filter_map(|(id, c)| match c {
+                Command::SetSelection { start, end } if *id == input => Some((*start, *end)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            selections,
+            [(0, expected_end)],
+            "selection for `{title}`: {:?}",
+            app.screen().commands()
+        );
+    }
 }

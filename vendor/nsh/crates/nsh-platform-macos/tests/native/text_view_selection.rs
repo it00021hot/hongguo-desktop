@@ -2,8 +2,8 @@
 //! - dragging past the bottom/end of a multi-block list item (paragraph +
 //!   blockquote) selects only the blockquote and never highlights or copies
 //!   the top-left `•` marker;
-//! - dragging across list items omits bullets and keeps `selectedText` in
-//!   Markdown structured;
+//! - dragging across list items puts a whole item's bullet before it, as
+//!   Linux does (#3284), and keeps `selectedText` in Markdown structured;
 //! - dragging past the bottom of a code block with floating text actions
 //!   never selects the floating action label.
 
@@ -41,10 +41,11 @@ let answer = 42;
 ```
 ";
 
-const QUOTE_NEEDLE: &str = "安全感";
+const LEAD_NEEDLE: &str = "不想辩论";
 
 static SELECTED: Mutex<String> = Mutex::new(String::new());
 static MARKDOWN: Mutex<String> = Mutex::new(String::new());
+static DRAG_LOG: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
 
 #[component]
 fn Page() -> impl IntoElement {
@@ -61,6 +62,10 @@ fn Page() -> impl IntoElement {
             ])
             .on_selection_change(move |e: &TextViewSelectionEvent| {
                 *SELECTED.lock().unwrap() = e.text.to_string();
+                DRAG_LOG
+                    .lock()
+                    .unwrap()
+                    .push((e.text.to_string(), e.dragging));
                 let md = doc_ref
                     .api::<TextViewApi>()
                     .map(|r| {
@@ -96,6 +101,14 @@ fn find_text_view(root: &NSView, needle: &str) -> Option<Retained<NSView>> {
         &mut found,
     );
     found.into_iter().next()
+}
+
+/// The view after `view` among its superview's subviews.
+fn view_after(view: &NSView) -> Option<Retained<NSView>> {
+    // SAFETY: read on the main thread while the view is in its window.
+    let siblings = unsafe { view.superview() }?.subviews();
+    let at = siblings.iter().position(|v| std::ptr::eq(&*v, view))?;
+    siblings.iter().nth(at + 1)
 }
 
 fn mouse_event(
@@ -194,6 +207,7 @@ fn send_cmd_c(window: &NSWindow, app: &NSApplication) {
 pub(super) fn run() {
     *SELECTED.lock().unwrap() = String::new();
     *MARKDOWN.lock().unwrap() = String::new();
+    DRAG_LOG.lock().unwrap().clear();
 
     let mtm = MainThreadMarker::new().unwrap();
     let app = NSApplication::sharedApplication(mtm);
@@ -229,7 +243,10 @@ pub(super) fn run() {
         pump_events(&app, 10);
     }
 
-    let quote_view = find_text_view(&root, QUOTE_NEEDLE).expect("blockquote text view");
+    // The blockquote draws its text in layers, with no view of its own that
+    // reports it: it is the view after the item's first paragraph.
+    let lead_view = find_text_view(&root, LEAD_NEEDLE).expect("first list item view");
+    let quote_view = view_after(&lead_view).expect("blockquote view");
     let second_view = find_text_view(&root, "第二条").expect("second list item view");
     let code_view = find_text_view(&root, "let answer = 42;").expect("code block view");
 
@@ -241,7 +258,7 @@ pub(super) fn run() {
         None,
     );
     let end = quote_view.convertPoint_toView(
-        NSPoint::new(q_bounds.size.width + 20.0, q_bounds.size.height + 10.0),
+        NSPoint::new(q_bounds.size.width + 20.0, q_bounds.size.height + 2.0),
         None,
     );
     drag_window_points(&window, &app, start, end);
@@ -294,8 +311,9 @@ pub(super) fn run() {
     }
     assert_eq!(copied, sel, "Cmd+C must match clean selection without •");
 
-    // 2. Drag from the blockquote down into the second list item: omits `•`
-    //    and preserves Markdown list structure in `selectedText`.
+    // 2. Drag from the blockquote down into the second list item: the item,
+    //    taken from its start, copies with its `•` (#3284), never as a tab,
+    //    and `selectedText` keeps the Markdown list structure.
     let s_bounds = second_view.bounds();
     let end_second = second_view.convertPoint_toView(
         NSPoint::new(s_bounds.size.width * 0.8, s_bounds.size.height * 0.5),
@@ -305,9 +323,29 @@ pub(super) fn run() {
     let across = SELECTED.lock().unwrap().clone();
     let across_md = MARKDOWN.lock().unwrap().clone();
     assert!(
-        across.contains("第二") && !across.contains('•') && !across.contains('\t'),
-        "drag across list items leaked marker or tab: {across:?}"
+        across.contains("\n• 第二") && !across.contains('\t'),
+        "drag across list items lost the marker or leaked a tab: {across:?}"
     );
+    assert!(
+        across
+            .lines()
+            .filter(|l| l.contains('•'))
+            .all(|l| l.starts_with("• ")),
+        "marker leaked mid-line: {across:?}"
+    );
+    // Cmd+C writes the same text, marker included.
+    let saved = pasteboard.stringForType(string_type);
+    pasteboard.clearContents();
+    send_cmd_c(&window, &app);
+    let copied = pasteboard
+        .stringForType(string_type)
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    pasteboard.clearContents();
+    if let Some(saved) = saved {
+        pasteboard.setString_forType(&saved, string_type);
+    }
+    assert_eq!(copied, across, "Cmd+C must match the selection");
     assert!(
         across_md.contains("\n- 第二"),
         "selectedText(markdown) across items should keep list syntax: {across_md:?}"
@@ -324,11 +362,22 @@ pub(super) fn run() {
         NSPoint::new(c_bounds.size.width + 20.0, c_bounds.size.height + 12.0),
         None,
     );
+    DRAG_LOG.lock().unwrap().clear();
     drag_window_points(&window, &app, c_start, c_end);
     let code_sel = SELECTED.lock().unwrap().clone();
     assert!(
         code_sel.contains("answer") && !code_sel.contains("RunAction"),
         "code block overshoot drag leaked floating action label: {code_sel:?}"
+    );
+    let drag_events = DRAG_LOG.lock().unwrap().clone();
+    assert!(
+        drag_events.iter().any(|(t, d)| !t.is_empty() && *d),
+        "expected dragging=true during macOS AppKit drag, got {drag_events:?}"
+    );
+    assert_eq!(
+        drag_events.last(),
+        Some(&(code_sel.clone(), false)),
+        "expected dragging=false after macOS LeftMouseUp, got {drag_events:?}"
     );
 
     surface.stop();

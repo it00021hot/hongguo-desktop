@@ -127,7 +127,7 @@ pub(super) fn content(items: Memo<Vec<HistoryItem>>, now_ms: i64, events: Histor
         ))
         .child(
             crate::view_memory::remember_scroll(
-                virtual_list(
+                list(
                     move || shown.with(Vec::len),
                     move |at| {
                         let item =

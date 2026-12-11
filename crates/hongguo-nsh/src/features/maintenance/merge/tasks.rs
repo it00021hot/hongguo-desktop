@@ -8,7 +8,7 @@ pub(super) fn content(model: MergeView, dispatch: Stored<impl Fn(Intent) + 'stat
         crate::features::maintenance::presentation::maintenance_title(move || tr("merge.taskList")),
     )
     .child(
-        virtual_list(
+        list(
             move || model.snapshot.with(|snapshot| snapshot.tasks.len()),
             move |at| {
                 let task = computed(move || {

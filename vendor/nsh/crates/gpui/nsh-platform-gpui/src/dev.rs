@@ -11,6 +11,11 @@
 //! ([`AppView::dev`]); the status line and the error overlay are GPUI
 //! elements over the surface ([`wrap`]), drawn above the whole app,
 //! modals included.
+//!
+//! A build after the first does not interrupt the app: the client keeps it
+//! and the host shows a small "Update ready · Reload" button at the top
+//! center ([`DevEvent::UpdateReady`]); a click, or the reload key, applies
+//! it ([`DevClient::reload`]).
 
 use std::{
     borrow::Cow,
@@ -25,8 +30,9 @@ use std::{
 
 use futures_channel::mpsc::{UnboundedSender, unbounded};
 use gpui::{
-    AnyElement, App as GpuiApp, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px, rgba,
+    AnyElement, App as GpuiApp, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    accesskit::Role, div, px, rgba,
 };
 use nsh_dev::{
     DevClient, DevEvent, HostInfo,
@@ -52,43 +58,83 @@ const DONE_MS: u64 = 1200;
 
 struct DevLogger;
 
+/// Whether a log line goes to the dev server: the app's and the runtime's
+/// (targets `nsh*` and `js`), and warnings and errors of any target.
+fn forwarded(metadata: &log::Metadata<'_>) -> bool {
+    metadata.target().starts_with("nsh")
+        || metadata.target() == "js"
+        || metadata.level() <= log::Level::Warn
+}
+
 impl log::Log for DevLogger {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.target().starts_with("nsh")
-            || metadata.target() == "js"
-            || metadata.level() <= log::Level::Warn
+        forwarded(metadata)
     }
 
     fn log(&self, record: &log::Record<'_>) {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let message = record.args().to_string();
-        let client = CLIENT.lock().ok().and_then(|c| c.upgrade());
-        match client {
-            Some(client) if CONNECTED.load(Ordering::Relaxed) => {
-                client.log(record.level().into(), record.target(), &message)
-            }
-            _ => {
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "{:>5} {} {message}",
-                    record.level(),
-                    record.target()
-                );
-            }
+        if !forward(record) {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "{:>5} {} {}",
+                record.level(),
+                record.target(),
+                record.args()
+            );
         }
     }
 
     fn flush(&self) {}
 }
 
+/// Forwards a log line of the NSH app or runtime (target `nsh*` or `js`),
+/// or a warning or error of any target, to the dev server, for an
+/// embedding app that installs its own `log` logger instead of
+/// [`init_logging`]: call it from that logger's `log`. Returns whether a
+/// connection took the line; it writes nothing itself otherwise.
+///
+/// - `true` only means the line was handed to the connection: it is still
+///   dropped when the connection's queue is full.
+/// - With several [`AppView`]s, lines go to the dev server of the one that
+///   connected last.
+/// - The logger must let `js` Info records through, in its `enabled` and
+///   in the max level (`log::set_max_level`): `console.log` and the like
+///   check `log_enabled!` before formatting a line.
+pub fn forward(record: &log::Record<'_>) -> bool {
+    if !forwarded(record.metadata()) {
+        return false;
+    }
+    let Some(client) = CLIENT.lock().ok().and_then(|c| c.upgrade()) else {
+        return false;
+    };
+    if !CONNECTED.load(Ordering::Relaxed) {
+        return false;
+    }
+    client.log(
+        record.level().into(),
+        record.target(),
+        &record.args().to_string(),
+    );
+    true
+}
+
 /// Installs a logger that prints to stderr and forwards every line to the
 /// dev server once connected. Call first thing in a development host.
+///
+/// An app that already installed a logger keeps it, and gets a warning
+/// through it: that logger must call [`forward`] for the app's logs to
+/// reach the developer's terminal.
 pub fn init_logging() {
     static LOGGER: DevLogger = DevLogger;
     if log::set_logger(&LOGGER).is_ok() {
         log::set_max_level(log::LevelFilter::Info);
+    } else {
+        log::warn!(
+            "another logger is installed: NSH app logs will not reach the `nsh dev` \
+             terminal unless it calls `nsh_platform_gpui::dev::forward`"
+        );
     }
 }
 
@@ -101,7 +147,7 @@ enum Msg {
     RuntimeError(AppError),
     /// The engine could not apply a hot update in place.
     HotUpdateFailed,
-    /// The reload key.
+    /// The reload key, or a click on the update prompt.
     Reload,
     /// The status line shown as number `.0` is done.
     HideStatus(u64),
@@ -133,6 +179,10 @@ pub(crate) struct DevSession {
     /// The status line and its number (each status shown gets the next).
     status: Option<(String, u64)>,
     shown: u64,
+    /// A build waits for the developer: the update prompt shows.
+    prompt: bool,
+    /// The update prompt's Tab stop.
+    prompt_focus: FocusHandle,
     error: Option<DevError>,
     /// A hot update threw part way: the modules it did not run keep their
     /// old code, and later updates (only what changed since) never run
@@ -255,6 +305,8 @@ pub(crate) fn start(this: &AppView, url: String, held: bool, cx: &mut Context<Ap
         latest: None,
         status: None,
         shown: 0,
+        prompt: false,
+        prompt_focus: cx.focus_handle().tab_stop(true),
         error: None,
         partial: false,
         errored: false,
@@ -273,25 +325,28 @@ pub(crate) fn start(this: &AppView, url: String, held: bool, cx: &mut Context<Ap
         let _ = failed.unbounded_send(Msg::HotUpdateFailed);
     });
 
-    let host = HostInfo {
-        device: device_name(host_name().as_deref()),
-        platform: HostPlatform::Gpui,
-        bytecode_version: BYTECODE_VERSION.to_owned(),
-        ui_sets: crate::app::ui_sets()
-            .iter()
-            .flat_map(nsh_core::element::Registry::sets)
-            .filter_map(|set| set.specifier().map(str::to_owned))
-            .collect(),
-        tests: true,
-    };
-    // A test session (`nsh test --target gpui`): the model goes to the
-    // surface through the session's messages, ahead of the bundle.
+    let mut host = HostInfo::new(HostPlatform::Gpui);
+    host.device = device_name(host_name().as_deref());
+    host.bytecode_version = BYTECODE_VERSION.to_owned();
+    host.ui_sets = crate::app::ui_sets()
+        .iter()
+        .flat_map(nsh_core::element::Registry::sets)
+        .filter_map(|set| set.specifier().map(str::to_owned))
+        .collect();
+    host.tests = true;
+    host.attach = true;
+    host.reload_prompt = true;
+    // A test session (`nsh test --target gpui`), or a development session
+    // `nsh test --attach` may drive: the model goes to the surface through
+    // the session's messages, ahead of the bundle. Keeping it changes
+    // nothing of how the app runs, so both attach it alike.
     let models = tx.clone();
     let key = surface.key();
-    let tester = nsh_testing::agent::Tester::new(move |model| {
+    let keep_model = move |model| {
         let _ = models.unbounded_send(Msg::TestModel(model));
-        Box::new(crate::agent::GpuiNative::new(key))
-    });
+        Box::new(crate::agent::GpuiNative::new(key)) as Box<dyn nsh_testing::agent::Native>
+    };
+    let tester = nsh_testing::agent::Tester::with_attach(keep_model.clone(), keep_model);
     let tests = tester.clone();
     let events = tx;
     let started = DevClient::start(url, host, move |event| {
@@ -417,6 +472,13 @@ fn handle(view: &AppView, msg: Msg) {
             None
         }
         Msg::HotUpdateFailed => reload(session).map(App::Js),
+        Msg::Reload if session.prompt => {
+            session.prompt = false;
+            if let Some(client) = &session._client {
+                client.reload();
+            }
+            None
+        }
         Msg::Reload => reload_latest(session).map(App::Js),
         Msg::HideStatus(shown) => {
             if session.status.as_ref().is_some_and(|s| s.1 == shown) {
@@ -475,6 +537,7 @@ fn on_event(view: &AppView, dev: &mut DevSession, event: DevEvent) -> Option<App
         DevEvent::Disconnected => dev.show_status(Status::Reconnecting),
         // The client's thread hands them to the test agent.
         DevEvent::Testing
+        | DevEvent::Attachable
         | DevEvent::Step { .. }
         | DevEvent::TestSetup { .. }
         | DevEvent::Fetch { .. } => {}
@@ -495,6 +558,10 @@ fn on_event(view: &AppView, dev: &mut DevSession, event: DevEvent) -> Option<App
             return Some(App::Rust(root));
         }
         DevEvent::Building => dev.show_status(Status::Building),
+        DevEvent::UpdateReady => {
+            dev.hide_status();
+            dev.prompt = true;
+        }
         DevEvent::BuildFailed(message) => {
             dev.hide_status();
             dev.show_error("Build failed", &message, false)
@@ -511,6 +578,7 @@ fn on_event(view: &AppView, dev: &mut DevSession, event: DevEvent) -> Option<App
             source_map,
             capabilities,
             app_id,
+            url_schemes,
             limits,
             window,
             application,
@@ -546,6 +614,7 @@ fn on_event(view: &AppView, dev: &mut DevSession, event: DevEvent) -> Option<App
             bundle = bundle.with_main_window(window.as_deref());
             bundle = bundle.with_application(application.as_deref());
             bundle = match bundle
+                .with_url_schemes(url_schemes)
                 .with_app_id(app_id.as_deref())
                 .with_capabilities_json(capabilities.as_deref())
             {
@@ -570,6 +639,7 @@ fn on_event(view: &AppView, dev: &mut DevSession, event: DevEvent) -> Option<App
             }
             log::info!("loading build {version}");
             view.set_limits(limits);
+            dev.prompt = false;
             dev.error = None;
             dev.partial = false;
             if running.is_some() {
@@ -602,10 +672,13 @@ fn on_event(view: &AppView, dev: &mut DevSession, event: DevEvent) -> Option<App
             if applied {
                 log::info!("updating to build {version}");
                 dev.running = Some((session, version));
+                dev.prompt = false;
                 dev.error = None;
                 dev.show_status(Status::Updated);
             }
         }
+        // Events added later for other hosts (`DevEvent` is non-exhaustive).
+        _ => {}
     }
     None
 }
@@ -650,8 +723,78 @@ pub(crate) fn wrap(view: &AppView, surface: AnyElement, cx: &mut Context<AppView
     }
     if let Some((text, _)) = &dev.status {
         root = root.child(status_line(text));
+    } else if dev.prompt {
+        root = root.child(update_prompt(
+            crate::system::dark(view.surface()),
+            &dev.prompt_focus,
+            cx,
+        ));
     }
     root.into_any_element()
+}
+
+/// What the update prompt says.
+const PROMPT_TITLE: &str = "Update ready · Reload";
+
+/// The update prompt: a small pill at the top center, clear of the
+/// window's corners, in the app's light or dark colors, with hover and
+/// pressed states and a focus ring; a click, or Enter or Space while
+/// it has focus, applies the build that waits. Screen readers read it as
+/// a button.
+fn update_prompt(dark: bool, focus: &FocusHandle, cx: &mut Context<AppView>) -> impl IntoElement {
+    let (fill, hover, pressed, border, text) = if dark {
+        (0x2c2c2eff, 0x3a3a3cff, 0x464648ff, 0xffffff26, 0xffffffff)
+    } else {
+        (0xffffffff, 0xf0f0f2ff, 0xe0e0e2ff, 0x00000026, 0x1c1c1eff)
+    };
+    let ring = if dark { 0x0a84ffff } else { 0x007affff };
+    let reload = |view: &mut AppView| {
+        if let Some(dev) = view.dev.borrow().as_ref() {
+            let _ = dev.tx.unbounded_send(Msg::Reload);
+        }
+    };
+    div()
+        .absolute()
+        .top(px(10.0))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .id("nsh-dev-reload")
+                .track_focus(focus)
+                .role(Role::Button)
+                .aria_label("Update ready, Reload")
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(12.0))
+                .py(px(4.0))
+                .rounded_full()
+                .border_1()
+                .border_color(rgba(border))
+                .bg(rgba(fill))
+                .shadow_sm()
+                .text_color(rgba(text))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
+                .hover(move |style| style.bg(rgba(hover)))
+                .active(move |style| style.bg(rgba(pressed)))
+                .focus_visible(move |style| style.border_color(rgba(ring)))
+                .on_click(cx.listener(move |view, _, _, _| reload(view)))
+                .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                    let key = event.keystroke.key.as_str();
+                    if (key == "enter" || key == "space") && !event.is_held {
+                        reload(view);
+                        cx.stop_propagation();
+                    }
+                }))
+                // The refresh arrow, drawn as text: no icon asset here.
+                .child("\u{21BB}")
+                .child(PROMPT_TITLE),
+        )
 }
 
 /// A pill at the top center; information only: it takes no input, so the
@@ -863,6 +1006,86 @@ mod tests {
         let mut up = key(0x52, command);
         up.down = false;
         assert!(!is_reload_key(&up));
+    }
+
+    #[test]
+    fn forward_sends_app_logs_to_the_dev_server() {
+        use std::{net::TcpListener, sync::mpsc, time::Duration};
+
+        use nsh_dev::protocol::{ClientMessage, LogLevel};
+
+        fn send(level: log::Level, target: &str, message: &str) -> bool {
+            forward(
+                &log::Record::builder()
+                    .level(level)
+                    .target(target)
+                    .args(format_args!("{message}"))
+                    .build(),
+            )
+        }
+
+        // No session yet.
+        assert!(!send(log::Level::Error, "embed", "nobody"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        let (lines, received) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            while let Ok(msg) = socket.read() {
+                let tungstenite::Message::Text(text) = msg else {
+                    continue;
+                };
+                if let Ok(ClientMessage::Log {
+                    level,
+                    target,
+                    message,
+                }) = serde_json::from_str(&text)
+                    && lines.send((level, target, message)).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let host = HostInfo::new(HostPlatform::Gpui);
+        let (connected, on_connect) = mpsc::channel();
+        let client = Arc::new(
+            DevClient::start(url, host, move |event| {
+                if matches!(event, DevEvent::Connected) {
+                    let _ = connected.send(());
+                }
+            })
+            .unwrap(),
+        );
+        *CLIENT.lock().unwrap() = Arc::downgrade(&client);
+
+        // A client, not connected.
+        assert!(!send(log::Level::Error, "embed", "offline"));
+
+        // As `start` does: lines are only queued once the client connected,
+        // so its reconnect loop cannot take one of them.
+        on_connect.recv_timeout(Duration::from_secs(10)).unwrap();
+        CONNECTED.store(true, Ordering::Relaxed);
+        assert!(send(log::Level::Info, "js", "console"));
+        assert!(send(log::Level::Warn, "embed", "host warning"));
+        assert!(!send(log::Level::Info, "embed", "host info"));
+        assert!(send(log::Level::Info, "nsh_engine", "last"));
+
+        let next = || received.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(next(), (LogLevel::Info, "js".into(), "console".into()));
+        assert_eq!(
+            next(),
+            (LogLevel::Warn, "embed".into(), "host warning".into())
+        );
+        // The Info line of another target was not sent.
+        assert_eq!(next(), (LogLevel::Info, "nsh_engine".into(), "last".into()));
+
+        CONNECTED.store(false, Ordering::Relaxed);
+        *CLIENT.lock().unwrap() = std::sync::Weak::new();
+        drop(client);
+        drop(received);
+        server.join().unwrap();
     }
 
     #[test]

@@ -121,6 +121,21 @@ pub enum AppSource {
     DevServer(String),
 }
 
+impl AppSource {
+    /// Whether this source connects to a `nsh run` dev server rather than a
+    /// standalone bundle or Rust root.
+    fn is_dev_server(&self) -> bool {
+        #[cfg(feature = "dev")]
+        {
+            matches!(self, Self::DevServer(_))
+        }
+        #[cfg(not(feature = "dev"))]
+        {
+            false
+        }
+    }
+}
+
 /// Options of an [`AppView`] and [`run_app`].
 #[derive(Debug, Clone)]
 pub struct AppOptions {
@@ -477,7 +492,7 @@ impl AppView {
             cache: options.cache.clone(),
             storage: options.storage.clone(),
             clock: Default::default(),
-            context: Default::default(),
+            context: self.root_context(),
             pinned: Default::default(),
             clipboard: None,
             host: options.host.clone(),
@@ -499,6 +514,18 @@ impl AppView {
         self.surface.native.set_app(&config.app);
         crate::native::warm_web_later(&self.surface);
         self.surface.start(config);
+    }
+
+    /// An embedded view (not [`run_app`]'s) mounts a plain JS root in itself,
+    /// as it does a Rust app, rather than in an implicit `main` window of its
+    /// own (#3514). The app's `<Window>`s still open windows.
+    fn root_context(&self) -> nsh_core::element::EngineContext {
+        let context = nsh_core::element::EngineContext::default();
+        #[cfg(feature = "js")]
+        if !self.surface.standalone.get() {
+            return nsh_engine::with_inline_root(context);
+        }
+        context
     }
 
     /// Where `asset:/` URIs resolve from now on.
@@ -539,6 +566,33 @@ impl AppView {
         if let Some(hud) = &*self.fps.borrow() {
             hud.update();
         }
+    }
+
+    /// A test hook, only with the `dev` feature: how many views the surface
+    /// tracks for hover and how many for native gestures, by node id. The
+    /// native checks read it to see what a deleted view leaves behind
+    /// (`tests/native/deleted_tracking.rs`).
+    #[cfg(feature = "dev")]
+    pub fn input_tracking(&self) -> (usize, usize) {
+        crate::input::tracked_counts(&self.surface)
+    }
+
+    /// A test hook, only with the `dev` feature: how many times the surface
+    /// looked a sticky cell up by walking its scroll view's subtree rather
+    /// than by node id. The native checks read it to see that the items a
+    /// batch applies to a scroll view find its cells by id
+    /// (`tests/native/sticky_lookup.rs`).
+    #[cfg(feature = "dev")]
+    pub fn sticky_cell_walks(&self) -> usize {
+        self.surface.cell_walks.get()
+    }
+
+    /// A test hook, only with the `dev` feature: whether the surface's display
+    /// link is currently running (not paused). Used by native checks to verify
+    /// that idle hold periods stop ticking (`tests/native/scroll_indicator_hold.rs`).
+    #[cfg(feature = "dev")]
+    pub fn display_link_running(&self) -> bool {
+        self.surface.display_link_running()
     }
 
     /// What the performance monitor measured, while it shows
@@ -613,8 +667,6 @@ fn initial_environment() -> Environment {
         // `setString:forType:` says whether the pasteboard took the write.
         clipboard_write_result: true,
         canvas_render: true,
-        // `NSSharingServicePicker` (`crate::share`).
-        share: true,
         file_requests: true,
         notifications: true,
         audio: true,
@@ -679,15 +731,16 @@ fn show_launched(window: &NSWindow, surface: &Surface, background: bool) {
         // Shown without activating the app (it never is: its window is
         // never key, and the test agent's input goes to it directly).
         window.orderFrontRegardless();
-        window.makeFirstResponder(Some(surface.root.ns()));
+        crate::popup::make_first_responder(window, Some(surface.root.ns()));
         // The window that would be key: its state says it has the
         // keyboard, which the test agent's keys go to.
         crate::window::became_key(surface, window);
     } else {
         window.makeKeyAndOrderFront(None);
-        window.makeFirstResponder(Some(surface.root.ns()));
+        crate::popup::make_first_responder(window, Some(surface.root.ns()));
         NSApplication::sharedApplication(surface.mtm).activate();
     }
+    crate::box_none::shown(window);
 }
 
 /// The window of the standalone app whose surface is `surface`, while a
@@ -962,6 +1015,28 @@ define_class!(
             true
         }
 
+        // No notification says so: only the delegate hears that a full
+        // screen transition failed (`crate::window_state`).
+        #[unsafe(method(windowDidFailToEnterFullScreen:))]
+        fn did_fail_to_enter_full_screen(&self, window: &NSWindow) {
+            if let Some(surface) = running_surface(window) {
+                crate::window_state::failed_to_enter_full_screen(
+                    &surface,
+                    crate::window_state::Target::Main,
+                );
+            }
+        }
+
+        #[unsafe(method(windowDidFailToExitFullScreen:))]
+        fn did_fail_to_exit_full_screen(&self, window: &NSWindow) {
+            if let Some(surface) = running_surface(window) {
+                crate::window_state::failed_to_leave_full_screen(
+                    &surface,
+                    crate::window_state::Target::Main,
+                );
+            }
+        }
+
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
             stop_running();
@@ -975,6 +1050,17 @@ define_class!(
         }
     }
 );
+
+/// The surface of the standalone app's main window, when it is `window`.
+fn running_surface(window: &NSWindow) -> Option<Rc<Surface>> {
+    RUNNING.with(|running| {
+        running
+            .borrow()
+            .as_ref()
+            .filter(|running| &*running.window == window)
+            .map(|running| running.view.surface().clone())
+    })
+}
 
 /// Closes the standalone app's main window (surface `key`'s) without
 /// asking the app again: hidden with [`AppOptions::keep_alive_on_close`],
@@ -1271,17 +1357,21 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     options.handoff |= nsh_platform_apple::handoff::declared();
     let mtm = MainThreadMarker::new().expect("run_app must be called on the main thread");
     let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(activation_policy(&options));
+    let policy = activation_policy(&options);
+    app.setActivationPolicy(policy);
+    crate::window::set_activation_policy(policy);
     if let Some(icon) = &options.icon {
         set_app_icon(&app, icon);
     }
     name_app(&options.title);
     crate::chrome::set_app_name(&options.title);
+    crate::text::register_services(&app);
     let delegate: Retained<Delegate> = unsafe { msg_send![Delegate::alloc(mtm), init] };
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
 
     // nsh.json `window`: known before the window is made, so its first
     // frame has it.
+    let dev_host = source.is_dev_server();
     #[cfg(feature = "dev")]
     let dev_server = match &source {
         AppSource::DevServer(url) => Some(url.clone()),
@@ -1409,7 +1499,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     // restart starts it again.
     nsh_core::restart::run_at_exit();
     if RESTART.take() {
-        if cfg!(feature = "dev") {
+        if dev_host {
             // `nsh run` ends with its host and stops the dev server: a host
             // started again would be cut off from both, so it only quits.
             log::warn!("a development host quits on restart; restarting runs in a packaged app");
@@ -1466,7 +1556,7 @@ mod tests {
     use objc2_app_kit::NSApplicationActivationPolicy;
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-    use super::{ActivationPolicy, AppOptions, activation_policy, secondary};
+    use super::{ActivationPolicy, AppOptions, AppSource, Bundle, activation_policy, secondary};
 
     /// The app's policy, unless it runs in the background, which never
     /// activates it.
@@ -1508,5 +1598,12 @@ mod tests {
         assert_eq!(secondary(&[primary, built_in]), Some(1));
         assert_eq!(secondary(&[primary, primary, built_in]), Some(2));
         assert_eq!(secondary(&[primary, primary]), None);
+    }
+
+    #[test]
+    fn only_dev_server_sources_count_as_dev_hosts() {
+        assert!(!AppSource::Bundle(Bundle::source(String::new())).is_dev_server());
+        #[cfg(feature = "dev")]
+        assert!(AppSource::DevServer("ws://127.0.0.1:0/ws".into()).is_dev_server());
     }
 }

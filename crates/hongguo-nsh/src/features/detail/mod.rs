@@ -10,7 +10,7 @@ mod related;
 mod reservation;
 pub(crate) use prefill::DetailPrefill;
 
-pub(super) fn page(session: SessionHandle, nav: Navigation, id: String) -> Screen {
+pub(super) fn page(session: SessionHandle, nav: Navigation, id: String) -> NavPage {
     crate::shell::page(nav, move || tr("nav.detail.title")).child(content(session, nav, id, None))
 }
 
@@ -18,7 +18,7 @@ pub(super) fn seeded_page(
     session: SessionHandle,
     nav: Navigation,
     prefill: DetailPrefill,
-) -> Screen {
+) -> NavPage {
     crate::shell::page(nav, move || tr("nav.detail.title")).child(content(
         session,
         nav,

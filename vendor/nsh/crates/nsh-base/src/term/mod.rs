@@ -65,6 +65,17 @@ pub struct TerminalProps {
     /// The style of the cursor, over `cursorClass`.
     #[prop(default)]
     pub cursor_style: Prop<Style>,
+    /// Send what an input method composes as it changes, not only what it
+    /// commits (default false): each letter of a word a phone's keyboard
+    /// is still composing reaches the program as it is typed (another
+    /// screen on the same session shows it), and a change to letters sent
+    /// already (autocorrect, a suggestion, a cancel) sends backspaces and
+    /// the new text. The composition is then not drawn at the cursor: the
+    /// program echoes it. For keyboards that compose words; an input
+    /// method that composes characters from letters (pinyin, kana) would
+    /// send those letters and erase them.
+    #[prop(default)]
+    pub send_composing: Prop<bool>,
 }
 
 /// The events of a [`Terminal`].
@@ -124,6 +135,13 @@ impl TerminalApi {
     pub fn focus(&self) {
         self.term.sink.focus();
     }
+
+    /// Forgets what was typed into the terminal's hidden input, as Enter
+    /// does: for an app that sends Enter to the program itself (a key bar),
+    /// so a phone's keyboard composes only what is typed next.
+    pub fn clear_input(&self) {
+        self.term.clear_input();
+    }
 }
 
 #[derive(Clone)]
@@ -165,6 +183,13 @@ struct Term {
 /// kept, and its end sends what that text has that the program does not
 /// (the commit, parts committed during it included; nothing when it was
 /// cancelled).
+///
+/// With `live` ([`TerminalProps::send_composing`]), a change while it
+/// composes is sent at once instead: what it adds, after a backspace for
+/// each character it changed of what was sent (the input method rewrote
+/// them). Only on platforms that keep the composed text in the field's
+/// text; the others report no change while composing, so they send the
+/// commit as before.
 #[derive(Debug, Default)]
 struct SinkText {
     /// The input's text up to what the program has.
@@ -173,11 +198,27 @@ struct SinkText {
     composing: bool,
     /// The input's text last reported while it composes, until its end.
     pending: Option<String>,
+    /// Composed text is sent as it changes.
+    live: bool,
+    /// Where in `sent` (in characters) the composition began: live, what
+    /// was sent before it is never erased (an input method rewriting more
+    /// than its composition, a suggestion for the whole input).
+    composed_from: usize,
+    /// The input is being emptied after a line was sent
+    /// ([`Term::clear_input`]): its next change is that reset, not an
+    /// edit for the program.
+    clearing: bool,
 }
+
+/// What erases a character before the cursor (the Backspace key's byte).
+const BACKSPACE: char = '\u{7f}';
 
 impl SinkText {
     /// The input reported its text `text`: what to send of it.
     fn changed(&mut self, text: &str) -> String {
+        if self.composing && self.live {
+            return self.rewrite(text);
+        }
         if self.composing {
             self.pending = Some(text.to_owned());
             return String::new();
@@ -185,9 +226,34 @@ impl SinkText {
         self.commit(text)
     }
 
+    /// The input's text is `text` while composing, live: the program gets
+    /// it exactly, a backspace for each character sent that it no longer
+    /// has, then what it adds.
+    fn rewrite(&mut self, text: &str) -> String {
+        let shared = self
+            .sent
+            .chars()
+            .zip(text.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let sent = self.sent.chars().count();
+        let keep = shared.max(self.composed_from.min(sent));
+        let mut out: String = std::iter::repeat_n(BACKSPACE, sent - keep).collect();
+        let from = text
+            .char_indices()
+            .nth(keep)
+            .map_or(text.len(), |(at, _)| at);
+        out.push_str(&text[from..]);
+        text.clone_into(&mut self.sent);
+        out
+    }
+
     /// An input method's composition started or changed (`composing`), or
     /// ended: what to send, what the end committed.
     fn composed(&mut self, composing: bool) -> String {
+        if composing && !self.composing {
+            self.composed_from = self.sent.chars().count();
+        }
         self.composing = composing;
         if composing {
             return String::new();
@@ -199,12 +265,27 @@ impl SinkText {
     }
 
     /// The input's committed text is `text`: what the program does not
-    /// have yet. The input is never emptied (setting its text would end a
-    /// composition), so its text grows as the user types (the keys that
-    /// delete are bound and send their bytes); a text that does not start
-    /// with what was sent (a character deleted natively, the platform's
-    /// own reset) sends what follows the part they share.
+    /// have yet. A hardware key that deletes is bound and sends its bytes;
+    /// a software keyboard's Delete edits the text, a backspace for each
+    /// character taken off its end. Any other text that does not start
+    /// with what was sent (the platform's own reset) sends what follows
+    /// the part they share.
     fn commit(&mut self, text: &str) -> String {
+        // The emptying lands as a change that drops the line (what was
+        // typed after it was sent already); typing before it lands goes on
+        // as usual.
+        if self.clearing && !text.starts_with(self.sent.as_str()) {
+            self.clearing = false;
+            text.clone_into(&mut self.sent);
+            return String::new();
+        }
+        // A software keyboard's Delete edits the text natively: one
+        // backspace for each character it took off the end.
+        if text.len() < self.sent.len() && self.sent.starts_with(text) {
+            let removed = self.sent[text.len()..].chars().count();
+            text.clone_into(&mut self.sent);
+            return std::iter::repeat_n(BACKSPACE, removed).collect();
+        }
         let shared: usize = self
             .sent
             .chars()
@@ -296,26 +377,60 @@ impl Term {
 
     /// The hidden input's text changed: sends what was typed, nothing while
     /// an input method composes ([`SinkText`]).
-    fn sink_changed(&self, text: &str) {
-        let typed = self.sink_text.borrow_mut().changed(text);
+    fn sink_changed(&self, text: &str, live: bool) {
+        let typed = {
+            let mut sink = self.sink_text.borrow_mut();
+            sink.live = live;
+            sink.changed(text)
+        };
         self.send(&typed);
     }
 
     /// An input method's composition in the hidden input started, changed
     /// or ended: drawn at the cursor, hidden while it lasts; its end sends
     /// what it committed.
-    fn sink_composed(&self, c: &Composition) {
-        self.composition.set(c.composing.then(|| c.text.clone()));
-        let typed = self.sink_text.borrow_mut().composed(c.composing);
+    fn sink_composed(&self, c: &Composition, live: bool) {
+        // Sent as it changes, the program echoes it: not drawn as well.
+        self.composition
+            .set((c.composing && !live).then(|| c.text.clone()));
+        let typed = {
+            let mut sink = self.sink_text.borrow_mut();
+            sink.live = live;
+            sink.composed(c.composing)
+        };
         self.send(&typed);
     }
 
-    fn paste(&self, text: &str) {
-        let text = text.replace("\r\n", "\r").replace('\n', "\r");
-        match self.emu.borrow().modes().bracketed_paste {
-            true => self.send(&format!("\x1b[200~{text}\x1b[201~")),
-            false => self.send(&text),
+    /// Empties the hidden input after a line was sent: a phone's keyboard
+    /// composes only what is typed next, not every line typed into the
+    /// input before (run together, they read as one long word it offers to
+    /// correct). An edit like the user's, reported as a change that only
+    /// deletes, so nothing goes to the program.
+    fn clear_input(&self) {
+        let typed = self.sink_text.borrow().sent.encode_utf16().count() as u32;
+        if typed > 0 {
+            self.sink_text.borrow_mut().clearing = true;
+            self.sink.set_selection(0, typed);
+            self.sink.insert_text("");
         }
+    }
+
+    /// A key the hidden input reported (a software keyboard's Delete on an
+    /// empty input changes no text): a Backspace there erases on the
+    /// program's side, unless it edits a composition.
+    fn sink_key(&self, key: &str) {
+        let empty = {
+            let sink = self.sink_text.borrow();
+            sink.sent.is_empty() && !sink.composing
+        };
+        if key == "Backspace" && empty {
+            self.send(&BACKSPACE.to_string());
+        }
+    }
+
+    fn paste(&self, text: &str) {
+        let bracketed = self.emu.borrow().modes().bracketed_paste;
+        self.send(&keys::encode_paste(text, bracketed));
     }
 
     fn bind_keys(&self) {
@@ -327,7 +442,7 @@ impl Term {
             for (keys, bytes) in keys::bindings(apple_keys()) {
                 let term = term.clone();
                 on_key_with(
-                    keys,
+                    &keys,
                     KeyOptions {
                         when: nsh_core::keymap::When::Always,
                         repeat: true,
@@ -336,7 +451,11 @@ impl Term {
                     },
                     move |_| {
                         let modes = term.emu.borrow().modes();
-                        term.send(&bytes.encode(modes));
+                        let data = bytes.encode(modes);
+                        term.send(&data);
+                        if data == "\r" {
+                            term.clear_input();
+                        }
                     },
                 );
             }
@@ -365,6 +484,32 @@ fn font_family(family: Option<SharedString>) -> SharedString {
     family
         .or_else(|| theme().font_mono.clone())
         .unwrap_or_else(|| "monospace".into())
+}
+
+/// How much the core grows the terminal's font sizes: the user's text size
+/// (`fontScale`), 1 in a terminal (its Cells stay as they are).
+fn text_scale() -> f32 {
+    match crate::terminal::is_terminal() {
+        true => 1.0,
+        false => nsh_core::element::font_scale(),
+    }
+}
+
+fn fit_cells(term: &Term, frame: Bounds<Points>, cell_width: Points, line_height: Points) {
+    if frame.size.width.0 <= 0.0
+        || frame.size.height.0 <= 0.0
+        || cell_width.0 <= 0.0
+        || line_height.0 <= 0.0
+    {
+        return;
+    }
+    let cols = (frame.size.width.0 / cell_width.0)
+        .floor()
+        .clamp(1.0, u16::MAX as f32) as u16;
+    let rows = (frame.size.height.0 / line_height.0)
+        .floor()
+        .clamp(1.0, u16::MAX as f32) as u16;
+    term.resize(TerminalSize::new(cols, rows));
 }
 
 /// A terminal: a program's output drawn with the platform's text engine,
@@ -403,12 +548,17 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
     term.bind_keys();
 
     let family = move || font_family(props.font_family.get());
-    let font = computed(move || font_css(&family(), props.font_size.get()));
-    let cell_width = computed(move || {
-        let css = font_css(&family(), props.font_size.get());
-        measure_text(&css, "0000000000") / 10.0
-    });
-    let lh = move || props.line_height.get();
+    let font = computed(move || font_css(&family(), props.font_size.get() * text_scale()));
+    let cell_width = computed(move || measure_text(&font.get(), "0000000000") / 10.0);
+    let lh = computed(move || crate::terminal::row_height(props.line_height.get() * text_scale()));
+
+    {
+        let term = term.clone();
+        effect(move || {
+            let (cw, lh) = (cell_width.get(), lh.get());
+            fit_cells(&term, term.rows_frame.get_untracked(), cw, lh);
+        });
+    }
 
     let count = {
         let term = term.clone();
@@ -418,11 +568,11 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         }
     };
     let row_term = term.clone();
-    let rows = virtual_list(count, move |at| {
-        row(row_term.clone(), props, font, cell_width, at)
+    let rows = list(count, move |at| {
+        row(row_term.clone(), props, font, cell_width, lh, at)
     })
     .alignment(ListAlignment::Bottom)
-    .estimated_item_size(props.line_height.get_untracked());
+    .estimated_item_size(lh.get_untracked());
 
     let (layout_term, press_term) = (term.clone(), term.clone());
     view()
@@ -443,16 +593,12 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
                     if layout_term.rows_frame.get_untracked() != *b {
                         layout_term.rows_frame.set(*b);
                     }
-                    let (cw, lh) = (
+                    fit_cells(
+                        &layout_term,
+                        *b,
                         cell_width.get_untracked(),
-                        props.line_height.get_untracked(),
+                        lh.get_untracked(),
                     );
-                    if cw.0 <= 0.0 || lh.0 <= 0.0 {
-                        return;
-                    }
-                    let cols = (b.size.width.0 / cw.0).floor().clamp(1.0, u16::MAX as f32) as u16;
-                    let rows = (b.size.height.0 / lh.0).floor().clamp(1.0, u16::MAX as f32) as u16;
-                    layout_term.resize(TerminalSize::new(cols, rows));
                 }),
         )
         .child(sink(term, props, cell_width, lh))
@@ -464,6 +610,7 @@ fn row(
     props: TerminalProps,
     font: Memo<String>,
     cell_width: Memo<Points>,
+    lh: Memo<Points>,
     at: Position,
 ) -> impl IntoElement {
     let line = {
@@ -509,7 +656,7 @@ fn row(
     });
     let backgrounds = line;
     view()
-        .h(move || Length::from(props.line_height.get()))
+        .h(move || Length::from(lh.get()))
         .justify_center()
         // The cells' backgrounds fill the whole row, as a terminal's do
         // (a span's background would only cover the glyphs' ink).
@@ -571,6 +718,7 @@ fn row(
                         .map(|(i, part)| {
                             text("")
                                 .select_text()
+                                .whitespace_nowrap()
                                 .when(i > 0, |t| t.continues_text(true))
                                 .absolute()
                                 .left(px(part.x))
@@ -631,21 +779,25 @@ struct Segment {
 
 /// `line` as segments placed by cell, `cell` points wide. A cell's text
 /// is a character with a width and the zero-width ones after it (as
-/// [`text_width`] counts the line's columns): the cells one wide go in one
-/// segment from where they start (in whatever styles), and each stretch of
-/// wide cells of one advance (as `advance` measures a cell's text) in a
-/// segment of its own, letter-spaced to two cells a character and centered
-/// in them. A cell ending in a zero-width joiner ends its segment, so
-/// characters the font would join into one glyph keep the cells the
-/// emulator gave them.
+/// [`text_width`] counts the line's columns): the cells one wide that the
+/// font draws one cell wide go in one segment from where they start (in
+/// whatever styles), and each stretch of other cells of one advance (as
+/// `advance` measures a cell's text) in a segment of its own, letter-spaced
+/// to their cells and centered in them: wide characters, and narrow ones
+/// the font draws wider or narrower than a cell (box drawing or block
+/// elements from a fallback font), which would push the rest of the line
+/// off the grid. ASCII is taken to be a cell wide, unmeasured. A cell
+/// ending in a zero-width joiner ends its segment, so characters the font
+/// would join into one glyph keep the cells the emulator gave them.
 fn segments(line: &TerminalLine, cell: f32, mut advance: impl FnMut(&str) -> f32) -> Vec<Segment> {
     use unicode_width::UnicodeWidthChar;
-    // A segment's kind: narrow, or wide of one advance (in hundredths of
-    // a point, so equal advances compare equal).
+    // A segment's kind: a cell wide as drawn, or `cells` wide drawn at
+    // one advance (in hundredths of a point, so equal advances compare
+    // equal).
     #[derive(PartialEq, Clone, Copy)]
     enum Kind {
         Narrow,
-        Wide(i32),
+        Fitted { advance: i32, cells: usize },
     }
     let mut out: Vec<(Kind, bool, Segment)> = Vec::new();
     let mut col = 0usize;
@@ -665,16 +817,25 @@ fn segments(line: &TerminalLine, cell: f32, mut advance: impl FnMut(&str) -> f32
         }
         for g in cells {
             let width = text_width(g);
-            let kind = match width >= 2 {
-                true => Kind::Wide((advance(g) * 100.0).round() as i32),
-                false => Kind::Narrow,
+            let kind = if width < 2 && g.is_ascii() {
+                Kind::Narrow
+            } else {
+                let drawn = advance(g);
+                if width < 2 && (drawn - cell).abs() <= cell * 0.01 {
+                    Kind::Narrow
+                } else {
+                    Kind::Fitted {
+                        advance: (drawn * 100.0).round() as i32,
+                        cells: width.max(1),
+                    }
+                }
             };
             let open = matches!(out.last(), Some((k, closed, _)) if *k == kind && !closed);
             if !open {
                 let (x, spacing) = match kind {
                     Kind::Narrow => (cell * col as f32, 0.0),
-                    Kind::Wide(adv) => {
-                        let spacing = 2.0 * cell - adv as f32 / 100.0;
+                    Kind::Fitted { advance, cells } => {
+                        let spacing = cells as f32 * cell - advance as f32 / 100.0;
                         (cell * col as f32 + spacing / 2.0, spacing)
                     }
                 };
@@ -807,9 +968,11 @@ fn sink(
     term: Term,
     props: TerminalProps,
     cell_width: Memo<Points>,
-    lh: impl Fn() -> Points + 'static,
+    lh: Memo<Points>,
 ) -> impl IntoElement {
-    let (change, compose, paste, focus, blur) = (
+    let (change, compose, paste, focus, blur, submit, key) = (
+        term.clone(),
+        term.clone(),
         term.clone(),
         term.clone(),
         term.clone(),
@@ -825,7 +988,7 @@ fn sink(
             term.rev.get();
             let at = term.emu.borrow().cursor_position();
             let frame = term.rows_frame.get();
-            let lh = props.line_height.get();
+            let lh = lh.get();
             let rows = term.size.get().unwrap_or_default().rows as f32;
             let above = (frame.size.height - lh * rows).max(Points(0.0));
             point(
@@ -840,7 +1003,7 @@ fn sink(
         .left(move || Length::from(place.get().x))
         .top(move || Length::from(place.get().y))
         .w(px(1.0))
-        .h(move || Length::from(lh()))
+        .h(move || Length::from(lh.get()))
         .pointer_events(PointerEvents::None)
         .p_0()
         .border(px(0.0))
@@ -859,11 +1022,25 @@ fn sink(
         .auto_correct(false)
         .auto_capitalize(AutoCapitalize::None)
         .paste_behavior(PasteBehavior::Report)
+        // A software keyboard's return (Android's editor action, iOS's
+        // return key) submits the input rather than pressing Enter: it is
+        // the program's Enter, and the keyboard stays. A hardware Enter is
+        // the key binding's, which takes it before the input submits.
+        .submit_behavior(SubmitBehavior::Submit)
         .value(String::new())
         .label(move || props.accessibility_label.get().unwrap_or_default())
-        .on_change(move |text: &str| change.sink_changed(text))
-        .on_composition_change(move |c: &Composition| compose.sink_composed(c))
+        .on_change(move |text: &str| {
+            change.sink_changed(text, props.send_composing.get_untracked())
+        })
+        .on_composition_change(move |c: &Composition| {
+            compose.sink_composed(c, props.send_composing.get_untracked())
+        })
         .on_paste(move |p: &PasteEvent| paste.paste(&p.text))
+        .on_key_press(move |k: &str| key.sink_key(k))
+        .on_submit(move |_: &str| {
+            submit.send("\r");
+            submit.clear_input();
+        })
         .on_focus(move || focus.focused.set(true))
         .on_blur(move || blur.focused.set(false))
 }
@@ -929,6 +1106,34 @@ mod tests {
     }
 
     #[test]
+    fn narrow_characters_the_font_draws_off_the_cell_keep_their_cells() {
+        let plain = TerminalStyle::default();
+        // A logo of block elements from a fallback font, then text: as a
+        // terminal draws Claude Code's banner.
+        let line = TerminalLine::new(vec![
+            TerminalRun::new(" \u{2590}\u{259B}\u{2588}", red()),
+            TerminalRun::new("  Code \u{00B7} \u{2500}x", plain),
+        ]);
+        // Cells 8 wide; the fallback draws the blocks 9.5 wide, the middle
+        // dot and the rule a cell wide.
+        let advance = |g: &str| match g {
+            "\u{2590}" | "\u{259B}" | "\u{2588}" => 9.5,
+            _ => 8.0,
+        };
+        assert_eq!(
+            texts(&segments(&line, 8.0, advance)),
+            [
+                (0.0, 0.0, " ".into()),
+                // Columns 1 to 3, each block 1.5 narrower spaced, half of
+                // it before.
+                (8.0 - 0.75, -1.5, "\u{2590}\u{259B}\u{2588}".into()),
+                // The text after them starts at its column, 4.
+                (32.0, 0.0, "  Code \u{00B7} \u{2500}x".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn an_empty_line_has_no_segments() {
         assert!(segments(&TerminalLine::default(), 8.0, |_| 13.0).is_empty());
     }
@@ -945,7 +1150,21 @@ mod tests {
 
     /// What the terminal sends for `events`, in order.
     fn sent(events: &[Ev]) -> Vec<String> {
-        let mut sink = SinkText::default();
+        sent_with(SinkText::default(), events)
+    }
+
+    /// [`sent`] with `send_composing`.
+    fn sent_live(events: &[Ev]) -> Vec<String> {
+        sent_with(
+            SinkText {
+                live: true,
+                ..SinkText::default()
+            },
+            events,
+        )
+    }
+
+    fn sent_with(mut sink: SinkText, events: &[Ev]) -> Vec<String> {
         events
             .iter()
             .map(|e| match e {
@@ -964,11 +1183,27 @@ mod tests {
         );
         // The input emptied, then typed into again.
         assert_eq!(sent(&[Change("ab"), Change("c")]), ["ab", "c"]);
-        // A change that only deletes sends nothing (the key sent its bytes).
+        // A software keyboard's Delete edits the text natively: a
+        // backspace for each character it took off.
         assert_eq!(
-            sent(&[Change("ab"), Change("a"), Change("ac")]),
-            ["ab", "c"]
+            sent(&[Change("ab"), Change("a"), Change("ac"), Change("")]),
+            ["ab", "\u{7f}", "c", "\u{7f}\u{7f}"]
         );
+    }
+
+    #[test]
+    fn the_inputs_emptying_after_a_line_sends_nothing() {
+        let mut sink = SinkText::default();
+        assert_eq!(sink.changed("ls"), "ls");
+        sink.clearing = true;
+        // Typed before the emptying landed.
+        assert_eq!(sink.changed("lsa"), "a");
+        // The emptying: the line dropped, what follows was sent.
+        assert_eq!(sink.changed("a"), "");
+        // Deleting afterwards reaches the program again.
+        assert_eq!(sink.changed(""), "\u{7f}");
+        sink.clearing = true;
+        assert_eq!(sink.changed(""), "");
     }
 
     #[test]
@@ -1090,6 +1325,79 @@ mod tests {
         // nothing committed, then the typed text.
         let events = [Change("a"), Compose(true), Compose(false), Change("a你")];
         assert_eq!(sent(&events), ["a", "你"]);
+    }
+
+    #[test]
+    fn live_a_composed_word_is_sent_letter_by_letter() {
+        // A phone's keyboard composing a word, then its space.
+        let events = [
+            Change("$ "),
+            Compose(true),
+            Change("$ l"),
+            Change("$ ls"),
+            Compose(false),
+            Change("$ ls "),
+        ];
+        assert_eq!(sent_live(&events), ["$ ", "l", "s", " "]);
+        // The same without it: the word at its end.
+        assert_eq!(sent(&events), ["$ ", "ls", " "]);
+    }
+
+    #[test]
+    fn live_a_rewritten_word_is_erased_and_sent_again() {
+        // Autocorrect or a suggestion replaces letters sent already.
+        let events = [
+            Compose(true),
+            Change("helo"),
+            Change("hello"),
+            Change("help"),
+            Compose(false),
+        ];
+        assert_eq!(sent_live(&events), ["helo", "\u{7f}lo", "\u{7f}\u{7f}p"]);
+        // Letters an input method composes into a character.
+        let kana = [Compose(true), Change("ni"), Change("你"), Compose(false)];
+        assert_eq!(sent_live(&kana), ["ni", "\u{7f}\u{7f}你"]);
+    }
+
+    #[test]
+    fn live_a_cancelled_composition_erases_what_it_sent() {
+        let events = [
+            Change("a"),
+            Compose(true),
+            Change("abc"),
+            Change("a"),
+            Compose(false),
+            Change("ad"),
+        ];
+        assert_eq!(sent_live(&events), ["a", "bc", "\u{7f}\u{7f}", "d"]);
+    }
+
+    #[test]
+    fn live_a_rewrite_never_erases_what_was_sent_before_the_composition() {
+        // A suggestion for the whole input, earlier lines included: only
+        // the composed word is erased; what came before stays.
+        let events = [
+            Change("pwdls"),
+            Compose(true),
+            Change("pwdlsgi"),
+            Change("how'd i"),
+            Compose(false),
+        ];
+        assert_eq!(sent_live(&events), ["pwdls", "gi", "\u{7f}\u{7f} i"]);
+    }
+
+    #[test]
+    fn live_a_composition_outside_the_inputs_text_still_sends_its_commit_once() {
+        // Windows, GPUI and GTK report no change while composing: the
+        // commit, as without it.
+        let events = [
+            Change("a"),
+            Compose(true),
+            Compose(true),
+            Change("a你"),
+            Compose(false),
+        ];
+        assert_eq!(sent_live(&events), ["a", "你"]);
     }
 
     #[test]

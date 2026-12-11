@@ -38,7 +38,8 @@ pub(crate) enum PackageTarget {
     /// Linux (GTK): a directory with the runner, the bundle, a `.desktop`
     /// file and AppStream metainfo, and the same as a `.tar.gz`; with
     /// `--format appimage` also an AppImage, with `--format flatpak` a
-    /// Flatpak manifest (and bundle, with `flatpak-builder`).
+    /// Flatpak manifest (and bundle, with `flatpak-builder`), with
+    /// `--format deb` or `rpm` a Debian or RPM package.
     Linux,
     /// macOS (AppKit): a signed `.app` (ad hoc without `--sign`).
     Macos,
@@ -48,6 +49,11 @@ pub(crate) enum PackageTarget {
     /// The web: a static site (`index.html` and files named by their
     /// content) for any web server or CDN.
     Web,
+    /// The terminal, on this machine's OS and processor: a directory with
+    /// the terminal host as the app's executable (with the app's Rust
+    /// crates, as `nsh run --target tui` runs it) and the bundle beside it,
+    /// and the same as a `.tar.gz`.
+    Tui,
     /// Packages made with the GPUI runner, which is gone: GPUI is the
     /// backend for embedding in GPUI apps. Refused with the OS's own target
     /// to use instead ([`PackageTarget::desktop`]).
@@ -59,8 +65,9 @@ impl PackageTarget {
     /// The platform [`crate::module_meta`] reads the app's dependency
     /// graph for, and the Rust targets it reads it for: iOS, macOS and
     /// Android, where crates declare package entries. A macOS package is
-    /// read for each architecture it is built for (`arch`; `None`: this
-    /// Mac's), so a crate only another architecture links counts.
+    /// read for each architecture it is built for (`arch`; `None`: the one
+    /// Cargo builds for with no `--target`, [`Arch::native`]), so a crate
+    /// only another architecture links counts.
     fn module_meta_triples(
         self,
         arch: Option<Arch>,
@@ -68,9 +75,9 @@ impl PackageTarget {
         use crate::module_meta::Platform;
         match self {
             PackageTarget::Ios => Some((&["aarch64-apple-ios"], Platform::Ios)),
-            PackageTarget::IosSimulator => Some((&["aarch64-apple-ios-sim"], Platform::Ios)),
+            PackageTarget::IosSimulator => Some((&[runtime::IOS_SIMULATOR_TRIPLE], Platform::Ios)),
             PackageTarget::Macos => Some((
-                arch.unwrap_or_else(Arch::host).macos_triples(),
+                arch.unwrap_or_else(Arch::native).macos_triples(),
                 Platform::Macos,
             )),
             PackageTarget::Android => Some((&["aarch64-linux-android"], Platform::Android)),
@@ -89,6 +96,7 @@ impl PackageTarget {
             PackageTarget::Macos => Some(Os::MacOs),
             PackageTarget::Windows => Some(Os::Windows),
             PackageTarget::Web => Some(Os::Web),
+            PackageTarget::Tui => Some(crate::run::Target::native().os()),
             PackageTarget::Gpui => None,
         }
     }
@@ -127,12 +135,23 @@ const MACOS_ARM64: &str = "aarch64-apple-darwin";
 const MACOS_X86_64: &str = "x86_64-apple-darwin";
 
 impl Arch {
-    /// This machine's processor.
-    fn host() -> Self {
-        if cfg!(target_arch = "aarch64") {
-            Arch::Arm64
-        } else {
-            Arch::X86_64
+    /// The processor a package with no `--arch` is built for: the one a
+    /// Cargo build with no `--target` is for, the host of the toolchain
+    /// ([`runtime::rustc_host`]), which is the Mac's own even when this nsh
+    /// runs translated (an Intel nsh under Rosetta); without a toolchain,
+    /// this nsh's own, whose prebuilt runner the package then has.
+    fn native() -> Self {
+        Self::of_host(runtime::rustc_host(None).as_deref())
+    }
+
+    /// The processor of the Rust target `host` (`None`: unknown, this
+    /// nsh's own).
+    fn of_host(host: Option<&str>) -> Self {
+        match host.and_then(|host| host.split('-').next()) {
+            Some("aarch64") => Arch::Arm64,
+            Some("x86_64") => Arch::X86_64,
+            _ if cfg!(target_arch = "aarch64") => Arch::Arm64,
+            _ => Arch::X86_64,
         }
     }
 
@@ -146,19 +165,6 @@ impl Arch {
     }
 }
 
-/// The Rust target of macOS on this machine's processor.
-fn host_macos_triple() -> &'static str {
-    Arch::host().macos_triples()[0]
-}
-
-/// What cargo builds the runner for `triple` with: nothing for this
-/// machine's processor, so the build is the one `nsh run` and every other
-/// package share (`target/release`), else `--target triple`
-/// (`target/<triple>/release`).
-fn macos_build_triple(triple: &'static str) -> Option<&'static str> {
-    (triple != host_macos_triple()).then_some(triple)
-}
-
 /// The architecture of a macOS `triple` as `lipo` names it.
 fn lipo_arch(triple: &str) -> &str {
     match triple.split('-').next() {
@@ -168,18 +174,21 @@ fn lipo_arch(triple: &str) -> &str {
     }
 }
 
-/// The updater's names of the platforms a macOS package for `arch` runs on
-/// (`None`: this machine's), which its update archives are named after: a
-/// universal package is the archive of either.
-fn macos_update_platforms(arch: Option<Arch>) -> Vec<String> {
-    match arch {
-        None => vec![nsh_updater::platform()],
-        Some(arch) => arch
-            .macos_triples()
-            .iter()
-            .map(|triple| format!("macos-{}", triple.split('-').next().unwrap_or(triple)))
-            .collect(),
-    }
+/// The updater's names of the platforms a macOS executable of the
+/// architectures `archs` (as `lipo` names them) runs on, which its
+/// package's update archives are named after: a universal package is the
+/// archive of either.
+fn macos_update_platforms(archs: &[String]) -> Vec<String> {
+    let mut platforms: Vec<String> = archs
+        .iter()
+        .map(|arch| match arch.as_str() {
+            "arm64" => "macos-aarch64".to_owned(),
+            arch => format!("macos-{arch}"),
+        })
+        .collect();
+    platforms.sort();
+    platforms.dedup();
+    platforms
 }
 
 /// App metadata: `nsh.json` next to the entry, overridden by flags.
@@ -413,6 +422,12 @@ pub(crate) struct AndroidConfig {
     /// TLS. Off by default, as Android has it from API 28 on.
     #[serde(default)]
     pub(crate) uses_cleartext_traffic: bool,
+    /// The app's data may leave the device in backups and device-to-device
+    /// transfers. On by default, as Android has it; off writes
+    /// `android:allowBackup="false"` and data extraction rules that leave
+    /// out everything (see [`crate::android::Apk::backup`]). Read through
+    /// [`AndroidConfig::allow_backup`].
+    allow_backup: Option<bool>,
     /// Java libraries the app ships (`"libraries"`: jar, AAR and dex files,
     /// relative to `nsh.json`), before the ones its crates list
     /// ([`crate::module_meta`]): packaged after the runtime's
@@ -452,6 +467,11 @@ pub(crate) struct AndroidConfig {
 }
 
 impl AndroidConfig {
+    /// `allowBackup`: `true` unless the app turns it off.
+    pub(crate) fn allow_backup(&self) -> bool {
+        self.allow_backup.unwrap_or(true)
+    }
+
     /// `permissions`, checked and spelled out in full.
     pub(crate) fn permissions(&self) -> anyhow::Result<Vec<String>> {
         for name in &self.permissions {
@@ -728,11 +748,50 @@ pub(crate) fn desktop_app_json(
     info
 }
 
+/// Set by `nsh run --window-size`: the size, in points, the developer asked
+/// the window to open at. It takes the place of `nsh.json`
+/// `window.defaultSize`, which would otherwise resize the window once the
+/// app loads ([`window_json`]).
+static WINDOW_SIZE: std::sync::Mutex<Option<(f64, f64)>> = std::sync::Mutex::new(None);
+
+/// Opens this command's main window at `size` (`WxH` in points, as
+/// `--window-size` gives it) whatever `nsh.json` `window.defaultSize` says
+/// ([`WINDOW_SIZE`]). A size that is not two positive numbers is left to
+/// the host, which reads the same argument.
+pub(crate) fn set_window_size(size: &str) {
+    let parsed = size.split_once('x').and_then(|(width, height)| {
+        let (width, height) = (
+            width.trim().parse::<f64>().ok()?,
+            height.trim().parse::<f64>().ok()?,
+        );
+        (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
+            .then_some((width, height))
+    });
+    *WINDOW_SIZE.lock().unwrap_or_else(|e| e.into_inner()) = parsed;
+}
+
 /// `nsh.json` `"window"` of the app at `entry` (checked), as JSON: the
-/// dev server's app info carries it.
+/// dev server's app info carries it. Its `defaultSize` is the size
+/// `--window-size` asked for, when it did ([`set_window_size`]).
 pub(crate) fn window_json(entry: &Path) -> Option<String> {
     let entry = dunce::canonicalize(entry).ok()?;
-    read_config(&entry).ok()?.window.map(|w| w.to_string())
+    let size = *WINDOW_SIZE.lock().unwrap_or_else(|e| e.into_inner());
+    let window = read_config(&entry).ok()?.window?;
+    Some(sized_window(window, size).to_string())
+}
+
+/// `window` (`nsh.json` `"window"`) with `size`, when there is one, as its
+/// `defaultSize` in place of its own.
+fn sized_window(mut window: serde_json::Value, size: Option<(f64, f64)>) -> serde_json::Value {
+    if let (Some((width, height)), Some(object)) = (size, window.as_object_mut())
+        && object.contains_key("defaultSize")
+    {
+        object.insert(
+            "defaultSize".to_owned(),
+            serde_json::json!({ "width": width, "height": height }),
+        );
+    }
+    window
 }
 
 /// `nsh.json` `"application"` of the app at `entry` (checked), as JSON: the
@@ -869,11 +928,17 @@ pub(crate) struct PackageOptions<'a> {
     pub(crate) target: PackageTarget,
     pub(crate) out: &'a Path,
     pub(crate) config: AppConfig,
+    /// `--id`, which takes precedence over the ID in `nsh.json`.
+    pub(crate) id: Option<&'a str>,
     /// Code signing identity (iOS device builds and macOS packages).
     pub(crate) sign: Option<&'a str>,
     /// Provisioning profiles (device builds): the app's, and one for each of
-    /// its app extensions (`ios.extensions`), found by bundle identifier.
+    /// its app extensions (`ios.extensions`), found by bundle identifier; on
+    /// macOS the app's.
     pub(crate) profiles: &'a [PathBuf],
+    /// macOS `--format pkg`: the installer signing identity
+    /// ("3rd Party Mac Developer Installer: …").
+    pub(crate) installer_sign: Option<&'a str>,
     /// Android release keystore, key alias and password.
     pub(crate) keystore: Option<(&'a Path, &'a str, &'a str)>,
     /// Android: the ABIs of the APK (empty: [`android::DEFAULT_ABIS`], plus
@@ -895,6 +960,8 @@ pub(crate) struct PackageOptions<'a> {
     pub(crate) device: Option<&'a str>,
     /// The web: the URL the site's files are served from (`--asset-url`).
     pub(crate) asset_url: Option<&'a str>,
+    /// The web: package the shared runtime (`--shared-runtime`).
+    pub(crate) shared_runtime: bool,
     /// A development build for `nsh run`. Android: the APK is debuggable,
     /// so `AppActivity` takes the environment `nsh run` passes it.
     pub(crate) development: bool,
@@ -964,7 +1031,7 @@ impl AppIcon {
             PackageTarget::Macos => "macos",
             PackageTarget::Windows => "windows",
             PackageTarget::Web => "web",
-            PackageTarget::Gpui => return None,
+            PackageTarget::Tui | PackageTarget::Gpui => return None,
         };
         match self {
             AppIcon::All(icon) => Some(android::Icon::Image(icon)),
@@ -1399,6 +1466,22 @@ pub(crate) fn name_and_id(entry: &Path, config: &AppConfig) -> (String, String) 
     (name, id)
 }
 
+/// The ID for `target`, using `--id` verbatim or adapting the app ID for Android.
+pub(crate) fn configured_id(
+    config_id: Option<&str>,
+    target: Option<nsh_core::platform::Os>,
+    cli_id: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    if target != Some(nsh_core::platform::Os::Android) {
+        return Ok(cli_id.or(config_id).map(str::to_owned));
+    }
+    if let Some(id) = cli_id {
+        android::check_application_id(id, "--id")?;
+        return Ok(Some(id.to_owned()));
+    }
+    config_id.map(android::derive_application_id).transpose()
+}
+
 /// The app's id (`nsh.json` `"id"`, else made up from its name as
 /// [`name_and_id`] does): it travels with the bundle (`app.json`, the dev
 /// server's messages) and names where the app keeps its data.
@@ -1479,6 +1562,10 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     if options.asset_url.is_some() && options.target != PackageTarget::Web {
         bail!("--asset-url is where a web site's files are served from: package with --target web");
     }
+    // `--shared-runtime` only means something for the web; other targets ignore it.
+    if options.target != PackageTarget::Web {
+        options.shared_runtime = false;
+    }
     if let Some(url) = options.asset_url {
         crate::web::check_asset_url(url)?;
     }
@@ -1522,12 +1609,23 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         }
     } else if options.format.is_linux() {
         if options.target != PackageTarget::Linux {
-            bail!("--format appimage and flatpak only apply to --target linux");
+            bail!("--format appimage, flatpak, deb and rpm only apply to --target linux");
         }
         if options.run {
             bail!(
                 "--run launches the packaged directory: drop --format, or open the package itself"
             );
+        }
+    } else if options.format == crate::android::Format::Pkg {
+        if options.target != PackageTarget::Macos {
+            bail!("--format pkg only applies to --target macos");
+        }
+        check_mac_app_store_options(&options)?;
+        if options.config.updater.is_some() {
+            ui::note(
+                "the Mac App Store updates the app itself: the package leaves out nsh.json updater",
+            );
+            options.config.updater = None;
         }
     } else if options.format != crate::android::Format::Apk {
         if options.target != PackageTarget::Android {
@@ -1539,6 +1637,24 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             );
         }
     }
+    if options.installer_sign.is_some() && options.format != crate::android::Format::Pkg {
+        bail!("--installer-sign signs a Mac App Store package: add --target macos --format pkg");
+    }
+    if !options.profiles.is_empty() && options.target == PackageTarget::Macos {
+        if options.sign.is_none() {
+            bail!("--profile is embedded in a signed app: add --sign <identity>");
+        }
+        if options.profiles.len() > 1 {
+            bail!("a macOS package takes one --profile, the app's");
+        }
+    }
+    // The bundle's appInfo(), updater metadata and platform package all
+    // use the identity selected for this build.
+    options.config.id = configured_id(
+        options.config.id.as_deref(),
+        options.target.asset_target(),
+        options.id,
+    )?;
     let entry = dunce::canonicalize(options.entry)?;
     // What the app's crates and nshm declare for the package (an
     // `Info.plist` key, a manifest entry), under what `nsh.json` sets.
@@ -1552,6 +1668,20 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             crate::module_meta::Platform::Macos => options.config.macos.check()?,
             crate::module_meta::Platform::Android => {}
         }
+    }
+    // An app whose nshm the prebuilt runner has as parts
+    // (`runtime_nshm`): what they declare comes with the runner's kit.
+    else if options.target == PackageTarget::Macos
+        && crate::rust_app::current().is_none()
+        && let Some(kit) = crate::runtime_nshm::runner_serves()
+        && let Some(meta) = crate::runtime_nshm::package_meta(&kit)?
+    {
+        meta.apply(&mut options.config, crate::module_meta::Platform::Macos)?;
+        options.config.macos.check()?;
+    }
+    // After the merge: a crate may declare the sandbox or the category.
+    if options.format == crate::android::Format::Pkg {
+        check_mac_app_store_app(&options)?;
     }
     let config = &options.config;
     let (name, id) = release_name_and_id(&entry, config)?;
@@ -1573,12 +1703,19 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             "nsh.json links: Linux and Windows open web links in the browser, so the links are left out",
         );
     }
+    // The profile is checked before the long build, not after it.
+    if options.target == PackageTarget::Macos {
+        macos_signing(&options, config, &id)?;
+    }
     let executable = executable_name(&name);
 
     // Web apps load what `import()` brings in when it is used; native
     // packages are one bundle. A Rust app has none: its runner mounts its
     // root (`rust_app::RustApp::runtime`).
     let mut built = if crate::rust_app::is_root(&entry) {
+        // Its runner keeps what its code spells and what `nsh.json` keeps
+        // (`rust_app::rust_runner_features`).
+        crate::rust_app::set_rust_kept_features(config.features.clone());
         crate::build::rust_root()
     } else {
         let split = matches!(options.target, PackageTarget::Web);
@@ -1587,17 +1724,42 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         ui::done(format!("built {} {}", ui::path(&entry), built.summary("")));
         built
     };
-    if options.target != PackageTarget::Web {
+    // The terminal host does not update itself.
+    if !matches!(options.target, PackageTarget::Web | PackageTarget::Tui) {
         crate::updater::add_config(config, &id, options.out, &mut built)?;
     }
     // An app builds its own release runner: with only the native features
     // its bundle can reach, and those `nsh.json` keeps. A TSX app does too
     // where cargo is, else it ships the prebuilt runner, which has all.
     let has_crates = crate::rust_app::current().is_some();
+    // A TSX app's own runner registers only the parts of `nsh/base` its
+    // bundle imports, as a prebuilt runner linked for it has
+    // (`link_macos_runner`): set before `trimmed_runner` writes it. So does
+    // an app with crates, whose workspace is written already: its Rust
+    // code makes `nsh/base`'s components by type (`by_name` too, off the
+    // web), which links them where used, not by the set.
+    if !crate::rust_app::is_root(&entry)
+        && let Some(uses) = built.native_use.as_ref()
+    {
+        crate::rust_app::set_runner_parts(&crate::native_features::part_gates(
+            Some(uses),
+            &config.features,
+            Default::default(),
+        ));
+        if let Some(app) = crate::rust_app::current() {
+            app.write_release_runners()?;
+        }
+    }
+    if options.target == PackageTarget::Tui {
+        return package_tui(&options, config, &name, &id, &built);
+    }
     let mut own_runner = false;
     if options.target != PackageTarget::Web
         && !crate::rust_app::is_root(&entry)
-        && (has_crates || trimmed_runner(&entry, options.target))
+        // An app whose nshm the prebuilt runner has as parts relinks it
+        // (`runtime_nshm`): a runner trimmed by Cargo would have none.
+        && (has_crates
+            || (!crate::runtime_nshm::served() && trimmed_runner(&entry, options.target)))
     {
         own_runner = !has_crates;
         let choices = crate::native_features::choose(
@@ -1672,6 +1834,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         PackageTarget::Web => {
             return crate::web::package(&options, config, &name, &id, &built);
         }
+        PackageTarget::Tui => unreachable!("packaged above"),
         PackageTarget::Gpui => unreachable!("refused above"),
     };
     let runner = runtime::file(platform, true)?;
@@ -1730,6 +1893,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         | PackageTarget::Macos
         | PackageTarget::Windows
         | PackageTarget::Web
+        | PackageTarget::Tui
         | PackageTarget::Gpui => "iphonesimulator",
     };
     let mut info = info_plist(&name, &id, &executable, config, sdk)?;
@@ -1774,15 +1938,25 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             // The app's signature seals its extensions': they are signed
             // first.
             crate::app_extensions::sign_ad_hoc(&extensions, options.out)?;
-            // The simulator takes the app's entitlements without a profile.
-            let mut entitlements = config.ios.entitlements(ApplePlatform::Ios)?;
-            config.add_links_to_entitlements(&mut entitlements)?;
-            let mut path = None;
-            if !entitlements.is_empty() {
-                let file = options.out.join(format!("{executable}.entitlements"));
-                plist::Value::Dictionary(entitlements).to_file_xml(&file)?;
-                path = Some(file);
-            }
+            // Binaries linked through `RustApp` already embed the unified
+            // simulated entitlements in Mach-O `__TEXT,__entitlements`.
+            // Passing `--entitlements` to ad-hoc `codesign` would cause Apple
+            // Silicon AMFI to reject restricted keys (`keychain-access-groups`,
+            // `com.apple.developer.associated-domains`, `aps-environment`).
+            // Prebuilt pure-TSX runners keep signing with `--entitlements`.
+            let path = if crate::rust_app::current().is_some() {
+                None
+            } else {
+                let mut entitlements = config.ios.entitlements(ApplePlatform::Ios)?;
+                config.add_links_to_entitlements(&mut entitlements)?;
+                if entitlements.is_empty() {
+                    None
+                } else {
+                    let file = options.out.join(format!("{executable}.entitlements"));
+                    plist::Value::Dictionary(entitlements).to_file_xml(&file)?;
+                    Some(file)
+                }
+            };
             codesign(&app, "-", path.as_deref())?;
             ui::done(format!("packaged {}", ui::path(&app)));
             if options.run {
@@ -1802,6 +1976,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         | PackageTarget::Macos
         | PackageTarget::Windows
         | PackageTarget::Web
+        | PackageTarget::Tui
         | PackageTarget::Gpui => {
             unreachable!("packaged above")
         }
@@ -1819,7 +1994,13 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             let profiles = options
                 .profiles
                 .iter()
-                .map(|path| Profile::read(path))
+                .map(|path| {
+                    let profile = Profile::read(path)?;
+                    if !profile.is_ios() {
+                        bail!("the provisioning profile {} is not for iOS", path.display());
+                    }
+                    Ok(profile)
+                })
                 .collect::<anyhow::Result<Vec<_>>>()?;
             // The app's signature seals its extensions': they are signed
             // first.
@@ -2001,6 +2182,7 @@ fn package_android(
                 .unwrap_or("com.longbridge.nsh.AppActivity"),
             dev: options.development,
             cleartext: config.android.uses_cleartext_traffic,
+            backup: config.android.allow_backup(),
             notifications: config.notifications(),
             microphone: config.web_media("microphone"),
             camera: config.web_media("camera"),
@@ -2088,7 +2270,38 @@ fn package_linux(
         id,
         executable,
     } = *app;
-    let runner = runtime::file(Platform::Linux, true)?;
+    let mut runner = runtime::file(Platform::Linux, true)?;
+    // A prebuilt runner with a link kit is linked again with only the
+    // parts the app imports; a failure leaves the prebuilt one, with all.
+    if crate::rust_app::current().is_none()
+        && let Some(uses) = built.native_use.as_ref()
+        && let Some(kit) = crate::runner_link::kit_for(&runner)
+    {
+        let gates =
+            crate::native_features::part_gates(Some(uses), &config.features, Default::default());
+        if let Err(e) = crate::runner_link::ensure_linker(crate::runner_link::Os::Linux, &kit) {
+            ui::warn(format!("could not add the runner's linker: {e:#}"));
+        }
+        fs::create_dir_all(options.out)?;
+        let linked = options.out.join("nsh-linux-app.linked");
+        let step = ui::Step::start("linking the runner with the parts the app imports");
+        match crate::runner_link::link(crate::runner_link::Os::Linux, &kit, &gates, &linked) {
+            Ok(left_out) => {
+                step.done(format!(
+                    "linked the runner without {} parts",
+                    left_out.len()
+                ));
+                ui::debug(format!("left out: {}", left_out.join(", ")));
+                runner = linked;
+            }
+            Err(e) => {
+                step.done("kept the prebuilt runner");
+                ui::warn(format!(
+                    "the app's own runner did not link, so it has the prebuilt one, with every part: {e:#}"
+                ));
+            }
+        }
+    }
     let dir = options.out.join(name);
     let step = ui::Step::start(format!("packaging {}", ui::path(&dir)));
     if dir.exists() {
@@ -2098,6 +2311,9 @@ fn package_linux(
     fs::create_dir_all(&resources)?;
     fs::copy(&runner, dir.join(executable))
         .with_context(|| format!("copy {}", runner.display()))?;
+    if runner.starts_with(options.out) {
+        let _ = fs::remove_file(&runner);
+    }
     // A Rust app has no bundle: the runner mounts its root.
     if !built.rust_root {
         fs::write(resources.join("bundle.nshc"), &built.bytecode)?;
@@ -2187,6 +2403,16 @@ fn package_linux(
                 )),
             }
         }
+        crate::android::Format::Deb => {
+            let step = ui::Step::start(format!("making the Debian package of {name}"));
+            let deb = crate::linux_pkg::deb(&dir, options.out, &store_app)?;
+            step.done(format!("packaged {}", ui::path(&deb)));
+        }
+        crate::android::Format::Rpm => {
+            let step = ui::Step::start(format!("making the RPM package of {name}"));
+            let rpm = crate::linux_pkg::rpm(&dir, options.out, &store_app)?;
+            step.done(format!("packaged {}", ui::path(&rpm)));
+        }
         _ => {}
     }
     if options.run {
@@ -2200,6 +2426,108 @@ fn package_linux(
         ui::done(format!("launched {name}"));
     }
     Ok(())
+}
+
+/// `<out>/<name>/`, a terminal app: the terminal host as the app's
+/// executable (lower case, as commands are typed) and the bundle and
+/// assets in `nsh/` beside it, where the host looks; `nsh/app.json` gives
+/// it the app's id, `"dataDir"` and `nsh.json` `tui.pointsPerCell`. The
+/// same as `<out>/<name>.tar.gz`. An app with Rust crates gets its own
+/// host, built optimized with them (as `nsh run --target tui` builds it);
+/// a TSX app gets the prebuilt one.
+fn package_tui(
+    options: &PackageOptions<'_>,
+    config: &AppConfig,
+    name: &str,
+    id: &str,
+    built: &crate::build::Built,
+) -> anyhow::Result<()> {
+    if options.sign.is_some() {
+        bail!("--sign does not apply to --target tui");
+    }
+    let host = match crate::rust_app::current() {
+        Some(app) => {
+            crate::rust_app::set_release_hosts();
+            app.test_host(Platform::Tui)?
+        }
+        None => runtime::file(Platform::Tui, false)?,
+    };
+    let executable = format!(
+        "{}{}",
+        executable_name(name).to_ascii_lowercase(),
+        std::env::consts::EXE_SUFFIX
+    );
+    let dir = options.out.join(name);
+    let step = ui::Step::start(format!("packaging {}", ui::path(&dir)));
+    if dir.exists() {
+        fs::remove_dir_all(&dir)?;
+    }
+    let resources = dir.join("nsh");
+    fs::create_dir_all(&resources)?;
+    fs::copy(&host, dir.join(&executable)).with_context(|| format!("copy {}", host.display()))?;
+    // A Rust app has no bundle: the host runs its root.
+    if !built.rust_root {
+        fs::write(resources.join("bundle.nshc"), &built.bytecode)?;
+    }
+    if let Some(json) = built.capabilities_json() {
+        fs::write(resources.join("capabilities.json"), json)?;
+    }
+    for asset in built.assets_for(options.target.asset_target()) {
+        let dest = resources.join("assets").join(&asset.path);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&asset.source, &dest).with_context(|| format!("copy {}", asset.path))?;
+    }
+    let version = config.version.as_deref().unwrap_or("1.0.0");
+    fs::write(
+        resources.join("app.json"),
+        tui_app_json(config, name, id, version).to_string(),
+    )?;
+    let archive = options.out.join(format!("{name}.tar.gz"));
+    let _ = fs::remove_file(&archive);
+    let output = Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(options.out)
+        .arg(name)
+        .output()
+        .context("run tar")?;
+    if !output.status.success() {
+        bail!(
+            "creating {} failed: {}",
+            archive.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    step.done(format!(
+        "packaged {} and {}",
+        ui::path(&dir),
+        ui::path(&archive)
+    ));
+    if options.run {
+        // In this terminal, until the app exits.
+        let exe = dir.join(&executable);
+        let status = Command::new(&exe)
+            .status()
+            .with_context(|| format!("launch {}", exe.display()))?;
+        if !status.success() {
+            bail!("{name} exited with {status}");
+        }
+    }
+    Ok(())
+}
+
+/// A terminal package's `nsh/app.json`: the app's name, id and version,
+/// `"dataDir"` and `"logDir"`, and `nsh.json` `tui.pointsPerCell`.
+fn tui_app_json(config: &AppConfig, name: &str, id: &str, version: &str) -> serde_json::Value {
+    let mut info = serde_json::json!({ "name": name, "id": id, "version": version });
+    config.add_data_dir_to_app_json(&mut info);
+    if let Some(cells) = &config.tui.points_per_cell {
+        info["tui"] = serde_json::json!({ "pointsPerCell": cells });
+    }
+    info
 }
 
 /// The file types Apple platforms play as a notification's sound.
@@ -2282,7 +2610,8 @@ fn package_macos(
         id,
         executable,
     } = *app;
-    let runners = macos_runners(options.arch)?;
+    let mut runners = macos_runners(options.arch)?;
+    let linked = link_macos_runner(options, config, built, &mut runners);
     let app = options.out.join(format!("{name}.app"));
     let step = ui::Step::start(format!("packaging {}", ui::path(&app)));
     if app.exists() {
@@ -2295,6 +2624,9 @@ fn package_macos(
     fs::create_dir_all(&macos)?;
     fs::create_dir_all(&nsh)?;
     install_macos_runner(&runners, &macos.join(executable))?;
+    if let Some(linked) = linked {
+        let _ = fs::remove_file(linked);
+    }
     // A Rust app has no bundle: the runner mounts its root.
     if !built.rust_root {
         fs::write(nsh.join("bundle.nshc"), &built.bytecode)?;
@@ -2346,11 +2678,11 @@ fn package_macos(
     plist::Value::Dictionary(plist)
         .to_file_xml(contents.join("Info.plist"))
         .context("write Info.plist")?;
-    let mut entitlements = config.macos.entitlements()?;
-    config.web_media_entitlements(&mut entitlements);
     let identity = options.sign.unwrap_or("-");
+    let store = options.format == crate::android::Format::Pkg;
+    let (profile, entitlements) = macos_signing(options, config, id)?;
     for key in entitlements.keys() {
-        if crate::apple::needs_profile(key) {
+        if profile.is_none() && crate::apple::needs_profile(key) {
             if identity == "-" {
                 ui::warn(format!(
                     "macOS launches an app signed with `{key}` (nsh.json macos.entitlements) only under a provisioning profile that grants it: \
@@ -2359,8 +2691,8 @@ fn package_macos(
                 ));
             } else {
                 ui::warn(format!(
-                    "macOS launches an app signed with `{key}` (nsh.json macos.entitlements) only under a provisioning profile that grants it: \
-                     embed such a profile in {} as Contents/embedded.provisionprofile and sign it again before running it",
+                    "macOS launches {} signed with `{key}` (nsh.json macos.entitlements) only under a provisioning profile that grants it: \
+                     pass such a profile with --profile <file.provisionprofile>",
                     ui::path(&app)
                 ));
             }
@@ -2369,6 +2701,17 @@ fn package_macos(
     crate::native_host::stage(options.entry, "macos", &app, executable)?;
     // The app's signature seals its extensions': sign them inside-out first.
     crate::app_extensions::sign_macos(&extensions, identity, options.out)?;
+    if let Some(profile) = &profile {
+        // Embedded before signing: the signature seals it.
+        fs::copy(&profile.path, contents.join("embedded.provisionprofile"))
+            .with_context(|| format!("copy {}", profile.path.display()))?;
+    }
+    if store {
+        // App Store Connect refuses a package with a file still marked as
+        // downloaded (ITMS-91109), as a profile or an asset from a browser
+        // is: copies keep their extended attributes.
+        clear_extended_attributes(&app)?;
+    }
     let mut entitlements_path = None;
     if !entitlements.is_empty() {
         let path = options.out.join(format!("{executable}.entitlements"));
@@ -2377,12 +2720,24 @@ fn package_macos(
     }
     codesign_macos(&app, identity, entitlements_path.as_deref())?;
     codesign_verify(&app)?;
+    if store {
+        let installer = options
+            .installer_sign
+            .expect("checked by check_mac_app_store");
+        let pkg = options.out.join(format!("{name}.pkg"));
+        productbuild(&app, installer, &pkg)?;
+        step.done(format!("packaged {}", ui::path(&pkg)));
+        return Ok(());
+    }
+    // Named after what the executable holds: with no `--arch`, the runner
+    // as it was built or came.
+    let archs = lipo_archs(&macos.join(executable))?;
     crate::updater::archive_macos_app(
         config,
         name,
         &app,
         options.out,
-        &macos_update_platforms(options.arch),
+        &macos_update_platforms(&archs),
     )?;
     step.done(format!("packaged {}", ui::path(&app)));
     if options.run {
@@ -2398,6 +2753,214 @@ fn package_macos(
     Ok(())
 }
 
+/// The macOS app's provisioning profile (`--profile`), read and checked,
+/// and the entitlements the app is signed with: its own (`nsh.json`
+/// `macos.entitlements`), under the profile its identity and the
+/// entitlements only a profile grants, checked against it.
+fn macos_signing(
+    options: &PackageOptions<'_>,
+    config: &AppConfig,
+    id: &str,
+) -> anyhow::Result<(Option<Profile>, plist::Dictionary)> {
+    let mut entitlements = config.macos.entitlements()?;
+    config.web_media_entitlements(&mut entitlements);
+    let Some(path) = options.profiles.first() else {
+        return Ok((None, entitlements));
+    };
+    let profile = Profile::read(path)?;
+    if !profile.is_macos() {
+        bail!(
+            "the provisioning profile {} is not for macOS",
+            profile.path.display()
+        );
+    }
+    if options.format == crate::android::Format::Pkg && !profile.store {
+        bail!(
+            "the provisioning profile {} is not a Mac App Store profile: create one of the Mac App Store Connect type for {id}",
+            profile.path.display()
+        );
+    }
+    let entitlements = profile.macos_entitlements(id, entitlements)?;
+    Ok((Some(profile), entitlements))
+}
+
+/// Removes the extended attributes of `app` and everything in it.
+///
+/// Walks the bundle and removes each attribute through the system calls,
+/// rather than running `xattr -cr`: the `xattr` first on `PATH` need not be
+/// the system's, and the one Python's `xattr` package installs refuses `-r`.
+/// Symbolic links are cleared themselves and never followed.
+#[cfg(target_os = "macos")]
+fn clear_extended_attributes(app: &Path) -> anyhow::Result<()> {
+    clear_path_attributes(app)?;
+    let metadata = fs::symlink_metadata(app).with_context(|| format!("read {}", app.display()))?;
+    if metadata.is_dir() {
+        for entry in fs::read_dir(app).with_context(|| format!("read {}", app.display()))? {
+            let entry = entry.with_context(|| format!("read {}", app.display()))?;
+            clear_extended_attributes(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clear_extended_attributes(app: &Path) -> anyhow::Result<()> {
+    bail!(
+        "cannot clear the extended attributes of {}: a Mac App Store package is made on macOS",
+        app.display()
+    );
+}
+
+/// Removes the extended attributes of `path` itself.
+#[cfg(target_os = "macos")]
+fn clear_path_attributes(path: &Path) -> anyhow::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt as _};
+
+    let error = |action: &str| {
+        anyhow::anyhow!(
+            "cannot {action} the extended attributes of {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        )
+    };
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .with_context(|| format!("{} has a NUL byte", path.display()))?;
+    let options = libc::XATTR_NOFOLLOW;
+    // SAFETY: `c_path` is a NUL-terminated path; a null buffer asks for the
+    // size of the names.
+    let size = unsafe { libc::listxattr(c_path.as_ptr(), std::ptr::null_mut(), 0, options) };
+    if size < 0 {
+        return Err(error("list"));
+    }
+    if size == 0 {
+        return Ok(());
+    }
+    let mut names = vec![0u8; size as usize];
+    // SAFETY: `names` holds `names.len()` bytes.
+    let size = unsafe {
+        libc::listxattr(
+            c_path.as_ptr(),
+            names.as_mut_ptr().cast(),
+            names.len(),
+            options,
+        )
+    };
+    if size < 0 {
+        return Err(error("list"));
+    }
+    names.truncate(size as usize);
+    for name in names
+        .split(|&byte| byte == 0)
+        .filter(|name| !name.is_empty())
+    {
+        let c_name = CString::new(name).expect("split at NUL bytes");
+        // SAFETY: both are NUL-terminated strings.
+        if unsafe { libc::removexattr(c_path.as_ptr(), c_name.as_ptr(), options) } != 0 {
+            let removed = std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOATTR);
+            if !removed {
+                return Err(error("remove"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What the command line of a Mac App Store package (`--format pkg`) needs:
+/// the signing identities and the profile. Checked first, so a long build
+/// does not end in an error the command line could have reported.
+fn check_mac_app_store_options(options: &PackageOptions<'_>) -> anyhow::Result<()> {
+    if options.sign.is_none_or(|sign| sign == "-") {
+        bail!(
+            "--format pkg signs the app for the Mac App Store: add --sign \"Apple Distribution: …\""
+        );
+    }
+    if options.profiles.is_empty() {
+        bail!(
+            "--format pkg embeds the app's Mac App Store provisioning profile: add --profile <file.provisionprofile>"
+        );
+    }
+    if options.installer_sign.is_none() {
+        bail!(
+            "--format pkg signs the installer package: add --installer-sign \"3rd Party Mac Developer Installer: …\""
+        );
+    }
+    if options.run {
+        bail!("--run launches the packaged directory: drop --format pkg");
+    }
+    Ok(())
+}
+
+/// What the app of a Mac App Store package needs: what the store takes
+/// ([`mac_app_store_app`]), an icon and no app extensions yet. Checked
+/// before the build, once the app's crates have added what they declare.
+fn check_mac_app_store_app(options: &PackageOptions<'_>) -> anyhow::Result<()> {
+    mac_app_store_app(&options.config)?;
+    let macos = &options.config.macos;
+    if options.config.icon(PackageTarget::Macos).is_none() {
+        bail!(
+            "the Mac App Store needs the app's icon: set nsh.json icon or pass --icon <square PNG, 1024×1024>"
+        );
+    }
+    if !macos.extensions.is_empty() {
+        bail!(
+            "--format pkg does not sign macos.extensions with their own provisioning profiles yet: package the app without them"
+        );
+    }
+    Ok(())
+}
+
+/// Whether the Mac App Store takes the app `config` describes: sandboxed
+/// and with a category, which its crates may declare as well
+/// (`[package.metadata.nsh.macos]`, merged into `config` when packaging).
+pub(crate) fn mac_app_store_app(config: &AppConfig) -> anyhow::Result<()> {
+    let macos = &config.macos;
+    if macos.entitlements.get("com.apple.security.app-sandbox")
+        != Some(&serde_json::Value::Bool(true))
+    {
+        bail!(
+            "the Mac App Store only takes sandboxed apps: set \"com.apple.security.app-sandbox\": true in nsh.json macos.entitlements"
+        );
+    }
+    if !macos.info_plist.contains_key("LSApplicationCategoryType") {
+        bail!(
+            "the Mac App Store needs the app's category: set nsh.json macos.infoPlist.LSApplicationCategoryType (e.g. \"public.app-category.productivity\")"
+        );
+    }
+    Ok(())
+}
+
+/// The arguments of `productbuild` making Mac App Store package `pkg` of
+/// `app`, installed in `/Applications` and signed with `installer`.
+fn productbuild_args(app: &Path, installer: &str, pkg: &Path) -> Vec<OsString> {
+    vec![
+        "--component".into(),
+        app.as_os_str().to_os_string(),
+        "/Applications".into(),
+        "--sign".into(),
+        installer.into(),
+        pkg.as_os_str().to_os_string(),
+    ]
+}
+
+/// Builds Mac App Store package `pkg` of the signed `app`.
+fn productbuild(app: &Path, installer: &str, pkg: &Path) -> anyhow::Result<()> {
+    if pkg.exists() {
+        fs::remove_file(pkg)?;
+    }
+    let output = Command::new("productbuild")
+        .args(productbuild_args(app, installer, pkg))
+        .output()
+        .context("run productbuild")?;
+    if !output.status.success() {
+        bail!(
+            "productbuild failed for {}: {}",
+            app.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 /// A macOS release runner a package is made of.
 struct MacRunner {
     path: PathBuf,
@@ -2407,9 +2970,9 @@ struct MacRunner {
     fat: bool,
 }
 
-/// The macOS release runners of a package for `arch` (`None`: this Mac's):
-/// one per architecture, each built for its Rust target (this Mac's own
-/// with no `--target`).
+/// The macOS release runners of a package for `arch` (`None`: the runner
+/// as Cargo builds it with no `--target`, or as it comes prebuilt): one per
+/// architecture, each built for its Rust target ([`runtime::build_target`]).
 fn macos_runners(arch: Option<Arch>) -> anyhow::Result<Vec<MacRunner>> {
     let Some(arch) = arch else {
         let path = runtime::file(Platform::MacOs, true)?;
@@ -2421,18 +2984,19 @@ fn macos_runners(arch: Option<Arch>) -> anyhow::Result<Vec<MacRunner>> {
     };
     let mut runners = Vec::new();
     for &triple in arch.macos_triples() {
-        let path = runtime::file_for(Platform::MacOs, true, macos_build_triple(triple))?;
+        let runtime::RuntimeFile { path, built } =
+            runtime::locate(Platform::MacOs, true, Some(triple))?;
         let wanted = lipo_arch(triple);
-        // A prebuilt runner (an installed nsh's, `NSH_RUNTIME`) is built
-        // for the processor of the machine that built it.
         let archs = lipo_archs(&path)?;
         if !archs.iter().any(|arch| arch == wanted) {
-            bail!(
-                "the macOS release runner {} is built for {}, not {wanted}: an installed nsh has the runner of its own processor, \
-                 so package for {wanted} with the nsh of that processor, or with a nsh checkout, which builds the runner for any",
-                path.display(),
-                archs.join(" and ")
-            );
+            let source = if built {
+                RunnerSource::Built
+            } else if std::env::var_os("NSH_RUNTIME").is_some() {
+                RunnerSource::NshRuntime
+            } else {
+                RunnerSource::Installed
+            };
+            bail!("{}", wrong_runner_arch(&path, source, &archs, triple));
         }
         runners.push(MacRunner {
             path,
@@ -2443,9 +3007,103 @@ fn macos_runners(arch: Option<Arch>) -> anyhow::Result<Vec<MacRunner>> {
     Ok(runners)
 }
 
+/// Links the app's own runner when `runners` is one prebuilt runner with a
+/// link kit (macOS arm64, [`crate::runner_link`]): only the parts the app
+/// imports, in place of the prebuilt runner, which has them all. Returns
+/// the linked runner, to remove once it is installed; a failure keeps the
+/// prebuilt one, with a warning.
+fn link_macos_runner(
+    options: &PackageOptions<'_>,
+    config: &AppConfig,
+    built: &crate::build::Built,
+    runners: &mut [MacRunner],
+) -> Option<PathBuf> {
+    use crate::runner_link::Os;
+    let [runner] = runners else { return None };
+    if runner.fat || crate::rust_app::current().is_some() {
+        return None;
+    }
+    let uses = built.native_use.as_ref()?;
+    let kit = crate::runner_link::kit_for(&runner.path)?;
+    let mut gates =
+        crate::native_features::part_gates(Some(uses), &config.features, Default::default());
+    // The official nshm the app has, when the runner has them as parts
+    // (`runtime_nshm`); none otherwise.
+    gates.extend(crate::runtime_nshm::runner_gates());
+    if let Err(e) = crate::runner_link::ensure_linker(Os::Macos, &kit) {
+        ui::warn(format!("could not add the runner's linker: {e:#}"));
+    }
+    if let Err(e) = fs::create_dir_all(options.out) {
+        ui::warn(format!("kept the prebuilt runner: {e}"));
+        return None;
+    }
+    let linked = options.out.join("nsh-macos-app.linked");
+    let step = ui::Step::start("linking the runner with the parts the app imports");
+    match crate::runner_link::link(Os::Macos, &kit, &gates, &linked) {
+        Ok(left_out) => {
+            step.done(format!(
+                "linked the runner without {} parts",
+                left_out.len()
+            ));
+            ui::debug(format!("left out: {}", left_out.join(", ")));
+            runner.path = linked.clone();
+            Some(linked)
+        }
+        Err(e) => {
+            step.done("kept the prebuilt runner");
+            ui::warn(format!(
+                "the app's own runner did not link, so it has the prebuilt one, with every part: {e:#}"
+            ));
+            let _ = fs::remove_file(&linked);
+            None
+        }
+    }
+}
+
+/// Where a macOS release runner comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunnerSource {
+    /// Built by Cargo for this package (an app's crates, a checkout).
+    Built,
+    /// An installed nsh's prebuilt runner.
+    Installed,
+    /// The prebuilt runner of the runtime `NSH_RUNTIME` names.
+    NshRuntime,
+}
+
+/// Why the macOS release runner at `path`, from `source`, which holds
+/// `archs`, cannot be the one for `triple`. A prebuilt runner is built for
+/// the processor of the machine that built it.
+fn wrong_runner_arch(path: &Path, source: RunnerSource, archs: &[String], triple: &str) -> String {
+    let wanted = lipo_arch(triple);
+    let held = archs.join(" and ");
+    let path = path.display();
+    match source {
+        // Cargo was told the target, or it was the toolchain's host.
+        RunnerSource::Built => format!(
+            "the macOS release runner {path} came out built for {held}, not {wanted}, though Cargo built it for {triple}: \
+             a Cargo configuration (`build.target`, a wrapper) or a `RUSTC` other than Cargo's builds it for another target"
+        ),
+        RunnerSource::Installed => format!(
+            "the prebuilt macOS release runner {path} is built for {held}, not {wanted}: an installed nsh has the runner of its \
+             own processor, so package for {wanted} with the nsh of that processor, or where nsh can build the runner with \
+             Cargo (rustup.rs), which builds it for any"
+        ),
+        RunnerSource::NshRuntime => format!(
+            "the macOS release runner {path} of NSH_RUNTIME is built for {held}, not {wanted}: set NSH_RUNTIME to a runtime \
+             built for {wanted}, or unset it where Cargo is, with which nsh builds the runner for any"
+        ),
+    }
+}
+
 /// The architectures of the executable `path` (`lipo -archs`): `arm64`,
 /// `x86_64`.
 fn lipo_archs(path: &Path) -> anyhow::Result<Vec<String>> {
+    // Read from the file's header: packaging a TSX app needs no Xcode
+    // (`lipo` is one of its tools); `lipo` for a header this doesn't know.
+    if let Some(archs) = fs::read(path).ok().and_then(|bytes| macho_archs(&bytes)) {
+        return Ok(archs);
+    }
     let output = Command::new("lipo")
         .arg("-archs")
         .arg(path)
@@ -2462,6 +3120,37 @@ fn lipo_archs(path: &Path) -> anyhow::Result<Vec<String>> {
         .split_whitespace()
         .map(str::to_owned)
         .collect())
+}
+
+/// The architectures of a Mach-O file, as `lipo -archs` names them: those
+/// of a universal file's slices, or the one of a thin 64-bit file. `None`
+/// for any other file, or an architecture this doesn't name.
+fn macho_archs(bytes: &[u8]) -> Option<Vec<String>> {
+    let be = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let le = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let name = |cpu: u32, sub: u32| match (cpu, sub & 0xff) {
+        (0x0100_000c, 2) => Some("arm64e"),
+        (0x0100_000c, _) => Some("arm64"),
+        (0x0100_0007, _) => Some("x86_64"),
+        _ => None,
+    };
+    match be(0)? {
+        // A universal file: its slices' headers, 20 bytes each (32 in the
+        // 64-bit form), after the magic and their count.
+        magic @ (0xcafe_babe | 0xcafe_babf) => {
+            let size = if magic == 0xcafe_babf { 32 } else { 20 };
+            let count = be(4)? as usize;
+            (0..count)
+                .map(|i| {
+                    let at = 8 + i * size;
+                    name(be(at)?, be(at + 4)?).map(str::to_owned)
+                })
+                .collect()
+        }
+        // A thin 64-bit file, little-endian.
+        0xcffa_edfe => Some(vec![name(le(4)?, le(8)?)?.to_owned()]),
+        _ => None,
+    }
 }
 
 /// Runs `lipo` with `args`.
@@ -3177,6 +3866,33 @@ fn make_ipa(app: &Path, ipa: &Path) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// `nsh run --window-size` opens the window at its size, not at
+    /// `nsh.json` `window.defaultSize`, which the host would otherwise
+    /// resize the window to once the app loads (#3670).
+    #[test]
+    fn the_window_size_argument_replaces_default_size() {
+        let window = serde_json::json!({
+            "defaultSize": { "width": 1280, "height": 820 },
+            "title": "Sizes",
+        });
+        let sized = super::sized_window(window.clone(), Some((420.0, 760.0)));
+        assert_eq!(
+            sized,
+            serde_json::json!({
+                "defaultSize": { "width": 420.0, "height": 760.0 },
+                "title": "Sizes",
+            })
+        );
+        // Without the argument, or without a `defaultSize` to give way, the
+        // window is as `nsh.json` says.
+        assert_eq!(super::sized_window(window.clone(), None), window);
+        let plain = serde_json::json!({ "title": "Sizes" });
+        assert_eq!(
+            super::sized_window(plain.clone(), Some((420.0, 760.0))),
+            plain
+        );
+    }
+
     use super::*;
 
     /// `watch.ignore` reads as the watcher's skip list; without it there
@@ -3346,21 +4062,60 @@ mod tests {
             Arch::Universal.macos_triples(),
             ["aarch64-apple-darwin", "x86_64-apple-darwin"]
         );
-        let (here, other) = if cfg!(target_arch = "aarch64") {
-            ("aarch64-apple-darwin", "x86_64-apple-darwin")
-        } else {
-            ("x86_64-apple-darwin", "aarch64-apple-darwin")
-        };
-        assert_eq!(macos_build_triple(here), None);
-        assert_eq!(macos_build_triple(other), Some(other));
         assert_eq!(lipo_arch("aarch64-apple-darwin"), "arm64");
         assert_eq!(lipo_arch("x86_64-apple-darwin"), "x86_64");
-        assert_eq!(macos_update_platforms(None), [nsh_updater::platform()]);
-        assert_eq!(macos_update_platforms(Some(Arch::X86_64)), ["macos-x86_64"]);
+        let archs = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            macos_update_platforms(Some(Arch::Universal)),
+            macos_update_platforms(&archs(&["arm64"])),
+            ["macos-aarch64"]
+        );
+        assert_eq!(
+            macos_update_platforms(&archs(&["x86_64"])),
+            ["macos-x86_64"]
+        );
+        assert_eq!(
+            macos_update_platforms(&archs(&["x86_64", "arm64"])),
             ["macos-aarch64", "macos-x86_64"]
         );
+    }
+
+    /// A package with no `--arch` is for the processor of the Rust
+    /// toolchain, not of this nsh: an Intel nsh under Rosetta with an Apple
+    /// silicon toolchain builds and names an Apple silicon package.
+    #[test]
+    fn the_default_arch_is_the_toolchains() {
+        assert_eq!(Arch::of_host(Some("aarch64-apple-darwin")), Arch::Arm64);
+        assert_eq!(Arch::of_host(Some("x86_64-apple-darwin")), Arch::X86_64);
+        let own = if cfg!(target_arch = "aarch64") {
+            Arch::Arm64
+        } else {
+            Arch::X86_64
+        };
+        assert_eq!(Arch::of_host(None), own);
+    }
+
+    /// The error of a runner for the wrong processor says where it came
+    /// from: a runner Cargo built is not an installed nsh's.
+    #[test]
+    fn a_runner_for_another_processor_says_where_it_came_from() {
+        let path = Path::new("/tmp/nsh-macos-app");
+        let archs = ["arm64".to_owned()];
+        let built = wrong_runner_arch(path, RunnerSource::Built, &archs, MACOS_X86_64);
+        assert!(built.contains("built for arm64, not x86_64"), "{built}");
+        assert!(
+            built.contains("Cargo built it for x86_64-apple-darwin"),
+            "{built}"
+        );
+        assert!(!built.contains("installed"), "{built}");
+        let installed = wrong_runner_arch(path, RunnerSource::Installed, &archs, MACOS_X86_64);
+        assert!(
+            installed.starts_with("the prebuilt macOS release runner"),
+            "{installed}"
+        );
+        assert!(installed.contains("an installed nsh"), "{installed}");
+        let env = wrong_runner_arch(path, RunnerSource::NshRuntime, &archs, MACOS_X86_64);
+        assert!(env.contains("NSH_RUNTIME"), "{env}");
+        assert!(!env.contains("installed"), "{env}");
     }
 
     #[test]
@@ -3377,8 +4132,10 @@ mod tests {
                 target,
                 out: Path::new(".nsh/out"),
                 config: AppConfig::default(),
+                id: None,
                 sign: None,
                 profiles: &[],
+                installer_sign: None,
                 keystore: None,
                 abis: &[],
                 format: crate::android::Format::Apk,
@@ -3386,6 +4143,7 @@ mod tests {
                 run: false,
                 device: None,
                 asset_url: None,
+                shared_runtime: false,
                 development: false,
             })
             .unwrap_err();
@@ -3395,6 +4153,105 @@ mod tests {
                 "{target:?}"
             );
         }
+    }
+
+    /// A Mac App Store package (`--format pkg`) refuses what the store or
+    /// the signing would refuse, before anything is built.
+    #[test]
+    fn mac_app_store_packages_check_their_options_first() {
+        let profile = [PathBuf::from("Silkboard.provisionprofile")];
+        let store_config = || AppConfig {
+            macos: serde_json::from_value(serde_json::json!({
+                "entitlements": { "com.apple.security.app-sandbox": true },
+                "infoPlist": { "LSApplicationCategoryType": "public.app-category.productivity" }
+            }))
+            .unwrap(),
+            icon: Some(AppIcon::All(PathBuf::from("icon.png"))),
+            ..AppConfig::default()
+        };
+        let options = |config, sign, profiles, installer_sign| PackageOptions {
+            entry: Path::new("App.tsx"),
+            target: PackageTarget::Macos,
+            out: Path::new(".nsh/out"),
+            config,
+            id: None,
+            sign,
+            profiles,
+            installer_sign,
+            keystore: None,
+            abis: &[],
+            format: crate::android::Format::Pkg,
+            arch: None,
+            run: false,
+            device: None,
+            asset_url: None,
+            shared_runtime: false,
+            development: false,
+        };
+        let error = |options| package(options).unwrap_err().to_string();
+        let dist = Some("Apple Distribution: Acme (TEAMID)");
+        let installer = Some("3rd Party Mac Developer Installer: Acme (TEAMID)");
+        assert!(error(options(store_config(), None, &profile, installer)).contains("add --sign"));
+        assert!(error(options(store_config(), dist, &[], installer)).contains("add --profile"));
+        assert!(
+            error(options(store_config(), dist, &profile, None)).contains("add --installer-sign")
+        );
+        assert!(
+            error(options(store_config(), Some("-"), &profile, installer)).contains("add --sign")
+        );
+        // What the app needs is checked once its crates have added theirs.
+        let app_error = |options: PackageOptions<'_>| {
+            check_mac_app_store_app(&options).unwrap_err().to_string()
+        };
+        assert!(
+            app_error(options(AppConfig::default(), dist, &profile, installer))
+                .contains("only takes sandboxed apps")
+        );
+        let mut uncategorized = store_config();
+        uncategorized.macos.info_plist.clear();
+        assert!(
+            app_error(options(uncategorized, dist, &profile, installer))
+                .contains("LSApplicationCategoryType")
+        );
+        let mut iconless = store_config();
+        iconless.icon = None;
+        assert!(
+            app_error(options(iconless, dist, &profile, installer))
+                .contains("needs the app's icon")
+        );
+        check_mac_app_store_app(&options(store_config(), dist, &profile, installer)).unwrap();
+        let mut linux = options(store_config(), None, &[], installer);
+        linux.target = PackageTarget::Linux;
+        assert_eq!(error(linux), "--format pkg only applies to --target macos");
+        let mut app = options(store_config(), dist, &[], installer);
+        app.format = crate::android::Format::Apk;
+        assert_eq!(
+            error(app),
+            "--installer-sign signs a Mac App Store package: add --target macos --format pkg"
+        );
+    }
+
+    #[test]
+    fn productbuild_installs_the_app_in_applications() {
+        let args: Vec<String> = productbuild_args(
+            Path::new("/tmp/Silkboard.app"),
+            "3rd Party Mac Developer Installer: Acme (TEAMID)",
+            Path::new("/tmp/Silkboard.pkg"),
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert_eq!(
+            args,
+            [
+                "--component",
+                "/tmp/Silkboard.app",
+                "/Applications",
+                "--sign",
+                "3rd Party Mac Developer Installer: Acme (TEAMID)",
+                "/tmp/Silkboard.pkg"
+            ]
+        );
     }
 
     /// `--device` names where `--run` installs the app: a simulator or an
@@ -3407,8 +4264,10 @@ mod tests {
             target,
             out: Path::new(".nsh/out"),
             config: AppConfig::default(),
+            id: None,
             sign: None,
             profiles: &[],
+            installer_sign: None,
             keystore: None,
             abis: &[],
             format: crate::android::Format::Apk,
@@ -3416,6 +4275,7 @@ mod tests {
             run,
             device: Some("emulator-5554"),
             asset_url: None,
+            shared_runtime: false,
             development: false,
         };
         for target in [
@@ -3481,6 +4341,19 @@ mod tests {
         let thin = dir.join("Thin");
         install_macos_runner(&[runner(&universal, "x86_64")], &thin).unwrap();
         assert_eq!(lipo_archs(&thin).unwrap(), ["x86_64"]);
+        // The header says what `lipo` does.
+        for file in [&universal, &thin] {
+            let lipo = Command::new("lipo")
+                .arg("-archs")
+                .arg(file)
+                .output()
+                .unwrap();
+            let lipo: Vec<String> = String::from_utf8_lossy(&lipo.stdout)
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(macho_archs(&fs::read(file).unwrap()), Some(lipo));
+        }
         // The part taken out is not left beside the executable.
         assert!(!dir.join("Thin.x86_64").exists());
         fs::remove_dir_all(&dir).unwrap();
@@ -3527,6 +4400,91 @@ mod tests {
             36
         );
         assert!(target(serde_json::json!({ "android": { "targetSdk": 21 } })).is_err());
+    }
+
+    #[test]
+    fn only_android_derives_an_application_id_and_the_flag_wins() {
+        let id = Some("com.my-app.1x");
+        for target in <PackageTarget as clap::ValueEnum>::value_variants() {
+            let expected = if *target == PackageTarget::Android {
+                "com.my_app.a1x"
+            } else {
+                "com.my-app.1x"
+            };
+            assert_eq!(
+                configured_id(id, target.asset_target(), None)
+                    .unwrap()
+                    .as_deref(),
+                Some(expected)
+            );
+            assert_eq!(
+                configured_id(id, target.asset_target(), Some("com.acme.Flag_2"))
+                    .unwrap()
+                    .as_deref(),
+                Some("com.acme.Flag_2"),
+            );
+        }
+    }
+
+    #[test]
+    fn android_ids_map_hyphens_and_prefix_every_digit_leading_segment() {
+        let target = PackageTarget::Android.asset_target();
+        for (id, expected) in [
+            (
+                "io.github.duskriver.nsh-music",
+                "io.github.duskriver.nsh_music",
+            ),
+            ("1x.my-app.20-beta.3", "a1x.my_app.a20_beta.a3"),
+            ("com.acme.App_2", "com.acme.App_2"),
+        ] {
+            assert_eq!(
+                configured_id(Some(id), target, None).unwrap().as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(configured_id(None, target, None).unwrap(), None);
+    }
+
+    #[test]
+    fn invalid_android_ids_are_rejected_with_their_source() {
+        let target = PackageTarget::Android.asset_target();
+        for (id, derived) in [
+            ("", ""),
+            ("app", "app"),
+            (".app", ".app"),
+            ("com.", "com."),
+            ("com..app", "com..app"),
+            ("com._app", "com._app"),
+            ("com.-app", "com._app"),
+            ("com.é", "com.é"),
+            ("com.app ", "com.app "),
+            ("com.app\n", "com.app\n"),
+            ("com.app/other", "com.app/other"),
+        ] {
+            let error = configured_id(Some(id), target, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("nsh.json id {id:?}")), "{error}");
+            assert!(
+                error.contains(&format!(
+                    "{derived:?} is not a valid Android application ID"
+                )),
+                "{error}"
+            );
+            assert_eq!(
+                configured_id(Some(id), target, Some("com.acme.flag"))
+                    .unwrap()
+                    .as_deref(),
+                Some("com.acme.flag"),
+            );
+        }
+        let error = configured_id(Some("com.acme.app"), target, Some("com.my-app.1x"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("--id: \"com.my-app.1x\" is not a valid Android application ID"),
+            "{error}"
+        );
     }
 
     /// `ios.privacyManifest` is read with the rest of `nsh.json`; what is
@@ -3618,6 +4576,27 @@ mod tests {
         ));
         assert!(cleartext(
             serde_json::json!({ "android": { "usesCleartextTraffic": true } })
+        ));
+    }
+
+    #[test]
+    fn android_backup_is_allowed_unless_turned_off() {
+        let backup = |json: serde_json::Value| {
+            serde_json::from_value::<AppConfig>(json)
+                .unwrap()
+                .android
+                .allow_backup()
+        };
+        assert!(backup(serde_json::json!({})));
+        assert!(AppConfig::default().android.allow_backup());
+        assert!(backup(
+            serde_json::json!({ "android": { "targetSdk": 36 } })
+        ));
+        assert!(backup(
+            serde_json::json!({ "android": { "allowBackup": true } })
+        ));
+        assert!(!backup(
+            serde_json::json!({ "android": { "allowBackup": false } })
         ));
     }
 
@@ -4807,6 +5786,83 @@ mod tests {
         assert!(web_host_module(Path::new("App.tsx"), Path::new("Cargo.toml")).is_ok());
     }
 
+    /// A Mac App Store app keeps no extended attribute anywhere in its
+    /// bundle, without the `xattr` tool, and without following links out
+    /// of it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clears_extended_attributes_through_the_bundle() {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt as _};
+
+        let c = |path: &Path| CString::new(path.as_os_str().as_bytes()).unwrap();
+        let set = |path: &Path, name: &str| {
+            let (path, name) = (c(path), CString::new(name).unwrap());
+            let value = b"0081;00000000;Safari;";
+            let status = unsafe {
+                libc::setxattr(
+                    path.as_ptr(),
+                    name.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                    libc::XATTR_NOFOLLOW,
+                )
+            };
+            assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
+        };
+        // The names `path` keeps, but `com.apple.provenance`: macOS keeps
+        // that one on every file a sandboxed process writes, `xattr -c` too,
+        // and App Store Connect does not refuse it.
+        let kept = |path: &Path| {
+            let path = c(path);
+            let mut names = vec![0u8; 4096];
+            let size = unsafe {
+                libc::listxattr(
+                    path.as_ptr(),
+                    names.as_mut_ptr().cast(),
+                    names.len(),
+                    libc::XATTR_NOFOLLOW,
+                )
+            };
+            assert!(size >= 0, "{}", std::io::Error::last_os_error());
+            names.truncate(size as usize);
+            names
+                .split(|&byte| byte == 0)
+                .filter(|name| !name.is_empty() && *name != b"com.apple.provenance")
+                .map(|name| String::from_utf8_lossy(name).into_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let dir = std::env::temp_dir().join(format!("nsh-xattr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join("Sample.app");
+        let resources = app.join("Contents/Resources/nested");
+        fs::create_dir_all(&resources).unwrap();
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, "kept").unwrap();
+        let profile = app.join("Contents/embedded.provisionprofile");
+        fs::write(&profile, "profile").unwrap();
+        let asset = resources.join("asset.png");
+        fs::write(&asset, "asset").unwrap();
+        let link = app.join("Contents/Resources/outside");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        set(&outside, "com.apple.quarantine");
+        for path in [&app, &resources, &profile, &asset] {
+            set(path, "com.apple.quarantine");
+            set(path, "org.nsh.test");
+        }
+        set(&link, "org.nsh.test");
+
+        super::clear_extended_attributes(&app).unwrap();
+        for path in [&app, &resources, &profile, &asset, &link] {
+            assert_eq!(kept(path), Vec::<String>::new(), "{}", path.display());
+        }
+        // The link was cleared, not the file it points to.
+        assert_eq!(kept(&outside), ["com.apple.quarantine"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// App icons are drawn at 1024 pixels, which `sips` alone cannot
     /// convert.
     #[cfg(target_os = "macos")]
@@ -4820,6 +5876,27 @@ mod tests {
         assert!(fs::metadata(&icns).unwrap().len() > 0);
         assert!(!dir.join("AppIcon.iconset").exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tui_packages_for_this_machine() {
+        use clap::ValueEnum as _;
+
+        use super::PackageTarget;
+        assert_eq!(
+            PackageTarget::from_str("tui", false).unwrap(),
+            PackageTarget::Tui
+        );
+        assert_eq!(
+            PackageTarget::Tui.asset_target(),
+            Some(crate::run::Target::native().os())
+        );
+        let mut config = super::AppConfig::default();
+        config.tui.points_per_cell = Some("10x20".into());
+        let info = super::tui_app_json(&config, "Yoke", "com.example.yoke", "1.2.0");
+        assert_eq!(info["id"], "com.example.yoke");
+        assert_eq!(info["version"], "1.2.0");
+        assert_eq!(info["tui"]["pointsPerCell"], "10x20");
     }
 
     #[test]
@@ -4962,7 +6039,7 @@ mod tests {
         );
         assert_eq!(
             read(PackageTarget::Macos, None),
-            Some((&[host_macos_triple()][..], Platform::Macos))
+            Some((Arch::native().macos_triples(), Platform::Macos))
         );
         assert_eq!(
             read(PackageTarget::Ios, None),
@@ -5005,7 +6082,7 @@ mod tests {
         assert_eq!(
             PackageTarget::Macos.module_meta_triples(None),
             Some((
-                &[host_macos_triple()][..],
+                Arch::native().macos_triples(),
                 crate::module_meta::Platform::Macos
             ))
         );

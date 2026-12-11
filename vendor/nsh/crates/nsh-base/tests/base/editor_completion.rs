@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use nsh_base::editor::{
     Editor, EditorApi, EditorCommand, EditorCompletionAcceptEvent, EditorCompletionItem,
-    EditorCompletionKind, EditorCompletionRequest, EditorCompletionTrigger, EditorEdit,
-    EditorInlineCompletionRequest, EditorPosition, EditorRange, editor,
+    EditorCompletionKind, EditorCompletionRequest, EditorCompletionTrigger, EditorDecoration,
+    EditorEdit, EditorInlineCompletionRequest, EditorPosition, EditorRange, EditorSelection,
+    EditorToken, editor,
 };
 use nsh_core::{
     PayloadValue, Size,
@@ -28,6 +29,13 @@ struct HarnessProps {
     answer: bool,
     /// The inline completion answering every inline request.
     inline: Option<String>,
+    /// Columns of the first line the app colors as a keyword (a
+    /// decoration's token), from and to.
+    keyword: Vec<u32>,
+    /// The editor's placeholder.
+    placeholder: Option<String>,
+    /// What the app suggests (default [`items`]).
+    items: Option<Vec<EditorCompletionItem>>,
 }
 
 fn props(text: &str) -> HarnessProps {
@@ -35,7 +43,32 @@ fn props(text: &str) -> HarnessProps {
         text: text.into(),
         answer: true,
         inline: None,
+        keyword: Vec::new(),
+        placeholder: None,
+        items: None,
     }
+}
+
+/// A snippet item: its label, and the LSP snippet accepting it inserts.
+fn snippet(label: &str, insert: &str) -> EditorCompletionItem {
+    let mut item = EditorCompletionItem::new(label.to_owned());
+    item.kind = Some(EditorCompletionKind::Snippet);
+    item.insert_text = Some(insert.to_owned().into());
+    item
+}
+
+/// The selections as `line:column`, one `anchor-head` when it is not a
+/// caret, as [`crate::editor`] writes them.
+fn selections_text(selections: &[EditorSelection]) -> String {
+    let at = |p: EditorPosition| format!("{}:{}", p.line, p.column);
+    selections
+        .iter()
+        .map(|s| match s.anchor == s.head {
+            true => at(s.head),
+            false => format!("{}-{}", at(s.anchor), at(s.head)),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// What the app suggests: four words, the first with a kind, a detail and
@@ -65,6 +98,8 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let last_id = signal(0u32);
     let accepted = signal(String::from("-"));
     let inline = signal(String::from("-"));
+    let selected = signal(String::from("0:0"));
+    let suggested = props.items.clone();
     let ed = component_ref::<Editor>();
     let api = move |f: &dyn Fn(&EditorApi)| {
         if let Some(api) = ed.api::<EditorApi>() {
@@ -78,14 +113,32 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             .test_id(id)
             .w(px(20.0))
             .h(px(20.0))
+            .focusable(false)
             .on_press(move || api(&*f))
     };
     let el = editor()
+        .placeholder(props.placeholder.clone().map(SharedString::from))
         .default_value(props.text.clone())
+        .decorations(
+            props
+                .keyword
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[from, to]| {
+                    let mut keyword = EditorDecoration::default();
+                    keyword.range =
+                        EditorRange::new(EditorPosition::new(0, from), EditorPosition::new(0, to));
+                    keyword.token = Some(EditorToken::Keyword);
+                    keyword
+                })
+                .collect::<Vec<_>>(),
+        )
         .completion(true)
         .completion_trigger_characters(vec![SharedString::from(".")])
         .inline_completion_delay(50.0)
         .on_change(move |text: &SharedString| value.set(text.to_string()))
+        .on_selection_change(move |all: &Vec<EditorSelection>| selected.set(selections_text(all)))
         .on_completion_request(move |e: &EditorCompletionRequest| {
             requests.update(|n| *n += 1);
             last_id.set(e.id);
@@ -100,7 +153,8 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             ));
             if answer {
                 let id = e.id;
-                api(&move |a| a.present_completions(id, items(), None));
+                let all = suggested.clone().unwrap_or_else(items);
+                api(&move |a| a.present_completions(id, all.clone(), None));
             }
         })
         .on_completion_accept(move |e: &EditorCompletionAcceptEvent| {
@@ -121,6 +175,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(text(move || format!("Requests {}", requests.get())))
         .child(text(move || format!("Request {}", last.get())))
         .child(text(move || format!("Accepted {}", accepted.get())))
+        .child(text(move || format!("Selected {}", selected.get())))
         .child(text(move || format!("Inline {}", inline.get())))
         .child(
             view()
@@ -180,8 +235,25 @@ fn value(text: &str) -> String {
     format!("Value {text:?}")
 }
 
+/// How many texts on screen read `row` whole (a row of the editor).
+fn rows(app: &Headless, row: &str) -> usize {
+    app.screen()
+        .texts()
+        .iter()
+        .filter(|t| t.trim() == row)
+        .count()
+}
+
 fn typed(app: &mut Headless, text: &str) {
     app.type_text("id:editor", text).unwrap();
+}
+
+/// Focuses the editor with the caret at the end of the first line, then
+/// types `text` there.
+fn typed_at_end(app: &mut Headless, text: &str) {
+    typed(app, "");
+    app.press_key("end").unwrap();
+    typed(app, text);
 }
 
 /// An input method's composition in the editor's sink: started or changed
@@ -228,7 +300,8 @@ fn composing_changes_nothing_and_asks_nothing_until_it_commits() {
     // is composed.
     compose(&mut app, true, "da");
     sink_text(&mut app, "da");
-    see(&mut app, "da");
+    // The composition shows in its row.
+    see(&mut app, "x da");
     see(&mut app, &value("x "));
     assert!(app.shows("Requests 0"));
     assert!(app.shows("Inline -"));
@@ -236,7 +309,8 @@ fn composing_changes_nothing_and_asks_nothing_until_it_commits() {
     sink_text(&mut app, "大");
     compose(&mut app, false, "");
     see(&mut app, &value("x 大"));
-    gone(&mut app, "da");
+    see(&mut app, "x 大");
+    gone(&mut app, "x da");
     app.wait(Duration::from_millis(100)).unwrap();
     assert!(app.shows("Requests 0"));
     assert!(app.shows("Inline -"));
@@ -247,15 +321,44 @@ fn composing_changes_nothing_and_asks_nothing_until_it_commits() {
     see(&mut app, "Requests 1");
 }
 
+/// An input method commits over a selection whose end is not where a
+/// character of the new text starts (two bytes replaced by three): the
+/// composition's place, from the text before the commit, is not read
+/// against the text after it (#4825).
+#[test]
+fn a_composition_committed_over_a_selection_replaces_it() {
+    let mut app = start(props("ab一二三"));
+    typed(&mut app, "");
+    app.press_key("home").unwrap();
+    app.press_key("shift+right").unwrap();
+    app.press_key("shift+right").unwrap();
+    see(&mut app, "Selected 0:0-0:2");
+    compose(&mut app, true, "da");
+    sink_text(&mut app, "da");
+    sink_text(&mut app, "大");
+    compose(&mut app, false, "");
+    see(&mut app, &value("大一二三"));
+    see(&mut app, "大一二三");
+    // Again over a selection ending inside the row, after the commit.
+    app.press_key("shift+right").unwrap();
+    compose(&mut app, true, "xy");
+    sink_text(&mut app, "xy");
+    sink_text(&mut app, "xy");
+    compose(&mut app, false, "");
+    see(&mut app, &value("大xy二三"));
+}
+
 #[test]
 fn a_cancelled_composition_leaves_the_text() {
     let mut app = start(props("x "));
     typed(&mut app, "");
     compose(&mut app, true, "da");
     sink_text(&mut app, "da");
+    see(&mut app, "dax");
     sink_text(&mut app, "");
     compose(&mut app, false, "");
-    gone(&mut app, "da");
+    gone(&mut app, "dax");
+    see(&mut app, "x");
     see(&mut app, &value("x "));
     assert!(app.shows("Requests 0"));
 }
@@ -284,9 +387,93 @@ fn a_composition_inside_a_row_moves_what_follows_aside() {
     typed(&mut app, "");
     app.press_key("right").unwrap();
     compose(&mut app, true, "da");
-    see(&mut app, "da");
-    see(&mut app, "b cd");
+    see(&mut app, "adab cd");
     see(&mut app, &value("ab cd"));
+}
+
+#[test]
+fn a_composition_keeps_the_decorations_of_its_row() {
+    // `cd` is a keyword the app colors; the composition goes in at its
+    // start, outside it.
+    let mut app = start(HarnessProps {
+        keyword: vec![3, 5],
+        ..props("ab cd")
+    });
+    typed(&mut app, "");
+    let color = |app: &Headless, word: &str| {
+        app.screen()
+            .span_style(&format!("id:editor >> text:{word}"))
+            .map(|style| style.color)
+    };
+    let (plain, keyword) = (color(&app, "ab").unwrap(), color(&app, "cd").unwrap());
+    assert_ne!(plain, keyword);
+    for _ in 0..3 {
+        app.press_key("right").unwrap();
+    }
+    compose(&mut app, true, "da");
+    see(&mut app, "ab dacd");
+    // The row shows `cd` once, still colored, after the composition, which
+    // is plain as its commit will be.
+    assert_eq!(rows(&app, "ab dacd"), 1);
+    assert_eq!(rows(&app, "cd"), 0);
+    assert_eq!(color(&app, "cd"), Ok(keyword));
+    assert_eq!(color(&app, "da"), Ok(plain));
+    let underlined = app
+        .screen()
+        .span_style("id:editor >> text:da")
+        .map(|style| style.decoration.underline);
+    assert_eq!(underlined, Ok(true));
+    see(&mut app, &value("ab cd"));
+    // Cancelled: the row is as it was.
+    sink_text(&mut app, "da");
+    sink_text(&mut app, "");
+    compose(&mut app, false, "");
+    see(&mut app, "ab cd");
+    assert_eq!(rows(&app, "ab cd"), 1);
+    assert_eq!(color(&app, "cd"), Ok(keyword));
+    see(&mut app, &value("ab cd"));
+    // Committed: the text shows once, in the text, `cd` still colored.
+    compose(&mut app, true, "da");
+    sink_text(&mut app, "da");
+    sink_text(&mut app, "大");
+    compose(&mut app, false, "");
+    see(&mut app, &value("ab 大cd"));
+    see(&mut app, "ab 大cd");
+    assert_eq!(rows(&app, "ab 大cd"), 1);
+    assert!(!app.shows("ab dacd"));
+    assert_eq!(color(&app, "cd"), Ok(keyword));
+    assert_eq!(color(&app, "大"), Ok(plain));
+}
+
+#[test]
+fn a_composition_follows_the_caret_to_another_line() {
+    let mut app = start(props("ab cd\nef"));
+    typed(&mut app, "");
+    compose(&mut app, true, "da");
+    see(&mut app, "daab cd");
+    // The caret moves down while composing: the composition goes along,
+    // the line it left shows its own text again.
+    app.press_key("down").unwrap();
+    see(&mut app, "daef");
+    assert_eq!(rows(&app, "ab cd"), 1);
+    assert_eq!(rows(&app, "daab cd"), 0);
+    see(&mut app, &value("ab cd\nef"));
+}
+
+#[test]
+fn a_composition_hides_the_placeholder() {
+    let mut app = start(HarnessProps {
+        placeholder: Some("Write something".into()),
+        ..props("")
+    });
+    typed(&mut app, "");
+    see(&mut app, "Write something");
+    compose(&mut app, true, "da");
+    see(&mut app, "da");
+    gone(&mut app, "Write something");
+    // Cancelled, the text is empty again.
+    compose(&mut app, false, "");
+    see(&mut app, "Write something");
 }
 
 #[test]
@@ -417,6 +604,153 @@ fn a_pause_in_typing_asks_for_an_inline_completion_which_tab_inserts() {
     app.press_key("tab").unwrap();
     see(&mut app, &value("println!()"));
     gone(&mut app, "ln!()");
+}
+
+#[test]
+fn a_snippet_completion_expands_and_selects_its_first_placeholder() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg}) {}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    see(&mut app, "fn");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .fn name(arg) {}"));
+    see(&mut app, "Selected 0:6-0:10");
+    // Typing replaces the selected placeholder.
+    typed(&mut app, "value");
+    see(&mut app, &value("x .fn value(arg) {}"));
+    see(&mut app, "Selected 0:11");
+}
+
+#[test]
+fn tab_and_shift_tab_move_between_a_snippets_placeholders() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg}) {}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, "Selected 0:6-0:10");
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:11-0:14");
+    app.press_key("shift+tab").unwrap();
+    see(&mut app, "Selected 0:6-0:10");
+    app.press_key("tab").unwrap();
+    typed(&mut app, "x");
+    see(&mut app, &value("x .fn name(x) {}"));
+}
+
+#[test]
+fn a_snippet_finishes_at_its_final_stop() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg}) { $0 }")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, "Selected 0:6-0:10");
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:11-0:14");
+    // `$0` is the last stop: a caret where the snippet ends.
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:18");
+    // Tab past it ends the walk and stays there.
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:18");
+    typed(&mut app, "z");
+    see(&mut app, &value("x .fn name(arg) { z }"));
+}
+
+#[test]
+fn escape_ends_a_snippet_and_tab_indents_again() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg}) {}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, "Selected 0:6-0:10");
+    app.press_key("escape").unwrap();
+    // The placeholder is still selected, but Tab is the editor's again:
+    // it indents over the selection instead of moving to the next stop.
+    app.press_key("tab").unwrap();
+    see(&mut app, &value("x .fn   (arg) {}"));
+    see(&mut app, "Selected 0:8");
+}
+
+#[test]
+fn an_edit_outside_a_snippets_placeholders_ends_the_walk() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg}) {}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, "Selected 0:6-0:10");
+    app.press_key("ctrl+end").unwrap();
+    typed(&mut app, "!");
+    see(&mut app, &value("x .fn name(arg) {}!"));
+    // Tab indents at the caret now, rather than selecting the next stop.
+    app.press_key("tab").unwrap();
+    see(&mut app, &value("x .fn name(arg) {}! "));
+    see(&mut app, "Selected 0:20");
+}
+
+#[test]
+fn undo_takes_a_snippet_back_in_one_step() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg}) {}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .fn name(arg) {}"));
+    app.press_key("ctrl+z").unwrap();
+    see(&mut app, &value("x ."));
+}
+
+#[test]
+fn a_plain_completion_item_inserts_its_text_as_it_is() {
+    let mut plain = EditorCompletionItem::new("plain");
+    plain.insert_text = Some("text $1 ${2:x}".into());
+    let mut app = start(HarnessProps {
+        items: Some(vec![plain]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .text $1 ${2:x}"));
+}
+
+#[test]
+fn linked_placeholders_are_selected_and_edited_together() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("link", "${1:name} and ${1:name}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, "Selected 0:3-0:7 0:12-0:16");
+    typed(&mut app, "x");
+    see(&mut app, &value("x .x and x"));
+}
+
+#[test]
+fn a_snippet_parses_its_placeholders_choices_variables_and_escapes() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet(
+            "parse",
+            r"a $1 b ${2:two} c ${3} d \$ e ${4|one,two|} f ${VAR:seen} g ${VAR} h ${7:outer ${8:inner}}",
+        )]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(
+        &mut app,
+        &value("x .a  b two c  d $ e one f seen g  h outer inner"),
+    );
 }
 
 #[test]

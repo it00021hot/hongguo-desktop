@@ -32,7 +32,6 @@ mod notifications;
 mod os;
 mod picker;
 mod process;
-mod share;
 mod storage;
 mod updater;
 mod url_scheme;
@@ -41,8 +40,8 @@ mod webview;
 
 pub use fs::grant_user_files;
 pub use updater::{
-    PackageVersion, UpdatePrompt, UpdatePromptOptions, UpdaterHost, UpdaterSink, prompt_for_update,
-    set_update_presenter,
+    PackageVersion, UpdatePrompt, UpdatePromptOptions, UpdaterHost, UpdaterSink, UpdaterTransport,
+    prompt_for_update, set_update_presenter, set_updater_transport, updater_transport,
 };
 
 /// The [`crate::element::Quotas`] kind WebSockets count under: the `websocket`
@@ -51,6 +50,16 @@ pub use updater::{
 pub const WEBSOCKETS: &str = "websocket.connections";
 /// WebSockets open or connecting at once in one VM, of both APIs.
 pub const MAX_WEBSOCKETS: usize = 32;
+
+/// The `fs/promises` runtime module's registry. Included in [`registries`] on
+/// every target unless the `fs-gate` feature leaves it to the web runtime's
+/// `nsh_std_fs` gate.
+#[doc(hidden)]
+pub fn fs_registry() -> Registry {
+    let mut fs = Registry::runtime("fs/promises");
+    fs.module::<fs::Fs>();
+    fs
+}
 
 /// The runtime's Rust modules, one registry per JS module (its
 /// [`Registry::namespace`]: `nsh/android`).
@@ -68,9 +77,6 @@ pub fn registries() -> &'static [Registry] {
             .module::<accessibility::Accessibility>()
             .module::<clipboard::Clipboard>()
             .module::<picker::Picker>()
-            .module::<share::Share>()
-            .class::<audio::Sound>()
-            .class::<audio::AudioPlayer>()
             .module::<notifications::Notifications>()
             .module::<url_scheme::UrlScheme>()
             .module::<webview::WebView>()
@@ -79,12 +85,11 @@ pub fn registries() -> &'static [Registry] {
             .module::<fps::Fps>()
             // The environment's accessors and hooks, made by `nsh-js`.
             .reexport(&["safeArea", "safeAreaInsets", "keyboardFrame"], &[]);
+        #[cfg(not(feature = "audio-gate"))]
+        nsh.class::<audio::Sound>().class::<audio::AudioPlayer>();
         let mut mobile = Registry::runtime("nsh/mobile");
         mobile
             .register::<crate::mobile::TabBar>()
-            .register::<crate::mobile::SegmentedControl>()
-            .register::<crate::mobile::Switch>()
-            .register::<crate::mobile::DateTimePicker>()
             .module::<android::BackHandler>()
             .module::<haptics::Haptics>()
             .module::<app_settings::AppSettings>();
@@ -96,8 +101,6 @@ pub fn registries() -> &'static [Registry] {
             .native_values(&["nextTick"]);
         let mut net = Registry::runtime("net");
         net.module::<net::Net>();
-        let mut fs = Registry::runtime("fs/promises");
-        fs.module::<fs::Fs>();
         let websocket = {
             let mut websocket = Registry::runtime("websocket");
             websocket.module::<websocket::WebSocket>();
@@ -105,10 +108,22 @@ pub fn registries() -> &'static [Registry] {
         };
         let mut updater = Registry::runtime("nsh/updater");
         updater.module::<updater::Updater>();
-        vec![
-            nsh, desktop, mobile, os, net, process, fs, websocket, updater,
-        ]
+        #[allow(unused_mut)]
+        let mut list = vec![nsh, desktop, mobile, os, net, process, websocket, updater];
+        #[cfg(not(feature = "fs-gate"))]
+        list.push(fs_registry());
+        list
     })
+}
+
+/// The `nsh` runtime's `Sound` and `AudioPlayer` classes as their own
+/// registry, installed by the web runtime's `nsh_feature_audio` gate when
+/// `audio-gate` leaves them out of [`registries`].
+#[doc(hidden)]
+pub fn audio_registry() -> Registry {
+    let mut nsh = Registry::runtime("nsh");
+    nsh.class::<audio::Sound>().class::<audio::AudioPlayer>();
+    nsh
 }
 
 #[cfg(test)]
@@ -116,7 +131,8 @@ mod tests {
     /// Every export TS sees has a doc comment (the declarations show it).
     #[test]
     fn every_export_is_documented() {
-        for registry in super::registries() {
+        let audio = super::audio_registry();
+        for registry in super::registries().iter().chain(std::iter::once(&audio)) {
             assert_eq!(
                 registry.undocumented(),
                 Vec::<String>::new(),
@@ -124,5 +140,35 @@ mod tests {
                 registry.namespace()
             );
         }
+        let fs = super::fs_registry();
+        assert_eq!(fs.undocumented(), Vec::<String>::new(), "fs/promises");
+    }
+
+    #[test]
+    fn fs_registry_follows_fs_gate_feature() {
+        let fs = super::fs_registry();
+        assert_eq!(fs.namespace(), Some("fs/promises"));
+        let in_registries = super::registries()
+            .iter()
+            .any(|r| r.namespace() == Some("fs/promises"));
+        assert_eq!(in_registries, !cfg!(feature = "fs-gate"));
+    }
+
+    #[test]
+    fn audio_registry_follows_audio_gate_feature() {
+        let audio = super::audio_registry();
+        assert_eq!(audio.namespace(), Some("nsh"));
+        let audio_classes: Vec<&str> = audio.class_specs().iter().map(|c| c.name).collect();
+        assert!(audio_classes.contains(&"Sound"));
+        assert!(audio_classes.contains(&"AudioPlayer"));
+
+        let nsh = super::registries()
+            .iter()
+            .find(|r| r.namespace() == Some("nsh"))
+            .expect("nsh runtime registry");
+        let has_sound = nsh.class_specs().iter().any(|c| c.name == "Sound");
+        let has_player = nsh.class_specs().iter().any(|c| c.name == "AudioPlayer");
+        assert_eq!(has_sound, !cfg!(feature = "audio-gate"));
+        assert_eq!(has_player, !cfg!(feature = "audio-gate"));
     }
 }

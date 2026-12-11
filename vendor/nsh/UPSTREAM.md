@@ -2,9 +2,9 @@
 
 Source: https://github.com/longbridge/nsh
 
-Release: v0.7.2
+Release: v0.9.0
 
-Commit: 0c29b5e3351128f489fe53bfb167160801707191
+Commit: 24aaed6cad66d4456cbaae5145694dd9c1aafae0
 
 The source snapshot keeps all upstream crates, workspace metadata and licenses,
 compile-time fixtures, and workspace member examples. The website and unrelated
@@ -56,10 +56,6 @@ shader/mask composition; their own rounded button clips remain permitted. Rectan
 stay below the NSH window so sibling controls remain visible. These changes are intended to be
 proposed upstream and removed when an upstream release provides the same API.
 
-Windows native path dialogs reuse the alert dialog's focused-app-window
-selection instead of attaching to the hidden embedding host. The host remains
-the owner when the app has no native window of its own.
-
 Windows screen presence subscribes to `GUID_SESSION_DISPLAY_STATUS`, as required
 for interactive user-mode applications, instead of the console monitor's
 `GUID_CONSOLE_DISPLAY_STATE`. Remote Desktop and Hyper-V enhanced sessions must
@@ -87,7 +83,7 @@ directory; staging runs before desktop archives or Apple signing. Android uses
 the supplied dex/library directory and its optional manifest/resources/assets, while
 NSH still assembles, aligns and signs APK/AAB output. `android.activity` selects
 the embedding activity. Missing outputs or ABIs are fatal. This project-specific
-extension is not part of upstream 0.7.0; users must build this CLI. It preserves
+extension is not part of upstream 0.9.0; users must build this CLI. It preserves
 custom JNI components and static-codec relinking without maintaining a second
 packager or production signing pipeline. `android.abis` supplies the default ABI
 list and `nativeHost.displayNames` holds localized product names; UI catalogs and
@@ -96,10 +92,6 @@ the UI description build because its host is supplied independently, so relinkin
 recipients can repackage a replacement binary without recompiling application code.
 It should be proposed upstream and
 removed when the released CLI offers equivalent native-host integration.
-
-Android platform lookup also accepts stable SDK directories whose package names
-include a minor API suffix, by checking `source.properties`; preview SDKs are not
-substituted for the requested stable API.
 
 Windows packaging accepts `windows.installerLanguage`, the alphanumeric stem of an
 Inno Setup bundled language file (for example, `ChineseSimplified`). It adds the

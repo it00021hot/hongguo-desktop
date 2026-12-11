@@ -10,7 +10,7 @@ pub(super) fn section(status: Signal<SharedString>) -> View {
         let excerpt = crate::logging::read_diagnostic_excerpt();
         owner.run(move || {
             spawn(async move {
-                if !matches!(set_clipboard(excerpt).await, ClipboardWrite::Failed) {
+                if !matches!(set_clipboard_text(excerpt).await, ClipboardWrite::Failed) {
                     status.set(tr("feedback.copied"));
                 } else {
                     status.set(tr("feedback.copyFailed"));
@@ -23,7 +23,7 @@ pub(super) fn section(status: Signal<SharedString>) -> View {
         let url = issue_url();
         owner.run(move || {
             spawn(async move {
-                let copied = !matches!(set_clipboard(excerpt).await, ClipboardWrite::Failed);
+                let copied = !matches!(set_clipboard_text(excerpt).await, ClipboardWrite::Failed);
                 let opened = open_url(&url).await;
                 status.set(match (opened, copied) {
                     (true, true) => tr("feedback.issueOpenedWithLogs"),

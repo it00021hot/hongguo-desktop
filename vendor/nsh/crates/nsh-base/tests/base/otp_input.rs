@@ -9,10 +9,10 @@ use std::{
     time::Duration,
 };
 
-use nsh_base::{OtpInputCompleteEvent, input, otp_input};
+use nsh_base::{OtpInputCompleteEvent, OtpInputValidationType, input, otp_input};
 use nsh_core::{
     AutoFill, Color, Command, EventKind, EventPayload, MountItem, NodeId, PasteEvent, PayloadValue,
-    Size, prelude::*,
+    Size, platform::Os, prelude::*,
 };
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
@@ -28,11 +28,15 @@ fn start<C: Component<Props = ()>>() -> Headless {
 /// [`start`], with the inputs made: whether each is secure, and whether
 /// it is a one-time code's field.
 fn start_observing<C: Component<Props = ()>>() -> (Headless, Inputs) {
-    let mut app = Headless::start(EngineConfig {
+    start_observing_with(EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
         ..EngineConfig::new(nsh_testing::windowed_root::<C>())
     })
-    .unwrap();
+}
+
+/// [`start_observing`] with `config`.
+fn start_observing_with(config: EngineConfig) -> (Headless, Inputs) {
+    let mut app = Headless::start(config).unwrap();
     let inputs: Inputs = Arc::new(Mutex::new(Vec::new()));
     let seen = inputs.clone();
     app.observe(move |_, batch| {
@@ -115,6 +119,24 @@ fn Uncontrolled() -> impl IntoElement {
             ),
         )
         .child(view().test_id("other").child(input()))
+        .child(log.view())
+}
+
+/// Eight letters and digits of its own, as a sign-in code.
+#[component]
+fn Alphanumeric() -> impl IntoElement {
+    let log = Log::new();
+    view()
+        .child(
+            view().test_id("otp").child(
+                sized(otp_input())
+                    .length(8u32)
+                    .validation_type(OtpInputValidationType::Alphanumeric)
+                    .accessibility_label("Code")
+                    .on_change(move |v: &SharedString| log.change(v))
+                    .on_complete(move |e: &OtpInputCompleteEvent| log.complete(e)),
+            ),
+        )
         .child(log.view())
 }
 
@@ -386,6 +408,37 @@ fn the_caret_stays_at_the_end() {
     );
 }
 
+/// AppKit tells of the caret an edit leaves before the edit's text
+/// (#3780): typing must not take the caret back to where the text the
+/// input knows ends, or the next digit goes in before the last one.
+#[test]
+fn a_caret_reported_before_its_edit_is_not_moved_back() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Uncontrolled>())
+    };
+    config.environment.os = Os::MacOs;
+    let (mut app, inputs) = start_observing_with(config);
+    app.type_text("id:otp", "123456").unwrap();
+    see(&mut app, "Changes [1,12,123,1234,12345,123456]");
+    let field = inputs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|i| i.2)
+        .expect("the field")
+        .0;
+    app.wait(Duration::from_millis(50)).unwrap();
+    let moved: Vec<_> = app
+        .screen()
+        .commands()
+        .iter()
+        .filter(|(id, c)| *id == field && matches!(c, Command::SetSelection { .. }))
+        .cloned()
+        .collect();
+    assert!(moved.is_empty(), "the caret was moved: {moved:?}");
+}
+
 #[test]
 fn the_apps_code_is_shown_and_only_its_changes_reported() {
     let mut app = start::<Controlled>();
@@ -506,4 +559,104 @@ fn filled_cells_take_their_data_filled_classes() {
     app.wait(Duration::from_millis(50)).unwrap();
     assert_eq!(field(&mut app, "id:otp"), "12");
     assert_eq!(filled_cells(&styles), 4);
+}
+
+#[test]
+fn an_alphanumeric_code_takes_letters_upper_cased_and_digits() {
+    let mut app = start::<Alphanumeric>();
+    app.type_text("id:otp", "a1-b").unwrap();
+    see(&mut app, "Changes [A,A1,A1B]");
+    assert_eq!(field(&mut app, "id:otp"), "A1B");
+    assert!(
+        app.shows("A") && app.shows("B"),
+        "{:?}",
+        app.screen().texts()
+    );
+    assert!(!app.shows("a") && !app.shows("-"));
+}
+
+#[test]
+fn an_alphanumeric_code_takes_full_width_letters_and_digits_as_ascii() {
+    let mut app = start::<Alphanumeric>();
+    app.type_text("id:otp", "ａＢ１").unwrap();
+    see(&mut app, "Changes [A,AB,AB1]");
+    assert_eq!(field(&mut app, "id:otp"), "AB1");
+}
+
+#[test]
+fn backspace_removes_the_last_character_of_an_alphanumeric_code() {
+    let mut app = start::<Alphanumeric>();
+    app.type_text("id:otp", "ab").unwrap();
+    app.press_key("backspace").unwrap();
+    see(&mut app, "Changes [A,AB,A]");
+    assert!(!app.shows("B"));
+    assert_eq!(field(&mut app, "id:otp"), "A");
+}
+
+#[test]
+fn a_pasted_alphanumeric_code_replaces_the_code() {
+    let mut app = start::<Alphanumeric>();
+    app.type_text("id:otp", "z").unwrap();
+    app.paste("id:otp", &PasteEvent::new("ab12-cd34")).unwrap();
+    see(&mut app, "Changes [Z,AB12CD34]");
+    see(&mut app, "Completes [AB12CD34]");
+    assert_eq!(field(&mut app, "id:otp"), "AB12CD34");
+}
+
+/// The keyboards `C`'s one-time code field asks for, as it is mounted.
+fn keyboards<C: Component<Props = ()>>() -> Vec<KeyboardType> {
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<C>())
+    })
+    .unwrap();
+    let keyboards = Arc::new(Mutex::new(Vec::new()));
+    let seen = keyboards.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::Input { config, .. } = item
+                && config.auto_fill == AutoFill::OneTimeCode
+            {
+                seen.lock().unwrap().push(config.keyboard);
+            }
+        }
+    });
+    app.first_render().unwrap();
+    keyboards.lock().unwrap().clone()
+}
+
+#[test]
+fn a_numeric_code_shows_the_number_pad_and_an_alphanumeric_one_the_keyboard() {
+    assert_eq!(keyboards::<Uncontrolled>(), [KeyboardType::Number]);
+    assert_eq!(keyboards::<Alphanumeric>(), [KeyboardType::Default]);
+}
+
+/// A code field the app describes by its help line.
+#[component]
+fn DescribedCode() -> impl IntoElement {
+    let help = element_ref();
+    view()
+        .child(
+            otp_input()
+                .test_id("code")
+                .accessibility_label("Code")
+                .accessibility_described_by(help),
+        )
+        .child(text("Sent by text message.").element_ref(&help))
+}
+
+#[test]
+fn its_help_line_is_read_on_the_field() {
+    let app = start::<DescribedCode>();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("label:Code"),
+        Ok(Some(screen.id("text:Sent by text message.").unwrap()))
+    );
+    assert_eq!(
+        screen.accessibility_description("label:Code"),
+        Ok(Some("Sent by text message.".to_owned()))
+    );
+    // The field under the cells takes the focus, not the cells' row.
+    assert_eq!(screen.accessibility_described_by("id:code"), Ok(None));
 }

@@ -29,7 +29,9 @@
 //! with the content laid out below it; it is kept above the content. The
 //! other header items (the native header's slots on iOS and Android) stay
 //! concealed. Under the app's content each screen has an opaque backdrop in
-//! the window's color, so a screen sliding over another hides it.
+//! the window's color, so a screen sliding over another hides it; a page
+//! with `contentBackground={false}` has none (its backdrop is laid out empty), and
+//! what is under the stack shows through it.
 //!
 //! Going back (Escape, Alt+Left, Command+[ on macOS, the Browser Back key,
 //! the mouse's back button; Escape in a focused text field only leaves it)
@@ -343,6 +345,12 @@ impl ScreenNav {
         let (w, h) = {
             let f = self.view.state().frame;
             (f.size.width.0, f.size.height.0)
+        };
+        // `contentBackground={false}`: none, so what is under the stack shows through.
+        let (w, h) = if self.config.content_background {
+            (w, h)
+        } else {
+            (0.0, 0.0)
         };
         set_frame(&self.backdrop, rect(0.0, 0.0, w, h));
         self.backdrop
@@ -1395,7 +1403,10 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
     m.view = Some(view.clone());
     m.closed = false;
     m.reported = Reported::default();
-    view.insert_before(&surface.root, None);
+    // Into the window its options name: they come before its insertion
+    // (`ModalConfig` precedes `Insert` in a batch), and a dialog of a
+    // `<Window>` shows over that window's content, not in the main one.
+    view.insert_before(&host(surface, m.window()), None);
     nav.order.push(id);
     nav.size_modal(surface, id);
     // Shown at the end of the batch, as the options it brings say (its
@@ -1409,6 +1420,16 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
 pub(crate) fn focus_scope(surface: &Surface) -> NshView {
     let window = crate::window::entered(surface).unwrap_or(ROOT_ID);
     surface.nav.borrow().focus_scope(surface, window)
+}
+
+/// Whether the focus scope ([`focus_scope`]) is a modal: Tab then wraps
+/// around in it instead of leaving it for the window's other tab stops.
+pub(crate) fn focus_in_modal(surface: &Surface) -> bool {
+    let window = crate::window::entered(surface).unwrap_or(ROOT_ID);
+    let nav = surface.nav.borrow();
+    nav.newest_modal(window)
+        .and_then(|id| nav.modals.get(&id))
+        .is_some_and(|m| m.view.is_some())
 }
 
 /// Whether `view` is in the focus scope ([`focus_scope`]): not under the
@@ -1526,6 +1547,16 @@ pub(crate) fn end_batch(surface: &Rc<Surface>) {
         nav.reconcile(surface, stack);
     }
     for id in std::mem::take(&mut nav.presenting) {
+        // A window opened later in the batch (an implicit `<Window>`'s
+        // `OpenWindow` comes after the dialogs inside it): its modals
+        // move into it now.
+        if let Some((view, host)) = nav.modals.get(&id).and_then(|m| {
+            let host = host(surface, m.window());
+            let view = m.view.as_ref()?;
+            (view.parent_view().as_ref() != Some(&host)).then(|| (view.clone(), host))
+        }) {
+            view.insert_before(&host, None);
+        }
         nav.size_modal(surface, id);
         nav.show_modal(surface, id);
     }
@@ -1705,7 +1736,7 @@ mod tests {
         };
         // The dialog's binding takes Return, and the covered button is not
         // pressed.
-        assert!(crate::keymap::key_stroke(&surface, &key, false, None));
+        assert!(crate::keymap::key_stroke(&surface, &key, false, None, None));
         assert!(!crate::key_focus::key(&surface, &key));
         crate::key_focus::forget(&surface);
     }

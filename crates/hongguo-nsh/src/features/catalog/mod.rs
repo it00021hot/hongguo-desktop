@@ -13,7 +13,7 @@ use model::{CHANNELS, Channel, DEFAULT_CHANNEL, FOLLOWING_CHANNEL, PREFETCH_REMA
 use nsh_core::prelude::*;
 use std::collections::HashMap;
 
-pub(super) fn page(session: SessionHandle, nav: Navigation) -> Screen {
+pub(super) fn page(session: SessionHandle, nav: Navigation) -> NavPage {
     crate::shell::page(nav, move || tr("nav.home.title"))
         .header_visible(is_desktop())
         .child(content(session, nav))

@@ -418,34 +418,6 @@ impl Host {
     }
 }
 
-/// Answers the clipboard's image and file reads, which Android's
-/// clipboard holds as content URIs NSH does not read yet: no image, no
-/// files.
-fn answer_clipboard_reads(host: &Host, batch: &MountBatch) {
-    use nsh_core::{Command, platform::clipboard};
-    let reads = batch.items.iter().filter_map(|item| match item {
-        MountItem::Command {
-            command: Command::ReadClipboardImage { id, .. },
-            ..
-        } => Some(clipboard::image_answer(*id, false, None)),
-        MountItem::Command {
-            command: Command::ReadClipboardFiles { id },
-            ..
-        } => Some(clipboard::files_answer(*id, &[])),
-        _ => None,
-    });
-    let mut reads = reads.peekable();
-    if reads.peek().is_none() {
-        return;
-    }
-    let Some(control) = host.answers.lock().ok().and_then(|c| c.clone()) else {
-        return;
-    };
-    for payload in reads {
-        control.dispatch_event(nsh_core::ROOT_ID, EventKind::Clipboard, payload);
-    }
-}
-
 /// Makes the bytes of the in-memory images `batch` shows (`data:` URIs,
 /// blobs) reachable by their URI for `Images.java`, and forgets those no
 /// view's source holds any more.
@@ -482,7 +454,6 @@ impl MountSink for Sink {
         if let Some(model) = &*host.test_model.lock().unwrap_or_else(|e| e.into_inner()) {
             model.apply(&batch);
         }
-        answer_clipboard_reads(host, &batch);
         register_inline_images(host, &batch);
         let seq = host.seq.fetch_add(1, Ordering::Relaxed) + 1;
         crate::component::extract_batch_steps(host, seq, &mut batch);
@@ -626,7 +597,9 @@ impl Assets for ViewAssets {
 
 /// # Safety
 ///
-/// `handle` must be a live handle returned by `nativeCreate`.
+/// `handle` must be a live handle: one `Native.create` returned that
+/// `destroy` has not freed, or one `Native.retain` returned that `release`
+/// has not freed.
 pub(crate) unsafe fn host<'a>(handle: jlong) -> &'a Arc<Host> {
     // SAFETY: guaranteed by the caller.
     unsafe { &*(handle as *const Arc<Host>) }
@@ -1079,7 +1052,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_registerFont<'local>(
 }
 
 /// Whether a web view of the running app may navigate to `url`, with its
-/// `allowOrigin` `origin` (null: none), as the core wrote it.
+/// `allowOrigin` `origin` and its `allowNavigation` `hosts` (one pattern
+/// per line; null: none), as the core wrote them.
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Native_allowsWebview(
     mut env: JNIEnv<'_>,
@@ -1087,6 +1061,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_allowsWebview(
     handle: jlong,
     url: JString<'_>,
     origin: JString<'_>,
+    hosts: JString<'_>,
 ) -> jboolean {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
@@ -1099,8 +1074,18 @@ extern "system" fn Java_com_longbridge_nsh_Native_allowsWebview(
         .then(|| env.get_string(&origin).ok().map(String::from))
         .flatten()
         .and_then(|o| nsh_core::access::WebOrigin::parse(&o).ok());
+    // Hosts that do not read narrow to nothing: refusing is the safe side.
+    let hosts = (!hosts.is_null())
+        .then(|| env.get_string(&hosts).ok().map(String::from))
+        .flatten()
+        .map(|h| {
+            let lines: Vec<&str> = h.lines().filter(|l| !l.is_empty()).collect();
+            nsh_core::access::WebHosts::parse(&lines).unwrap_or_default()
+        });
     let access = host.access.lock().expect("access").clone();
-    access.allows_webview_with(&url, origin.as_ref()).into()
+    access
+        .allows_webview_in(&url, origin.as_ref(), hosts.as_ref())
+        .into()
 }
 
 /// Whether the running app's web pages may capture `kind` (`"microphone"`,
@@ -1168,16 +1153,33 @@ extern "system" fn Java_com_longbridge_nsh_Native_imageBytes<'local>(
     };
     let uri = String::from(uri);
     let held = host.inline_images.lock().expect("inline images").get(&uri);
+    // A held image's bytes go to Java as they are, not through a copy.
+    let decoded;
     let bytes = match &held {
-        Some(data) => Ok(data.bytes().to_vec()),
-        None => nsh_core::image::decode_data_uri(&uri).map(|(_, bytes)| bytes),
+        Some(data) => data.bytes(),
+        None => match nsh_core::image::decode_data_uri(&uri) {
+            Ok((_, bytes)) => {
+                decoded = bytes;
+                &decoded[..]
+            }
+            Err(_) => return JByteArray::default(),
+        },
     };
-    match bytes {
-        Ok(bytes) => env
-            .byte_array_from_slice(&bytes)
-            .unwrap_or_else(|_| JByteArray::default()),
-        Err(_) => JByteArray::default(),
-    }
+    env.byte_array_from_slice(bytes)
+        .unwrap_or_else(|_| JByteArray::default())
+}
+
+/// `Native.trimCaches()`: the app is in the background or the system runs
+/// short of memory (`Caches.java`). Drops the process's decoded images and
+/// drawings no element shows, as the desktop backends do in the background.
+/// Called on the UI thread: the budget's caches are only locked for as long
+/// as an entry is looked up or added, never across an engine's turn.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_trimCaches<'local>(
+    _: JNIEnv<'local>,
+    _: JClass<'local>,
+) {
+    nsh_core::image::budget().clear();
 }
 
 #[unsafe(no_mangle)]
@@ -1196,6 +1198,44 @@ extern "system" fn Java_com_longbridge_nsh_Native_destroy(
     *host.answers.lock().expect("answers") = None;
     drop(host.engine.lock().expect("engine").take());
     crate::component::destroy_surface(&mut env, &host);
+}
+
+/// `Native.retain`: a handle of its own to the host of `handle` (0 for 0),
+/// for work off the UI thread that may outlive `NshView.destroy` (an image
+/// download, a pick being read). The work passes it where it would pass the
+/// view's handle and gives it back with `Native.release`, never `destroy`.
+/// It keeps the host alive, not its engine, which `destroy` stops. Called on
+/// the UI thread, where `destroy` runs, so the handle Java reads there is
+/// live or 0.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_retain(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) -> jlong {
+    if handle == 0 {
+        return 0;
+    }
+    // SAFETY: Java passes its live handle, read on the UI thread, where
+    // `destroy` frees it.
+    let host = unsafe { host(handle) };
+    Box::into_raw(Box::new(Arc::clone(host))) as jlong
+}
+
+/// `Native.release`: gives back a handle from `retain` (0: none) after its
+/// last use. Any thread: once `destroy` has run, the host holds nothing
+/// tied to the UI thread, so the last handle may drop it anywhere.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_release(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) {
+    if handle != 0 {
+        // SAFETY: a handle `retain` returned, which Java releases exactly
+        // once, after its last use.
+        drop(unsafe { Box::from_raw(handle as *mut Arc<Host>) });
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1375,10 +1415,6 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     environment.os = nsh_engine::Os::Android;
     environment.notifications = true;
     environment.audio = true;
-    // A chooser over `ACTION_SEND` (`Share.java`).
-    environment.share = true;
-    // A Custom Tab, ended by the callback link (`AuthSession.java`).
-    environment.auth_session = true;
     // The app's details in the system's settings (`SystemUi.java`
     // `openAppSettings`).
     environment.app_settings = true;
@@ -1440,12 +1476,47 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     // `wm density` or a display change: `NshView` resized the viewport in
     // dp, and every value it converted to pixels is sent again.
     let remount = host.density.set(environment.pixel_ratio);
+    if remount {
+        host.ui.lock().expect("ui").invalidate_sent();
+    }
     if let Some(control) = host.control() {
         control.set_environment(environment);
         if remount {
             control.remount();
         }
     }
+}
+
+/// The software keyboard moved in the surface's window, and `environment`
+/// sent its height: once the engine handled that and posted the batches the
+/// app answered with, `NshView.keyboardSettled()` posts after them, so what
+/// the keyboard still covers is measured on the app's layout.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_settleKeyboard(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let Some(control) = host.control() else {
+        return;
+    };
+    let view = host.view.clone();
+    control.flush(move |_| {
+        with_env(|env| {
+            // SAFETY: matches the signature checked in `java::init`.
+            unsafe {
+                env.call_method_unchecked(
+                    view.as_obj(),
+                    java().view_keyboard_settled,
+                    ReturnType::Primitive(Primitive::Void),
+                    &[],
+                )
+            }
+            .map(|_| ())
+        });
+    });
 }
 
 /// A native event. The payload depends on `kind` (`EventKind` order):
@@ -1511,6 +1582,16 @@ extern "system" fn Java_com_longbridge_nsh_Native_event(
     }
 }
 
+/// The pointer behind a hover (`Native.mouse`'s `pointer`, a touch's kind): a
+/// finger, a pen or a mouse.
+fn pointer_type(kind: jint) -> nsh_core::PointerType {
+    match kind {
+        1 => nsh_core::PointerType::Pen,
+        2 => nsh_core::PointerType::Mouse,
+        _ => nsh_core::PointerType::Touch,
+    }
+}
+
 /// A mouse event of view `id` (see `Native.mouse`): `onMouseEnter`,
 /// `onMouseMove` or `onMouseLeave`.
 #[unsafe(no_mangle)]
@@ -1526,6 +1607,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_mouse(
     page_x: jfloat,
     page_y: jfloat,
     modifiers: jint,
+    pointer: jint,
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
@@ -1550,7 +1632,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_mouse(
         point(px(page_x), px(page_y)),
         modifiers,
         None,
-    );
+    )
+    .with_pointer(pointer_type(pointer), 0.0, 0.0, 0.0);
     if let Some(control) = host.control() {
         control.dispatch_event(id as NodeId, kind, EventPayload::Mouse(event));
     }
@@ -1597,6 +1680,15 @@ extern "system" fn Java_com_longbridge_nsh_Native_press(
     }
 }
 
+/// Floats per finger in `Native.touch`'s `coords`: pageX, pageY,
+/// locationX, locationY, pressure, tiltX, tiltY, kind, eraser, barrel.
+const TOUCH_STRIDE: usize = 10;
+
+/// Doubles per merged sample in `Native.touch`'s `samples`: the finger's
+/// index, pageX, pageY, pressure, tiltX, tiltY, time (uptime ms, the clock
+/// of the event's `time`).
+const SAMPLE_STRIDE: usize = 7;
+
 /// Touches for the JS responder system (see `Native.touch`).
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -1610,6 +1702,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
     path_lengths: jni::objects::JIntArray<'_>,
     paths: jni::objects::JIntArray<'_>,
     coords: JFloatArray<'_>,
+    samples: jni::objects::JDoubleArray<'_>,
     changed: jni::objects::JBooleanArray<'_>,
     time: jlong,
     activated: jint,
@@ -1631,11 +1724,16 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
         ints(&paths),
     );
     let n = ids.len();
-    let mut c = vec![0.0; n * 8];
+    let mut c = vec![0.0; n * TOUCH_STRIDE];
     let mut flags = vec![0u8; n];
+    let mut merged = vec![0.0; env.get_array_length(&samples).unwrap_or(0).max(0) as usize];
     if targets.len() != n
         || path_lengths.len() != n
+        || !merged.len().is_multiple_of(SAMPLE_STRIDE)
         || env.get_float_array_region(&coords, 0, &mut c).is_err()
+        || env
+            .get_double_array_region(&samples, 0, &mut merged)
+            .is_err()
         || env
             .get_boolean_array_region(&changed, 0, &mut flags)
             .is_err()
@@ -1643,8 +1741,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
         return;
     }
     let mut at = 0;
-    let points = (0..n)
+    let mut points: Vec<_> = (0..n)
         .map(|i| {
+            let c = &c[i * TOUCH_STRIDE..(i + 1) * TOUCH_STRIDE];
             let len = path_lengths[i].max(0) as usize;
             let path = paths
                 .get(at..at + len)
@@ -1655,25 +1754,35 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
                 id: ids[i] as u32,
                 target: targets[i] as NodeId,
                 path,
-                page: point(px(c[i * 8]), px(c[i * 8 + 1])),
-                location: point(px(c[i * 8 + 2]), px(c[i * 8 + 3])),
+                page: point(px(c[0]), px(c[1])),
+                location: point(px(c[2]), px(c[3])),
                 changed: flags[i] != 0,
-                pointer_type: match c[i * 8 + 7] as u8 {
-                    1 => nsh_core::PointerType::Pen,
-                    2 => nsh_core::PointerType::Mouse,
-                    _ => nsh_core::PointerType::Touch,
-                },
+                pointer_type: pointer_type(c[7] as jint),
                 // The lifted finger reports its last pressure: 0 as the DOM.
                 pressure: if flags[i] != 0 && phase >= 2 {
                     0.0
                 } else {
-                    c[i * 8 + 4].clamp(0.0, 1.0)
+                    c[4].clamp(0.0, 1.0)
                 },
-                tilt_x: c[i * 8 + 5],
-                tilt_y: c[i * 8 + 6],
+                tilt_x: c[5],
+                tilt_y: c[6],
+                coalesced: Vec::new(),
+                eraser: c[8] != 0.0,
+                barrel: c[9] != 0.0,
             }
         })
         .collect();
+    for s in merged.as_chunks::<SAMPLE_STRIDE>().0 {
+        if let Some(p) = points.get_mut(s[0] as usize) {
+            p.push_coalesced(
+                point(px(s[1] as f32), px(s[2] as f32)),
+                (s[3] as f32).clamp(0.0, 1.0),
+                s[4] as f32,
+                s[5] as f32,
+                s[6],
+            );
+        }
+    }
     if phase == 0 {
         host.input_with(nsh_core::platform::InputModality::Pointer);
     }
@@ -1698,9 +1807,12 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
     }
 }
 
-/// `onPaste`: the text, the images' encoded bytes (each a `File` in JS, the
-/// bytes never through JS strings), local files' `file:` URLs and the
-/// images too large to read, by name, type and size (`tooLarge`).
+/// `onPaste`: the text, the files opened (read here into native memory,
+/// each a `File` in JS, the bytes never through JS strings; one larger than
+/// `max_bytes` or than memory holds by name, type and size in `tooLarge`)
+/// and local files' `file:` URLs. An image is named and typed from its
+/// bytes, as a screenshot is; another file keeps its provider's name and
+/// type.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 extern "system" fn Java_com_longbridge_nsh_Native_paste(
@@ -1709,23 +1821,41 @@ extern "system" fn Java_com_longbridge_nsh_Native_paste(
     handle: jlong,
     id: jint,
     text: JString<'_>,
-    images: jni::objects::JObjectArray<'_>,
+    names: jni::objects::JObjectArray<'_>,
+    types: jni::objects::JObjectArray<'_>,
+    fds: jni::objects::JIntArray<'_>,
+    offsets: jni::objects::JLongArray<'_>,
+    lengths: jni::objects::JLongArray<'_>,
+    max_bytes: jint,
     uris: jni::objects::JObjectArray<'_>,
-    large_names: jni::objects::JObjectArray<'_>,
-    large_types: jni::objects::JObjectArray<'_>,
-    large_lengths: jni::objects::JLongArray<'_>,
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     let mut paste =
         nsh_core::PasteEvent::new(env.get_string(&text).map(String::from).unwrap_or_default());
-    for i in 0..env.get_array_length(&images).unwrap_or(0) {
-        let Ok(image) = env.get_object_array_element(&images, i) else {
-            continue;
-        };
-        let image = jni::objects::JByteArray::from(image);
-        if let Ok(bytes) = env.convert_byte_array(&image) {
-            paste.files.push(nsh_core::PastedFile::image(bytes));
+    let max = u64::try_from(max_bytes).unwrap_or(0);
+    for file in
+        crate::picker::read_opened_files(&mut env, &names, &types, &fds, &offsets, &lengths, max)
+    {
+        match file.read {
+            crate::picker::Opened::Read(bytes) if file.mime.starts_with("image/") => {
+                paste.files.push(nsh_core::PastedFile::image(bytes));
+            }
+            crate::picker::Opened::Read(bytes) => {
+                let mime = if file.mime.is_empty() {
+                    "application/octet-stream".to_owned()
+                } else {
+                    file.mime
+                };
+                paste
+                    .files
+                    .push(nsh_core::PastedFile::new(file.name, mime, bytes));
+            }
+            crate::picker::Opened::TooLarge(len) => {
+                paste
+                    .too_large
+                    .push(nsh_core::PastedFile::too_large(file.name, file.mime, len));
+            }
         }
     }
     for i in 0..env.get_array_length(&uris).unwrap_or(0) {
@@ -1735,25 +1865,6 @@ extern "system" fn Java_com_longbridge_nsh_Native_paste(
         if let Ok(uri) = env.get_string(&JString::from(uri)) {
             paste.uris.push(uri.into());
         }
-    }
-    let count = env.get_array_length(&large_names).unwrap_or(0).max(0);
-    let mut lengths = vec![0; count as usize];
-    let _ = env.get_long_array_region(&large_lengths, 0, &mut lengths);
-    let string = |env: &mut JNIEnv<'_>, array: &jni::objects::JObjectArray<'_>, i: i32| {
-        env.get_object_array_element(array, i)
-            .ok()
-            .filter(|v| !v.is_null())
-            .and_then(|v| env.get_string(&JString::from(v)).ok().map(String::from))
-            .unwrap_or_default()
-    };
-    for (i, len) in lengths.into_iter().enumerate() {
-        let name = string(&mut env, &large_names, i as i32);
-        let mime = string(&mut env, &large_types, i as i32);
-        paste.too_large.push(nsh_core::PastedFile::too_large(
-            name,
-            mime,
-            u64::try_from(len).unwrap_or(0),
-        ));
     }
     if let Some(control) = host.control() {
         control.dispatch_event(
@@ -1944,6 +2055,74 @@ fn audio_payload(fields: &[(&'static str, PayloadValue)]) -> Option<EventPayload
 
 /// An event with an object payload: `keys` and `values` (`Double`,
 /// `Boolean` or `String`), or with a single `value` when `keys` is null.
+/// Interns a Java event-map key to its static payload field name.
+fn intern_event_key(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "url" => "url",
+        "title" => "title",
+        "loading" => "loading",
+        "canGoBack" => "canGoBack",
+        "canGoForward" => "canGoForward",
+        "data" => "data",
+        "generation" => "generation",
+        "message" => "message",
+        "code" => "code",
+        "duration" => "duration",
+        "width" => "width",
+        "height" => "height",
+        "currentTime" => "currentTime",
+        "isBuffering" => "isBuffering",
+        "id" => "id",
+        "state" => "state",
+        "filename" => "filename",
+        "path" => "path",
+        "bytes" => "bytes",
+        "index" => "index",
+        "start" => "start",
+        "end" => "end",
+        "key" => "key",
+        "loaded" => "loaded",
+        "total" => "total",
+        "error" => "error",
+        "text" => "text",
+        "dragging" => "dragging",
+        "has" => "has",
+        // `Mounter.backProgress`'s steps (`BackProgressEvent::from_payload`).
+        "phase" => "phase",
+        "progress" => "progress",
+        "edge" => "edge",
+        // `Mounter.java`'s clipboard image and files answers
+        // (`ClipboardAnswer::from_payload`).
+        "uri" => "uri",
+        "files" => "files",
+        "tooLarge" => "tooLarge",
+        "opened" => "opened",
+        "permission" => "permission",
+        "shown" => "shown",
+        "pressed" => "pressed",
+        "reason" => "reason",
+        "composing" => "composing",
+        "caretX" => "caretX",
+        "caretY" => "caretY",
+        "caretWidth" => "caretWidth",
+        "caretHeight" => "caretHeight",
+        "kind" => "kind",
+        "durationMs" => "durationMs",
+        "positionMs" => "positionMs",
+        "truncated" => "truncated",
+        "buffering" => "buffering",
+        "action" => "action",
+        "target" => "target",
+        "value" => "value",
+        // `SelectableView.report`'s ends, under the keys the core
+        // reads them by.
+        other => nsh_core::selection::END_FIELDS
+            .iter()
+            .flat_map(|&(node, offset)| [node, offset])
+            .find(|&field| field == other)?,
+    })
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Native_eventMap(
     mut env: JNIEnv<'_>,
@@ -2034,54 +2213,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_eventMap(
                 continue;
             };
             // Payload keys are static: intern the known ones.
-            let key: &'static str = match key.as_str() {
-                "url" => "url",
-                "title" => "title",
-                "loading" => "loading",
-                "canGoBack" => "canGoBack",
-                "canGoForward" => "canGoForward",
-                "data" => "data",
-                "generation" => "generation",
-                "message" => "message",
-                "code" => "code",
-                "duration" => "duration",
-                "width" => "width",
-                "height" => "height",
-                "currentTime" => "currentTime",
-                "isBuffering" => "isBuffering",
-                "id" => "id",
-                "state" => "state",
-                "filename" => "filename",
-                "path" => "path",
-                "bytes" => "bytes",
-                "index" => "index",
-                "start" => "start",
-                "end" => "end",
-                "key" => "key",
-                "loaded" => "loaded",
-                "total" => "total",
-                "error" => "error",
-                "text" => "text",
-                "has" => "has",
-                "opened" => "opened",
-                "permission" => "permission",
-                "shown" => "shown",
-                "pressed" => "pressed",
-                "reason" => "reason",
-                "composing" => "composing",
-                "caretX" => "caretX",
-                "caretY" => "caretY",
-                "caretWidth" => "caretWidth",
-                "caretHeight" => "caretHeight",
-                "kind" => "kind",
-                "durationMs" => "durationMs",
-                "positionMs" => "positionMs",
-                "truncated" => "truncated",
-                "buffering" => "buffering",
-                "action" => "action",
-                "target" => "target",
-                "value" => "value",
-                _ => continue,
+            let Some(key) = intern_event_key(&key) else {
+                continue;
             };
             if let Some(v) = read(&mut env, i) {
                 fields.push((key, v));
@@ -2227,7 +2360,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_runMainThreadTasks(
         .unwrap_or_else(|e| e.into_inner())
         .pop_front();
     if let Some(task) = task {
-        task.run();
+        // A module's UI-thread function: this surface is current while it
+        // runs (`crate::native_view`, `crate::presenting_activity`).
+        crate::presenting::run_for(host.view.clone(), || task.run());
     }
 }
 
@@ -2237,33 +2372,55 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
     mut env: JNIEnv<'_>,
     _: JClass<'_>,
     handle: jlong,
-    _frame_nanos: jlong,
+    frame_nanos: jlong,
 ) -> jfloatArray {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     let mut anim_updates = Vec::new();
+    let mut refusals = Vec::new();
     let out = {
         let mut ui = host.ui.lock().expect("ui");
-        let changed = ui.tick(host.epoch.elapsed().as_secs_f64());
-        finish(host, &mut ui);
-        // A frame only shader views asked for: no bound value moved.
-        let mut out = if changed || ui.animating() {
-            let comps = host.components.lock().unwrap_or_else(|e| e.into_inner());
-            ui.outputs(|id, slot, value| {
-                if comps.has_instance(id) {
-                    anim_updates.push((id, slot, value));
-                    true
-                } else {
-                    false
-                }
-            })
+        let now = host.epoch.elapsed().as_secs_f64();
+        let vsync = if frame_nanos > 0 {
+            frame_nanos as f64 * 1e-9
         } else {
-            vec![0.0]
+            now
         };
-        let shading = ui.shaders.render(host.view.as_obj());
-        out[0] = if ui.animating() || shading { 1.0 } else { 0.0 };
-        out
+        if !ui.should_tick(vsync) {
+            vec![if ui.animating() { 1.0 } else { 0.0 }]
+        } else {
+            let changed = ui.tick(now, vsync);
+            finish(host, &mut ui);
+            // A frame only shader views asked for: no bound value moved.
+            let mut out = if changed || ui.animating() {
+                let comps = host.components.lock().unwrap_or_else(|e| e.into_inner());
+                ui.outputs(|id, slot, value| {
+                    if comps.has_instance(id) {
+                        anim_updates.push((id, slot, value));
+                        true
+                    } else {
+                        false
+                    }
+                })
+            } else {
+                vec![0.0]
+            };
+            let shading = ui.shaders.render(host.view.as_obj(), &mut refusals);
+            out[0] = if ui.animating() || shading { 1.0 } else { 0.0 };
+            out
+        }
     };
+    if !refusals.is_empty()
+        && let Some(control) = host.control()
+    {
+        for (id, revision, first_frame) in refusals {
+            if first_frame {
+                control.shader_first_frame(id, revision);
+            } else {
+                control.shader_pipeline_refused(id, revision);
+            }
+        }
+    }
     crate::component::apply_animated_slots(&mut env, host, &anim_updates);
     floats(&env, &out)
 }
@@ -2286,6 +2443,31 @@ extern "system" fn Java_com_longbridge_nsh_Native_shaderSize(
     ui.shaders
         .resized(id as u32, width, height, host.density.get());
     ui.shaders.wants_frame().into()
+}
+
+/// Shader view `id`'s frames go to `surface` (its `TextureView`'s
+/// `Surface`) with no read-back, or are read back again (null). Whether they
+/// are presented to it.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_shaderWindow(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    surface: JObject<'_>,
+) -> jboolean {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let window = if surface.is_null() {
+        None
+    } else {
+        match crate::shader::NativeWindow::from_surface(&env, &surface) {
+            Some(w) => Some(w),
+            None => return false.into(),
+        }
+    };
+    let mut ui = host.ui.lock().expect("ui");
+    ui.shaders.set_window(id as u32, window).into()
 }
 
 /// Keeps the virtual list rows holding nodes `ids` rendered wherever they
@@ -2740,7 +2922,8 @@ fn floats(env: &JNIEnv<'_>, values: &[f32]) -> jfloatArray {
     array.into_raw()
 }
 
-/// The files picked for a pick (`Picker.java`'s answer).
+/// The images picked for a pick (`Picker.java`'s answer), prepared as the
+/// pick asked.
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Native_picked(
     mut env: JNIEnv<'_>,
@@ -2750,16 +2933,21 @@ extern "system" fn Java_com_longbridge_nsh_Native_picked(
     names: jni::objects::JObjectArray<'_>,
     types: jni::objects::JObjectArray<'_>,
     data: jni::objects::JObjectArray<'_>,
-    sizes: jni::objects::JIntArray<'_>,
-    lengths: jni::objects::JLongArray<'_>,
+    max_dimension: jint,
+    quality: jfloat,
+    current: jboolean,
 ) {
+    // The pick's request, as `encode.rs` sent it to `Picker.java`.
+    let mut request = nsh_core::picker::PickRequest::default();
+    request.max_dimension =
+        (max_dimension > 0).then_some(nsh_core::geometry::DevicePixels(max_dimension));
+    request.quality = (quality >= 0.0).then_some(nsh_core::geometry::Percentage(quality));
+    if current != 0 {
+        request.format = nsh_core::picker::PickFormat::Current;
+    }
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     let count = env.get_array_length(&data).unwrap_or(0).max(0);
-    let mut dims = vec![0; count as usize * 2];
-    let _ = env.get_int_array_region(&sizes, 0, &mut dims);
-    let mut lens = vec![0; count as usize];
-    let _ = env.get_long_array_region(&lengths, 0, &mut lens);
     let string = |env: &mut JNIEnv<'_>, array: &jni::objects::JObjectArray<'_>, i: i32| {
         env.get_object_array_element(array, i)
             .ok()
@@ -2774,26 +2962,65 @@ extern "system" fn Java_com_longbridge_nsh_Native_picked(
         let Ok(bytes) = env.get_object_array_element(&data, i) else {
             continue;
         };
-        // No bytes: a file larger than the pick reads, its size alone.
-        if bytes.is_null() {
-            let len = u64::try_from(lens[i as usize]).unwrap_or(0);
-            files.push(nsh_core::picker::PickedFile::too_large(name, mime, len));
-            continue;
+        // Prepared in a frame of its own for the local references reading
+        // it makes.
+        let prepared = env.with_local_frame(8, |env| {
+            Ok::<_, jni::errors::Error>(crate::picker::prepare_picked(
+                env,
+                JByteArray::from(bytes),
+                &name,
+                &mime,
+                &request,
+            ))
+        });
+        if let Ok(Some(file)) = prepared {
+            files.push(file);
         }
-        let Ok(bytes) = env.convert_byte_array(JByteArray::from(bytes)) else {
-            continue;
-        };
-        let mut file =
-            nsh_core::picker::PickedFile::new(name, mime, nsh_core::ImageData::new(bytes));
-        let (w, h) = (dims[i as usize * 2], dims[i as usize * 2 + 1]);
-        if w > 0 && h > 0 {
-            file.size = nsh_core::Size::new(
-                nsh_core::geometry::DevicePixels(w),
-                nsh_core::geometry::DevicePixels(h),
-            );
-        }
-        files.push(file);
     }
+    dispatch_picked(host, id, files);
+}
+
+/// The files picked for a pick of files (`Picker.java`'s answer), opened:
+/// read here into native memory, at most `max_bytes` each; a larger one, or
+/// one memory cannot hold, answers with its name and size only
+/// ([`nsh_core::picker::PickedStatus::TooLarge`]).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+extern "system" fn Java_com_longbridge_nsh_Native_pickedFiles(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    names: jni::objects::JObjectArray<'_>,
+    types: jni::objects::JObjectArray<'_>,
+    fds: jni::objects::JIntArray<'_>,
+    offsets: jni::objects::JLongArray<'_>,
+    lengths: jni::objects::JLongArray<'_>,
+    max_bytes: jint,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let max = u64::try_from(max_bytes).unwrap_or(0);
+    let files =
+        crate::picker::read_opened_files(&mut env, &names, &types, &fds, &offsets, &lengths, max)
+            .into_iter()
+            .map(|file| match file.read {
+                crate::picker::Opened::Read(bytes) => nsh_core::picker::PickedFile::new(
+                    file.name,
+                    file.mime,
+                    nsh_core::ImageData::new(bytes),
+                ),
+                crate::picker::Opened::TooLarge(len) => {
+                    log::warn!("the picked {} is not read: {len} bytes", file.name);
+                    nsh_core::picker::PickedFile::too_large(file.name, file.mime, len)
+                }
+            })
+            .collect();
+    dispatch_picked(host, id, files);
+}
+
+/// Answers pick `id` with `files`.
+fn dispatch_picked(host: &Host, id: jint, files: Vec<nsh_core::picker::PickedFile>) {
     if let Some(control) = host.control() {
         control.dispatch_event(
             nsh_core::ROOT_ID,
@@ -3162,5 +3389,13 @@ mod app_json_tests {
         let bundle = with_app_json(Bundle::source(String::new()), r#"{"id":"dev.example"}"#);
         assert_eq!(bundle.app_id.as_deref(), Some("dev.example"));
         assert!(bundle.links.is_empty());
+    }
+
+    #[test]
+    fn event_map_interns_selection_dragging_key() {
+        assert_eq!(intern_event_key("text"), Some("text"));
+        assert_eq!(intern_event_key("dragging"), Some("dragging"));
+        assert_eq!(intern_event_key("anchorNode"), Some("anchorNode"));
+        assert_eq!(intern_event_key("unknownKey"), None);
     }
 }

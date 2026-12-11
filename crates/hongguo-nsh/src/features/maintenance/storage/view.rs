@@ -106,7 +106,7 @@ pub(super) fn content(
                             },
                         ))
                         .child(
-                            virtual_list(
+                            list(
                                 move || rows.with(Vec::len),
                                 move |at| {
                                     let row = computed(move || {

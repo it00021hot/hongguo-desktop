@@ -61,6 +61,21 @@ impl Target {
         }
     }
 
+    /// The operating system the app runs on, as `platform.os` names it:
+    /// Mac Catalyst's is iOS, a GPUI or terminal host's this machine's.
+    pub(crate) fn os(self) -> nsh_core::platform::Os {
+        use nsh_core::platform::Os;
+        match self {
+            Target::Catalyst | Target::Ios => Os::Ios,
+            Target::Android => Os::Android,
+            Target::Linux => Os::Linux,
+            Target::Macos => Os::MacOs,
+            Target::Windows => Os::Windows,
+            Target::Web => Os::Web,
+            Target::Gpui | Target::Tui => Target::native().os(),
+        }
+    }
+
     pub(crate) fn platform(self) -> crate::runtime::Platform {
         match self {
             Target::Catalyst => crate::runtime::Platform::MacCatalyst,
@@ -88,6 +103,9 @@ pub(crate) struct HostFlags {
     pub(crate) fps: bool,
     /// Terminal Cell dimensions, overriding nsh.json.
     pub(crate) points_per_cell: Option<String>,
+    /// The code signing identity the macOS host is signed with (`--sign`,
+    /// as `nsh package` takes it); `None`: the host as built, signed ad hoc.
+    pub(crate) sign: Option<String>,
 }
 
 /// The host window's own options: the desktop hosts take the size
@@ -196,9 +214,13 @@ pub(crate) fn run(
         trace,
         fps,
         points_per_cell,
+        sign,
     } = flags;
     if points_per_cell.is_some() && target != Target::Tui {
         bail!("--points-per-cell needs --target tui");
+    }
+    if sign.is_some() && target != Target::Macos {
+        bail!("--sign needs --target macos (the other hosts are signed ad hoc)");
     }
     if fps
         && !matches!(
@@ -211,6 +233,9 @@ pub(crate) fn run(
         );
     }
     window.check(target, crate::rust_app::is_root(entry))?;
+    if let Some(size) = window.size {
+        crate::package::set_window_size(size);
+    }
     validate_listen(listen, target)?;
     if matches!(
         target,
@@ -236,12 +261,13 @@ pub(crate) fn run(
                 trace,
                 fps,
                 points_per_cell,
+                sign: None,
             },
             &work,
         );
     }
     if crate::rust_app::is_root(entry) {
-        return run_rust_app(entry, listen, target, device, &work);
+        return run_rust_app(entry, listen, target, device, &work, sign.as_deref());
     }
     if target == Target::Android {
         return run_android(entry, listen, release, limits, &work, trace, device);
@@ -267,7 +293,7 @@ pub(crate) fn run(
         | Target::Tui => None,
     };
     // The host it starts connects by itself: no addresses to show.
-    let session = DevSession::start(entry, listen, release, limits)?;
+    let session = DevSession::start(entry, listen, release, limits, None)?;
     let host = crate::runtime::file(target.platform(), false)?;
     let mut args = vec!["--dev-server".to_owned(), session.local_url()];
     if trace {
@@ -294,11 +320,13 @@ pub(crate) fn run(
         // Run in place: unlike Catalyst's, the GTK host needs no app
         // bundle around it.
         Target::Linux => {
+            let id = crate::package::app_id(entry)?;
+            dev_desktop_entry(&id, &host);
             let mut command = Command::new(&host);
             command.env("NSH_DEV_APP_DIR", work.parent().expect("source directory"));
             command
                 .args(&args)
-                .args(["--app-id", &crate::package::app_id(entry)?])
+                .args(["--app-id", &id])
                 .args(window.args());
             let schemes = crate::package::read_config(entry)?.schemes;
             if !schemes.is_empty() {
@@ -317,6 +345,10 @@ pub(crate) fn run(
             let config = crate::package::read_config(&entry).unwrap_or_default();
             let (app_name, id) = crate::package::name_and_id(&entry, &config);
             let name = window.name.unwrap_or(&app_name);
+            let host = match &sign {
+                Some(identity) => signed_host(&host, &work.join("signed"), identity, &id)?,
+                None => host,
+            };
             let mut command = Command::new(&host);
             command.env("NSH_DEV_APP_DIR", work.parent().expect("source directory"));
             command
@@ -387,9 +419,52 @@ fn run_web(
 ) -> anyhow::Result<()> {
     // Built first in a checkout: the session serves the runtime it finds.
     crate::runtime::web(crate::runtime::WebKind::Dev, true)?.context("no web runtime")?;
-    let session = DevSession::start(entry, listen, release, limits)?;
+    let session = DevSession::start(entry, listen, release, limits, None)?;
     session.print_web_url();
     session.watch(|| Ok(false))
+}
+
+/// The desktop portal (xdg-desktop-portal 1.19+) only serves an app
+/// outside a sandbox when an `<id>.desktop` entry names it: without one,
+/// global shortcuts (and the portal's other per-app services) are refused
+/// with "App info not found". A package installs its entry; a run in place
+/// gets a hidden one in `$XDG_DATA_HOME/applications`, written once and
+/// left there (`NoDisplay`, so no launcher lists it). An entry the app or
+/// the user installed is never touched.
+fn dev_desktop_entry(id: &str, exec: &Path) {
+    let Some(dir) = std::env::var_os("XDG_DATA_HOME")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+    else {
+        return;
+    };
+    if let Err(e) = write_dev_desktop_entry(&dir.join("applications"), id, exec) {
+        ui::warn(format!(
+            "could not write {id}.desktop for the desktop portal ({e}): global shortcuts may not register"
+        ));
+    }
+}
+
+const DEV_DESKTOP_MARK: &str = "X-NSH-Development=true";
+
+fn write_dev_desktop_entry(dir: &Path, id: &str, exec: &Path) -> anyhow::Result<()> {
+    let path = dir.join(format!("{id}.desktop"));
+    if let Ok(existing) = fs::read_to_string(&path)
+        && !existing.contains(DEV_DESKTOP_MARK)
+    {
+        return Ok(());
+    }
+    let entry = format!(
+        "[Desktop Entry]\nType=Application\nName={id}\nExec={}\nStartupWMClass={id}\nTerminal=false\nNoDisplay=true\n{DEV_DESKTOP_MARK}\n",
+        exec.display()
+    );
+    if fs::read_to_string(&path).ok().as_deref() == Some(entry.as_str()) {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    fs::write(&path, entry)?;
+    Ok(())
 }
 
 /// Runs a Rust app (`nsh.json` `"root"`): its own runner, with no JS
@@ -404,6 +479,7 @@ fn run_rust_app(
     target: Target,
     device: Option<&str>,
     work: &Path,
+    sign: Option<&str>,
 ) -> anyhow::Result<()> {
     let app =
         crate::rust_app::current().context("nsh.json: \"root\" needs \"rust\", the app's crate")?;
@@ -449,8 +525,15 @@ fn run_rust_app(
     match target {
         Target::Linux | Target::Macos | Target::Windows => {
             let runner = crate::runtime::file(target.platform(), false)?;
+            let runner = match sign {
+                Some(identity) => signed_host(&runner, &work.join("signed"), identity, &id)?,
+                None => runner,
+            };
             let dir = run.join("run/nsh");
             resources(&dir)?;
+            if target == Target::Linux {
+                dev_desktop_entry(&id, &runner);
+            }
             let mut command = Command::new(&runner);
             command.env("NSH_APP_DIR", &dir);
             if cfg!(target_os = "macos") {
@@ -512,6 +595,7 @@ fn run_rust_app(
         }
         Target::Android => {
             use crate::android;
+            let id = android::derive_application_id(&id)?;
             let sdk = android::Sdk::find()?;
             let serial = android::device(&sdk, device)?;
             let env = android_app_env(&config);
@@ -545,7 +629,7 @@ fn run_rust_app(
         }
         Target::Web => {
             crate::runtime::web(crate::runtime::WebKind::Dev, true)?.context("no web runtime")?;
-            let session = DevSession::start(&entry, listen, false, None)?;
+            let session = DevSession::start(&entry, listen, false, None, None)?;
             session.print_web_url();
             session.watch(|| Ok(false))
         }
@@ -567,8 +651,10 @@ fn package_for_run(
         target,
         out,
         config,
+        id: None,
         sign: None,
         profiles: &[],
+        installer_sign: None,
         keystore: None,
         abis,
         format: crate::android::Format::Apk,
@@ -576,6 +662,7 @@ fn package_for_run(
         run: false,
         device: None,
         asset_url: None,
+        shared_runtime: false,
         development: true,
     })
 }
@@ -631,6 +718,7 @@ fn run_tui(
         trace,
         fps,
         points_per_cell,
+        sign: _,
     } = flags;
     let config = crate::package::read_config(entry)?;
     let cells = points_per_cell
@@ -641,7 +729,7 @@ fn run_tui(
     fs::create_dir_all(work)?;
     let path = work.join("tui.log");
     let building = ui::Step::start(format!("building {}", ui::path(entry)));
-    let session = DevSession::start(entry, listen, release, limits)?;
+    let session = DevSession::start(entry, listen, release, limits, None)?;
     building.finish();
     // A Rust root also uses the development host, which receives the Root event.
     let host = crate::runtime::test_host(Platform::Tui)?;
@@ -817,47 +905,57 @@ fn run_android(
     device: Option<&str>,
 ) -> anyhow::Result<()> {
     use crate::android;
+    let config = crate::package::read_config(entry)?;
+    let app_id = config
+        .id
+        .as_deref()
+        .map(android::derive_application_id)
+        .transpose()?;
+    let package = app_id.as_deref().unwrap_or(BUNDLE_ID);
     let sdk = android::Sdk::find()?;
     let serial = android::device(&sdk, device)?;
     // As on iOS: the host of a previous session must not connect first.
-    let _ = android::adb(&sdk, &serial, &["shell", "am", "force-stop", BUNDLE_ID]);
-    let session = DevSession::start(entry, listen, release, limits)?;
+    let _ = android::adb(&sdk, &serial, &["shell", "am", "force-stop", package]);
+    let session = DevSession::start(entry, listen, release, limits, app_id.as_deref())?;
     let abis = android::dev_abis(&sdk, &serial)?;
     let runtime = crate::runtime::android(true, &abis)?;
-    let config = crate::package::read_config(entry)?.android;
     install_android_host(
         &sdk,
         &serial,
         work,
         &runtime,
         &abis,
-        Some(&AppLibraries {
-            libraries: &config.libraries,
-            placeholders: &config.manifest_placeholders,
-            target_sdk: config.target_sdk()?,
+        Some(&AndroidHostConfig {
+            package,
+            libraries: &config.android.libraries,
+            placeholders: &config.android.manifest_placeholders,
+            target_sdk: config.android.target_sdk()?,
         }),
     )?;
     // The device reaches the dev server on its own 127.0.0.1 through
     // `adb reverse`, until the run ends.
     let _reverse = android::Reverse::add(&sdk, &serial, session.port())?;
     let url = session.loopback_url();
-    let mut start = android::dev_start("com.longbridge.nsh.host/com.longbridge.nsh.DevActivity");
+    let activity = format!("{package}/com.longbridge.nsh.DevActivity");
+    let mut start = android::dev_start(&activity);
     start.extend(["--es", "url", &url]);
     if trace {
         start.extend(["--ez", "trace", "true"]);
     }
-    let env = android_app_env(&crate::package::read_config(entry)?);
+    let env = android_app_env(&config);
     start.extend(env.iter().map(String::as_str));
     let step = ui::Step::start("launching the development host");
     android::adb(&sdk, &serial, &start)?;
     step.finish();
     let result = session.watch(|| Ok(false));
-    let _ = android::adb(&sdk, &serial, &["shell", "am", "force-stop", BUNDLE_ID]);
+    let _ = android::adb(&sdk, &serial, &["shell", "am", "force-stop", package]);
     result
 }
 
 /// What one app gives the Android development host it runs in.
-pub(crate) struct AppLibraries<'a> {
+pub(crate) struct AndroidHostConfig<'a> {
+    /// The package the host is installed as.
+    package: &'a str,
     /// `nsh.json` `android.libraries`, which go before its crates'.
     pub(crate) libraries: &'a [crate::android::Library],
     /// `nsh.json` `android.manifestPlaceholders`.
@@ -879,15 +977,14 @@ pub(crate) fn install_android_host(
     work: &Path,
     runtime: &Path,
     abis: &[String],
-    app: Option<&AppLibraries<'_>>,
+    app: Option<&AndroidHostConfig<'_>>,
 ) -> anyhow::Result<()> {
     use crate::android::{self, Apk, Signing};
     let apk_path = work.join("android/NshDev.apk");
     fs::create_dir_all(apk_path.parent().context("apk dir")?)?;
     let stamp = work.join("android/runtime.stamp");
-    // Every app's development host is the same package: another app's run
-    // (an app with its own Rust crate has its own runtime) or another
-    // device replaces what this app installed. The device's install time
+    let package = app.map_or(BUNDLE_ID, |app| app.package);
+    // Apps can share the same host package on a device. Its install time
     // tells whether the host there is still the one this app installed.
     let installed = work.join("android/installed");
     // What the app's crates declare for the manifest (the apps they start,
@@ -898,6 +995,9 @@ pub(crate) fn install_android_host(
         crate::module_meta::Platform::Android,
     );
     let mut version = runtime_version(runtime, abis)?;
+    if package != BUNDLE_ID {
+        version.push_str(&format!("\npackage {package}"));
+    }
     for line in meta
         .android_permissions
         .iter()
@@ -942,7 +1042,7 @@ pub(crate) fn install_android_host(
         android::build_apk(
             sdk,
             &Apk {
-                package: BUNDLE_ID,
+                package,
                 label: APP_NAME,
                 version_name: "0.1.0",
                 version_code: 1,
@@ -950,6 +1050,7 @@ pub(crate) fn install_android_host(
                 activity: "com.longbridge.nsh.DevActivity",
                 dev: true,
                 cleartext: true,
+                backup: true,
                 notifications: true,
                 // The host runs any app: its pages may capture media.
                 microphone: true,
@@ -982,21 +1083,19 @@ pub(crate) fn install_android_host(
         let _ = fs::remove_file(&installed);
         fs::write(&stamp, &version)?;
     }
-    let on_device =
-        |sdk: &android::Sdk| installed_host(sdk, serial).map(|time| format!("{serial} {time}"));
+    let on_device = |sdk: &android::Sdk| {
+        installed_host(sdk, serial, package).map(|time| format!("{serial} {time}"))
+    };
     let current = fs::read_to_string(&installed).ok();
     if current.is_none() || current != on_device(sdk) {
         let step = ui::Step::start(format!("installing it on {serial}"));
-        // The host keeps only what apps under test and in development
-        // write, which they start without again.
-        android::install(
-            sdk,
-            serial,
-            &apk_path,
-            BUNDLE_ID,
-            &["-r", "-t"],
-            android::AppData::Disposable,
-        )?;
+        // An app's package can already hold its data.
+        let data = if package == BUNDLE_ID {
+            android::AppData::Disposable
+        } else {
+            android::AppData::Kept
+        };
+        android::install(sdk, serial, &apk_path, package, &["-r", "-t"], data)?;
         step.done(format!(
             "installed the Android development host on {serial}"
         ));
@@ -1012,9 +1111,8 @@ pub(crate) fn install_android_host(
 
 /// When the development host on device `serial` was installed or last
 /// updated (`dumpsys package`), if it is there.
-fn installed_host(sdk: &crate::android::Sdk, serial: &str) -> Option<String> {
-    let text =
-        crate::android::adb(sdk, serial, &["shell", "dumpsys", "package", BUNDLE_ID]).ok()?;
+fn installed_host(sdk: &crate::android::Sdk, serial: &str, package: &str) -> Option<String> {
+    let text = crate::android::adb(sdk, serial, &["shell", "dumpsys", "package", package]).ok()?;
     text.lines()
         .find_map(|line| line.trim().strip_prefix("lastUpdateTime="))
         .map(str::to_owned)
@@ -1050,8 +1148,8 @@ fn runtime_version(runtime: &Path, abis: &[String]) -> anyhow::Result<String> {
 }
 
 /// Creates (or refreshes) `<work>/NshDev.app` around the host binary, with
-/// the languages of the app whose `nsh.json` is `config` (`locales`,
-/// `ios.infoPlistStrings`).
+/// the `ios.infoPlist` keys and languages of the app whose `nsh.json` is
+/// `config` (`locales`, `ios.infoPlistStrings`).
 fn package_catalyst(
     work: &Path,
     host: &Path,
@@ -1062,14 +1160,14 @@ fn package_catalyst(
     let macos = contents.join("MacOS");
     fs::create_dir_all(&macos)?;
     let meta = crate::module_meta::for_dev_host(
-        "aarch64-apple-ios-macabi",
+        crate::runtime::MAC_CATALYST_TRIPLE,
         crate::module_meta::Platform::Ios,
     );
     let strings = dev_host_strings(config, &meta)?;
     let localized = localized_files(&strings);
     fs::write(
         contents.join("Info.plist"),
-        with_crates_info(info_plist(Target::Catalyst), &meta, config, &strings)?,
+        dev_host_info(info_plist(Target::Catalyst), &meta, config, &strings)?,
     )?;
     crate::apple::write_localized_info(&contents.join("Resources"), &localized)?;
     install_binary(host, &macos.join("nsh-ios-host"))?;
@@ -1077,27 +1175,66 @@ fn package_catalyst(
 }
 
 /// Creates (or refreshes) `<work>/ios/NshDev.app`, a flat iOS app bundle,
-/// signed ad hoc (the simulator requires a signature), with the languages
-/// of the app whose `nsh.json` is `config`, as [`package_catalyst`], and its
-/// `ios.entitlements` and `ios.extensions`.
+/// signed ad hoc (the simulator requires a signature), with the
+/// `ios.infoPlist` keys and languages of the app whose `nsh.json` is
+/// `config`, as [`package_catalyst`], and its `ios.entitlements` and
+/// `ios.extensions`.
 pub(crate) fn package_ios(
     work: &Path,
     host: &Path,
     config: &crate::package::AppConfig,
 ) -> anyhow::Result<PathBuf> {
+    let meta = crate::module_meta::for_dev_host(
+        crate::runtime::IOS_SIMULATOR_TRIPLE,
+        crate::module_meta::Platform::Ios,
+    );
+    let embedded_entitlements = crate::rust_app::current().is_some();
+    package_ios_with(
+        work,
+        host,
+        config,
+        &meta,
+        embedded_entitlements,
+        |app, extensions, entitlements_file| {
+            // The app's signature seals its extensions': they
+            // are signed first.
+            crate::app_extensions::sign_ad_hoc(extensions, &work.join("ios"))?;
+            let mut codesign = Command::new("codesign");
+            codesign.args(["--force", "--sign", "-", "--timestamp=none"]);
+            if entitlements_file.exists() {
+                codesign.arg("--entitlements").arg(entitlements_file);
+            }
+            let status = codesign
+                .arg(app)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .context("run codesign")?;
+            if !status.success() {
+                bail!("codesign failed for {}", app.display());
+            }
+            Ok(())
+        },
+    )
+}
+
+fn package_ios_with(
+    work: &Path,
+    host: &Path,
+    config: &crate::package::AppConfig,
+    meta: &crate::module_meta::ModuleMeta,
+    embedded_entitlements: bool,
+    sign: impl FnOnce(&Path, &[crate::app_extensions::Embedded], &Path) -> anyhow::Result<()>,
+) -> anyhow::Result<PathBuf> {
     let app = work.join("ios").join(format!("{APP_NAME}.app"));
     fs::create_dir_all(&app)?;
     // The signature seals the Info.plist and the other languages' strings
-    // too: one changed (the app's crates declare other keys, the app
-    // translates them anew) is signed again, as a new binary is.
+    // too: one changed (nsh.json or the app's crates declare other keys, the
+    // app translates them anew) is signed again, as a new binary is.
     let plist = app.join("Info.plist");
-    let meta = crate::module_meta::for_dev_host(
-        "aarch64-apple-ios-sim",
-        crate::module_meta::Platform::Ios,
-    );
-    let strings = dev_host_strings(config, &meta)?;
+    let strings = dev_host_strings(config, meta)?;
     let localized = localized_files(&strings);
-    let info = with_crates_info(info_plist(Target::Ios), &meta, config, &strings)?;
+    let info = dev_host_info(info_plist(Target::Ios), meta, config, &strings)?;
     let info_changed = fs::read_to_string(&plist).ok().as_deref() != Some(info.as_str());
     if info_changed {
         fs::write(&plist, &info)?;
@@ -1105,20 +1242,28 @@ pub(crate) fn package_ios(
     let strings_changed = crate::apple::write_localized_info(&app, &localized)?;
     let installed = install_binary(host, &app.join("nsh-ios-host"))?;
     let (extensions, extensions_changed) = dev_host_extensions(config, &app, &info)?;
-    // The app's entitlements, as its simulator package has them: an app
-    // group the host shares with the app's extensions, for one.
-    let entitlements = config.ios.entitlements(crate::apple::ApplePlatform::Ios)?;
+    // When the simulator host was built through `RustApp`, it already embeds
+    // the unified simulated entitlements in Mach-O `__TEXT,__entitlements`.
+    // Passing `--entitlements` to ad-hoc `codesign` would split entitlements
+    // across two stores and fail AMFI on restricted keys (such as
+    // `keychain-access-groups` or `aps-environment`) on Apple Silicon
+    // simulators. Prebuilt pure-TSX hosts keep signing with `--entitlements`.
     let entitlements_file = work.join("ios").join(format!("{APP_NAME}.entitlements"));
-    let entitlements_changed = if entitlements.is_empty() {
+    let entitlements_changed = if embedded_entitlements {
         fs::remove_file(&entitlements_file).is_ok()
     } else {
-        let mut xml = Vec::new();
-        plist::Value::Dictionary(entitlements).to_writer_xml(&mut xml)?;
-        let changed = fs::read(&entitlements_file).ok() != Some(xml.clone());
-        if changed {
-            fs::write(&entitlements_file, &xml)?;
+        let entitlements = config.ios.entitlements(crate::apple::ApplePlatform::Ios)?;
+        if entitlements.is_empty() {
+            fs::remove_file(&entitlements_file).is_ok()
+        } else {
+            let mut xml = Vec::new();
+            plist::Value::Dictionary(entitlements).to_writer_xml(&mut xml)?;
+            let changed = fs::read(&entitlements_file).ok() != Some(xml.clone());
+            if changed {
+                fs::write(&entitlements_file, &xml)?;
+            }
+            changed
         }
-        changed
     };
     if installed
         || info_changed
@@ -1127,23 +1272,7 @@ pub(crate) fn package_ios(
         || entitlements_changed
         || !app.join("_CodeSignature").exists()
     {
-        // The app's signature seals its extensions': they
-        // are signed first.
-        crate::app_extensions::sign_ad_hoc(&extensions, &work.join("ios"))?;
-        let mut codesign = Command::new("codesign");
-        codesign.args(["--force", "--sign", "-", "--timestamp=none"]);
-        if entitlements_file.exists() {
-            codesign.arg("--entitlements").arg(&entitlements_file);
-        }
-        let status = codesign
-            .arg(&app)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .context("run codesign")?;
-        if !status.success() {
-            bail!("codesign failed for {}", app.display());
-        }
+        sign(&app, &extensions, &entitlements_file)?;
     }
     Ok(app)
 }
@@ -1198,6 +1327,97 @@ fn is_stale(src: &Path, dest: &Path) -> anyhow::Result<bool> {
     };
     let src_meta = fs::metadata(src)?;
     Ok(src_meta.len() != dest_meta.len() || src_meta.modified()? > dest_meta.modified()?)
+}
+
+/// The macOS host `host` signed with `identity` (`nsh run --sign`), under
+/// the app's `id` as its code signing identifier, which a package's
+/// executable has too. An ad hoc signature names the binary's hash, new
+/// with every build; one made with a certificate names the identifier and
+/// the certificate, so what macOS grants the app's signature (access to
+/// its keychain items) holds across rebuilds.
+///
+/// The signed host is a copy in `dir`: the host may be an installed nsh's
+/// runtime, which every app runs. It is signed again when the host changes
+/// (Cargo built it anew) or the identity or id does.
+fn signed_host(host: &Path, dir: &Path, identity: &str, id: &str) -> anyhow::Result<PathBuf> {
+    signed_copy(host, dir, &format!("{identity}\n{id}"), |file| {
+        let step = ui::Step::start(format!("signing the development host as {identity}"));
+        let output = Command::new("codesign")
+            .args(dev_host_codesign_args(file, identity, id))
+            .stdout(Stdio::null())
+            .output()
+            .context("run codesign")?;
+        if !output.status.success() {
+            bail!(
+                "codesign failed for {}: {}",
+                host.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        step.finish();
+        Ok(())
+    })
+}
+
+/// `codesign`'s arguments for the development host. Unlike a package's
+/// ([`crate::package::codesign_macos_args`]) it has no Hardened Runtime,
+/// which would keep debuggers from attaching, and no secure timestamp,
+/// which would ask Apple's server on every rebuild.
+fn dev_host_codesign_args(file: &Path, identity: &str, id: &str) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = [
+        "--force",
+        "--sign",
+        identity,
+        "--identifier",
+        id,
+        "--timestamp=none",
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    args.push(file.as_os_str().to_owned());
+    args
+}
+
+/// `host` copied into `dir` and signed there by `sign`, unless the copy
+/// there was made from this very build with the same `key` (what it is
+/// signed as). It is signed under a temporary name, then renamed over the
+/// last one, which a host still running maps: the kernel kills a process
+/// whose code changes under it.
+fn signed_copy(
+    host: &Path,
+    dir: &Path,
+    key: &str,
+    sign: impl FnOnce(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<PathBuf> {
+    let name = host.file_name().context("the host's file name")?;
+    let with_suffix = |suffix: &str| {
+        let mut name = name.to_owned();
+        name.push(suffix);
+        dir.join(name)
+    };
+    let dest = dir.join(name);
+    let stamp_file = with_suffix(".signed");
+    let meta = fs::metadata(host).with_context(|| format!("read {}", host.display()))?;
+    let modified = meta
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let stamp = format!("{key}\n{}\n{modified}\n", meta.len());
+    if dest.exists() && fs::read_to_string(&stamp_file).is_ok_and(|s| s == stamp) {
+        return Ok(dest);
+    }
+    fs::create_dir_all(dir)?;
+    let tmp = with_suffix(".tmp");
+    fs::copy(host, &tmp).with_context(|| format!("copy {}", host.display()))?;
+    if let Err(e) = sign(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, &dest)?;
+    fs::write(&stamp_file, stamp)?;
+    Ok(dest)
 }
 
 pub(crate) fn simctl(args: &[&str]) -> anyhow::Result<String> {
@@ -1489,23 +1709,29 @@ fn localized_files(
         .collect()
 }
 
-/// The development host's `Info.plist` with the keys the app's crates
-/// declare (`meta`, [`crate::module_meta`]) that it does not set, and the
-/// app's languages declared as its packages declare them: its `locales`
-/// (`config`) and those its `Info.plist` strings (`strings`) have text in
-/// ([`crate::package::bundle_languages`]).
-fn with_crates_info(
+/// The development host's `Info.plist` with the keys the app (`config`'s
+/// `ios.infoPlist`) and its crates (`meta`, [`crate::module_meta`]) declare,
+/// and the app's languages declared as its packages declare them: its
+/// `locales` (`config`) and those its `Info.plist` strings (`strings`) have
+/// text in ([`crate::package::bundle_languages`]).
+///
+/// The app's keys win over its crates' (arrays joined, as in packages), and
+/// both override the host's default `WEB_MEDIA_USAGE_DESCRIPTIONS`
+/// placeholders while keeping the host's own keys intact.
+fn dev_host_info(
     plist: String,
     meta: &crate::module_meta::ModuleMeta,
     config: &crate::package::AppConfig,
     strings: &serde_json::Map<String, serde_json::Value>,
 ) -> anyhow::Result<String> {
     let languages = crate::package::bundle_languages(&config.localizations, strings);
-    if meta.ios_info.is_empty() && languages.is_empty() {
+    if config.ios.info_plist.is_empty() && meta.ios_info.is_empty() && languages.is_empty() {
         return Ok(plist);
     }
-    let crates = crate::apple::AppleConfig {
-        info_plist: meta.ios_info.clone(),
+    let mut merged = config.ios.info_plist.clone();
+    crate::module_meta::under(&mut merged, &meta.ios_info);
+    let entries = crate::apple::AppleConfig {
+        info_plist: merged,
         ..Default::default()
     }
     .info_plist(crate::apple::ApplePlatform::Ios)?;
@@ -1513,17 +1739,24 @@ fn with_crates_info(
     let dict = value
         .as_dictionary_mut()
         .context("the host's Info.plist is a dictionary")?;
-    for (key, value) in crates {
-        if !dict.contains_key(&key) {
+    for (key, value) in entries {
+        let is_web_media_usage = crate::package::WEB_MEDIA_USAGE_DESCRIPTIONS
+            .iter()
+            .any(|(_, usage_key, _)| *usage_key == key);
+        if is_web_media_usage || !dict.contains_key(&key) {
             dict.insert(key, value);
         }
     }
     if !languages.is_empty() {
-        dict.insert("CFBundleDevelopmentRegion".into(), "en".into());
-        dict.insert(
-            "CFBundleLocalizations".into(),
-            plist::Value::Array(languages.into_iter().map(plist::Value::String).collect()),
-        );
+        if !dict.contains_key("CFBundleDevelopmentRegion") {
+            dict.insert("CFBundleDevelopmentRegion".into(), "en".into());
+        }
+        if !dict.contains_key("CFBundleLocalizations") {
+            dict.insert(
+                "CFBundleLocalizations".into(),
+                plist::Value::Array(languages.into_iter().map(plist::Value::String).collect()),
+            );
+        }
     }
     let mut out = Vec::new();
     value.to_writer_xml(&mut out)?;
@@ -1556,8 +1789,8 @@ fn info_plist(target: Target) -> String {
         }
     };
     // The host runs any app: its pages may capture media. What the app's
-    // crates use (`nsh-extra`'s `speech`) they declare
-    // (`with_crates_info`).
+    // `nsh.json` and crates (`nsh-extra`'s `speech`) declare overrides these
+    // defaults (`dev_host_info`).
     let usage = crate::package::WEB_MEDIA_USAGE_DESCRIPTIONS
         .iter()
         .map(|(_, key, text)| format!("<key>{key}</key><string>{text}</string>"))
@@ -1585,6 +1818,109 @@ fn info_plist(target: Target) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// `nsh run --sign` signs a copy of the host, once per build of it
+    /// and identity: a run that changed nothing starts the host it signed
+    /// last time, and the host itself (an installed runtime) is untouched.
+    #[test]
+    fn the_signed_host_is_a_copy_signed_once_per_build_and_identity() {
+        let dir = std::env::temp_dir().join(format!("nsh-signed-host-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = dir.join("nsh-macos-host");
+        std::fs::write(&host, "build 1").unwrap();
+        let signed = dir.join("signed");
+        let signs = std::cell::Cell::new(0);
+        let sign = |key: &str| {
+            super::signed_copy(&host, &signed, key, |file| {
+                signs.set(signs.get() + 1);
+                let mut text = std::fs::read_to_string(file)?;
+                text.push_str(" signed");
+                std::fs::write(file, text)?;
+                Ok(())
+            })
+            .unwrap()
+        };
+        let copy = sign("A\ncom.example.app");
+        assert_eq!(copy, signed.join("nsh-macos-host"));
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "build 1 signed");
+        assert_eq!(std::fs::read_to_string(&host).unwrap(), "build 1");
+        assert_eq!(signs.get(), 1);
+        // Nothing changed: the copy signed last time.
+        sign("A\ncom.example.app");
+        assert_eq!(signs.get(), 1);
+        // Another identity.
+        sign("B\ncom.example.app");
+        assert_eq!(signs.get(), 2);
+        // A new build.
+        std::fs::write(&host, "build 2!").unwrap();
+        sign("B\ncom.example.app");
+        assert_eq!(signs.get(), 3);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "build 2! signed");
+        // A failed signature leaves no copy behind, and the next run tries again.
+        std::fs::write(&host, "build 3!!").unwrap();
+        assert!(
+            super::signed_copy(&host, &signed, "B\ncom.example.app", |_| anyhow::bail!(
+                "no"
+            ))
+            .is_err()
+        );
+        assert!(!signed.join("nsh-macos-host.tmp").exists());
+        sign("B\ncom.example.app");
+        assert_eq!(signs.get(), 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Signed under the app's id, with no Hardened Runtime and no secure
+    /// timestamp (a package has both).
+    #[test]
+    fn the_development_host_is_signed_under_the_app_id() {
+        let args = super::dev_host_codesign_args(
+            std::path::Path::new("/w/.nsh/signed/host"),
+            "Apple Development: A (TEAM)",
+            "com.example.app",
+        );
+        assert_eq!(
+            args,
+            [
+                "--force",
+                "--sign",
+                "Apple Development: A (TEAM)",
+                "--identifier",
+                "com.example.app",
+                "--timestamp=none",
+                "/w/.nsh/signed/host",
+            ]
+        );
+    }
+
+    #[test]
+    fn dev_desktop_entry_never_replaces_an_installed_one() {
+        let dir = std::env::temp_dir().join(format!("nsh-dev-desktop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("com.example.a.desktop");
+        super::write_dev_desktop_entry(&dir, "com.example.a", std::path::Path::new("/x/host"))
+            .unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("NoDisplay=true") && written.contains("Exec=/x/host"));
+        // Rewritten for a new host.
+        super::write_dev_desktop_entry(&dir, "com.example.a", std::path::Path::new("/y/host"))
+            .unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("Exec=/y/host")
+        );
+        // The app's installed entry stays.
+        std::fs::write(&path, "[Desktop Entry]\nName=A\n").unwrap();
+        super::write_dev_desktop_entry(&dir, "com.example.a", std::path::Path::new("/y/host"))
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[Desktop Entry]\nName=A\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use clap::ValueEnum as _;
 
     use super::{
@@ -1750,6 +2086,18 @@ mod tests {
         assert_eq!(network, [Target::Ios, Target::Android, Target::Web]);
     }
 
+    /// The OS whose nshm a target links (`nsh.json` `"targets"`): Catalyst
+    /// runs the iOS backend, GPUI and the terminal this machine's.
+    #[test]
+    fn targets_run_on_the_os_platform_os_names() {
+        use nsh_core::platform::Os;
+        assert_eq!(Target::Catalyst.os(), Os::Ios);
+        assert_eq!(Target::Ios.os(), Os::Ios);
+        assert_eq!(Target::Web.os(), Os::Web);
+        assert_eq!(Target::Gpui.os(), Target::native().os());
+        assert_eq!(Target::Tui.os(), Target::native().os());
+    }
+
     #[test]
     fn android_rejects_bind_hosts_that_adb_reverse_cannot_reach() {
         use std::net::Ipv4Addr;
@@ -1893,8 +2241,7 @@ mod tests {
             "\"NSCameraUsageDescription\" = \"用相机拍照。\";\n"
         );
         let info =
-            super::with_crates_info(super::info_plist(Target::Ios), &meta, &config, &strings)
-                .unwrap();
+            super::dev_host_info(super::info_plist(Target::Ios), &meta, &config, &strings).unwrap();
         let info = plist::Value::from_reader_xml(info.as_bytes()).unwrap();
         let languages: Vec<&str> = info.as_dictionary().unwrap()["CFBundleLocalizations"]
             .as_array()
@@ -1907,7 +2254,7 @@ mod tests {
         let plain = crate::package::AppConfig::default();
         let none = crate::module_meta::ModuleMeta::default();
         assert_eq!(
-            super::with_crates_info(
+            super::dev_host_info(
                 super::info_plist(Target::Ios),
                 &none,
                 &plain,
@@ -1916,5 +2263,436 @@ mod tests {
             .unwrap(),
             super::info_plist(Target::Ios)
         );
+    }
+
+    #[test]
+    fn dev_host_applies_app_ios_info_plist_and_overrides_web_media_usage() {
+        let config: crate::package::AppConfig = serde_json::from_value(serde_json::json!({
+            "ios": {
+                "infoPlist": {
+                    "UISupportedInterfaceOrientations": [
+                        "UIInterfaceOrientationLandscapeLeft",
+                        "UIInterfaceOrientationLandscapeRight"
+                    ],
+                    "NSLocalNetworkUsageDescription": "Connect to local devices.",
+                    "ITSAppUsesNonExemptEncryption": false,
+                    "NSMicrophoneUsageDescription": "Record voice commands.",
+                    "NSCameraUsageDescription": "Scan documents."
+                }
+            }
+        }))
+        .unwrap();
+        let meta = crate::module_meta::ModuleMeta::default();
+        for target in [Target::Ios, Target::Catalyst] {
+            let xml = super::dev_host_info(
+                super::info_plist(target),
+                &meta,
+                &config,
+                &Default::default(),
+            )
+            .unwrap();
+            let dict = plist::Value::from_reader_xml(xml.as_bytes())
+                .unwrap()
+                .into_dictionary()
+                .unwrap();
+            assert_eq!(
+                dict["UISupportedInterfaceOrientations"],
+                plist::Value::Array(vec![
+                    "UIInterfaceOrientationLandscapeLeft".into(),
+                    "UIInterfaceOrientationLandscapeRight".into(),
+                ])
+            );
+            assert_eq!(
+                dict["NSLocalNetworkUsageDescription"].as_string(),
+                Some("Connect to local devices.")
+            );
+            assert_eq!(
+                dict["ITSAppUsesNonExemptEncryption"].as_boolean(),
+                Some(false)
+            );
+            assert_eq!(
+                dict["NSMicrophoneUsageDescription"].as_string(),
+                Some("Record voice commands.")
+            );
+            assert_eq!(
+                dict["NSCameraUsageDescription"].as_string(),
+                Some("Scan documents.")
+            );
+        }
+
+        // Customizing one web media description keeps the default placeholder for the other.
+        let partial: crate::package::AppConfig = serde_json::from_value(serde_json::json!({
+            "ios": {
+                "infoPlist": {
+                    "NSMicrophoneUsageDescription": "Custom microphone prompt."
+                }
+            }
+        }))
+        .unwrap();
+        let xml = super::dev_host_info(
+            super::info_plist(Target::Ios),
+            &meta,
+            &partial,
+            &Default::default(),
+        )
+        .unwrap();
+        let dict = plist::Value::from_reader_xml(xml.as_bytes())
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            dict["NSMicrophoneUsageDescription"].as_string(),
+            Some("Custom microphone prompt.")
+        );
+        assert_eq!(
+            dict["NSCameraUsageDescription"].as_string(),
+            Some("The app's web pages use the camera.")
+        );
+    }
+
+    #[test]
+    fn dev_host_info_prefers_app_over_crates_and_crates_over_defaults() {
+        let mut meta = crate::module_meta::ModuleMeta::default();
+        meta.ios_info.insert(
+            "NSCameraUsageDescription".into(),
+            "Crate camera usage.".into(),
+        );
+        meta.ios_info.insert(
+            "NSSpeechRecognitionUsageDescription".into(),
+            "Crate speech usage.".into(),
+        );
+        meta.ios_info.insert(
+            "NSMicrophoneUsageDescription".into(),
+            "Crate microphone usage.".into(),
+        );
+        meta.ios_info.insert(
+            "NSPhotoLibraryUsageDescription".into(),
+            "Crate photo library usage.".into(),
+        );
+        meta.ios_info.insert(
+            "LSApplicationQueriesSchemes".into(),
+            serde_json::json!(["whatsapp", "weixin"]),
+        );
+
+        // Crate metadata alone overrides the web media default placeholder.
+        let empty_config = crate::package::AppConfig::default();
+        let crate_only_xml = super::dev_host_info(
+            super::info_plist(Target::Ios),
+            &meta,
+            &empty_config,
+            &Default::default(),
+        )
+        .unwrap();
+        let crate_only_dict = plist::Value::from_reader_xml(crate_only_xml.as_bytes())
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            crate_only_dict["NSCameraUsageDescription"].as_string(),
+            Some("Crate camera usage.")
+        );
+        assert_eq!(
+            crate_only_dict["NSSpeechRecognitionUsageDescription"].as_string(),
+            Some("Crate speech usage.")
+        );
+
+        // App nsh.json wins over crate scalars, joins arrays without duplicates (app first),
+        // and keeps explicit CFBundleLocalizations over computed defaults.
+        let mut config: crate::package::AppConfig = serde_json::from_value(serde_json::json!({
+            "ios": {
+                "infoPlist": {
+                    "NSMicrophoneUsageDescription": "App microphone usage.",
+                    "NSPhotoLibraryUsageDescription": "App photo library usage.",
+                    "LSApplicationQueriesSchemes": ["tel", "weixin"],
+                    "CFBundleLocalizations": ["fr", "de"]
+                }
+            }
+        }))
+        .unwrap();
+        config.localizations = vec!["ja".into()];
+        let xml = super::dev_host_info(
+            super::info_plist(Target::Ios),
+            &meta,
+            &config,
+            &Default::default(),
+        )
+        .unwrap();
+        let dict = plist::Value::from_reader_xml(xml.as_bytes())
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            dict["NSMicrophoneUsageDescription"].as_string(),
+            Some("App microphone usage.")
+        );
+        assert_eq!(
+            dict["NSPhotoLibraryUsageDescription"].as_string(),
+            Some("App photo library usage.")
+        );
+        assert_eq!(
+            dict["NSCameraUsageDescription"].as_string(),
+            Some("Crate camera usage.")
+        );
+        assert_eq!(
+            dict["NSSpeechRecognitionUsageDescription"].as_string(),
+            Some("Crate speech usage.")
+        );
+        assert_eq!(
+            dict["LSApplicationQueriesSchemes"],
+            plist::Value::Array(vec!["tel".into(), "weixin".into(), "whatsapp".into()])
+        );
+        assert_eq!(
+            dict["CFBundleLocalizations"],
+            plist::Value::Array(vec!["fr".into(), "de".into()])
+        );
+    }
+
+    #[test]
+    fn dev_host_info_protects_reserved_and_host_keys() {
+        for key in [
+            "CFBundleExecutable",
+            "CFBundleIdentifier",
+            "CFBundleName",
+            "CFBundlePackageType",
+            "CFBundleSupportedPlatforms",
+            "UIApplicationSupportsMultipleScenes",
+        ] {
+            let mut config = crate::package::AppConfig::default();
+            config.ios.info_plist.insert(key.into(), "custom".into());
+            let err = super::dev_host_info(
+                super::info_plist(Target::Ios),
+                &crate::module_meta::ModuleMeta::default(),
+                &config,
+                &Default::default(),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(key),
+                "expected error mentioning {key}, got: {err}"
+            );
+
+            let mut meta = crate::module_meta::ModuleMeta::default();
+            meta.ios_info.insert(key.into(), "custom".into());
+            let err = super::dev_host_info(
+                super::info_plist(Target::Ios),
+                &meta,
+                &crate::package::AppConfig::default(),
+                &Default::default(),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(key),
+                "expected crate error mentioning {key}, got: {err}"
+            );
+        }
+
+        // Host-owned template keys stay protected on iOS.
+        let ios_host_keys: crate::package::AppConfig = serde_json::from_value(serde_json::json!({
+            "ios": {
+                "infoPlist": {
+                    "NSAppTransportSecurity": { "NSAllowsArbitraryLoads": true },
+                    "UIDeviceFamily": [1],
+                    "MinimumOSVersion": "16.0",
+                    "UILaunchScreen": { "UIColorName": "CustomBg" }
+                }
+            }
+        }))
+        .unwrap();
+        let ios_xml = super::dev_host_info(
+            super::info_plist(Target::Ios),
+            &crate::module_meta::ModuleMeta::default(),
+            &ios_host_keys,
+            &Default::default(),
+        )
+        .unwrap();
+        let ios_dict = plist::Value::from_reader_xml(ios_xml.as_bytes())
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            ios_dict["NSAppTransportSecurity"].as_dictionary().unwrap()["NSAllowsLocalNetworking"]
+                .as_boolean(),
+            Some(true)
+        );
+        assert!(
+            !ios_dict["NSAppTransportSecurity"]
+                .as_dictionary()
+                .unwrap()
+                .contains_key("NSAllowsArbitraryLoads")
+        );
+        assert_eq!(
+            ios_dict["UIDeviceFamily"],
+            plist::Value::Array(vec![1.into(), 2.into()])
+        );
+        assert_eq!(ios_dict["MinimumOSVersion"].as_string(), Some("15.0"));
+        assert!(
+            ios_dict["UILaunchScreen"]
+                .as_dictionary()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Host-owned template keys stay protected on Catalyst.
+        let catalyst_host_keys: crate::package::AppConfig =
+            serde_json::from_value(serde_json::json!({
+                "ios": {
+                    "infoPlist": {
+                        "UIDeviceFamily": [1, 2],
+                        "LSMinimumSystemVersion": "15.0"
+                    }
+                }
+            }))
+            .unwrap();
+        let catalyst_xml = super::dev_host_info(
+            super::info_plist(Target::Catalyst),
+            &crate::module_meta::ModuleMeta::default(),
+            &catalyst_host_keys,
+            &Default::default(),
+        )
+        .unwrap();
+        let catalyst_dict = plist::Value::from_reader_xml(catalyst_xml.as_bytes())
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            catalyst_dict["UIDeviceFamily"],
+            plist::Value::Array(vec![6.into()])
+        );
+        assert_eq!(
+            catalyst_dict["LSMinimumSystemVersion"].as_string(),
+            Some("11.0")
+        );
+    }
+
+    #[test]
+    fn package_ios_skips_rewrite_and_resign_when_info_plist_is_unchanged() {
+        let dir = std::env::temp_dir().join(format!("nsh-package-ios-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = dir.join("nsh-ios-host");
+        std::fs::write(&host, "host v1").unwrap();
+        let work = dir.join("work");
+        let meta = crate::module_meta::ModuleMeta::default();
+        let signs = std::cell::Cell::new(0usize);
+        let package = |cfg: &crate::package::AppConfig| {
+            super::package_ios_with(&work, &host, cfg, &meta, false, |app, _, _| {
+                signs.set(signs.get() + 1);
+                std::fs::create_dir_all(app.join("_CodeSignature"))?;
+                Ok(())
+            })
+            .unwrap()
+        };
+
+        let config_v1: crate::package::AppConfig = serde_json::from_value(serde_json::json!({
+            "ios": {
+                "infoPlist": {
+                    "UISupportedInterfaceOrientations": [
+                        "UIInterfaceOrientationLandscapeLeft",
+                        "UIInterfaceOrientationLandscapeRight"
+                    ],
+                    "NSMicrophoneUsageDescription": "Record voice notes in dev."
+                }
+            }
+        }))
+        .unwrap();
+        let app = package(&config_v1);
+        assert_eq!(signs.get(), 1);
+        let dict = plist::Value::from_file(app.join("Info.plist"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            dict["UISupportedInterfaceOrientations"],
+            plist::Value::Array(vec![
+                "UIInterfaceOrientationLandscapeLeft".into(),
+                "UIInterfaceOrientationLandscapeRight".into(),
+            ])
+        );
+        assert_eq!(
+            dict["NSMicrophoneUsageDescription"].as_string(),
+            Some("Record voice notes in dev.")
+        );
+
+        // Identical inputs must keep info_changed == false and avoid re-signing.
+        package(&config_v1);
+        assert_eq!(signs.get(), 1);
+
+        // Changing ios.infoPlist updates Info.plist and triggers signing once.
+        let config_v2: crate::package::AppConfig = serde_json::from_value(serde_json::json!({
+            "ios": {
+                "infoPlist": {
+                    "UISupportedInterfaceOrientations": [
+                        "UIInterfaceOrientationLandscapeLeft",
+                        "UIInterfaceOrientationLandscapeRight"
+                    ],
+                    "NSMicrophoneUsageDescription": "Record updated voice notes in dev."
+                }
+            }
+        }))
+        .unwrap();
+        package(&config_v2);
+        assert_eq!(signs.get(), 2);
+        let dict_v2 = plist::Value::from_file(app.join("Info.plist"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            dict_v2["NSMicrophoneUsageDescription"].as_string(),
+            Some("Record updated voice notes in dev.")
+        );
+
+        // Identical updated inputs avoid re-signing again.
+        package(&config_v2);
+        assert_eq!(signs.get(), 2);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn package_ios_omits_codesign_entitlements_when_embedded_in_binary() {
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-package-ios-embedded-ent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = dir.join("nsh-ios-host");
+        std::fs::write(&host, "host v1").unwrap();
+        let work = dir.join("work");
+        let meta = crate::module_meta::ModuleMeta::default();
+        let cfg: crate::package::AppConfig = serde_json::from_value(serde_json::json!({
+            "ios": {
+                "entitlements": {
+                    "com.apple.security.application-groups": ["group.com.acme.notes"],
+                    "keychain-access-groups": ["TEAMID.com.acme.shared"]
+                }
+            }
+        }))
+        .unwrap();
+
+        // Prebuilt pure-TSX host (embedded_entitlements = false) writes the
+        // entitlements plist for ad-hoc codesign.
+        let saw_entitlements = std::cell::Cell::new(false);
+        super::package_ios_with(&work, &host, &cfg, &meta, false, |app, _, ent| {
+            saw_entitlements.set(ent.exists());
+            std::fs::create_dir_all(app.join("_CodeSignature"))?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(saw_entitlements.get());
+
+        // RustApp-linked host (embedded_entitlements = true) removes the
+        // codesign entitlements file so ad-hoc codesign runs without
+        // `--entitlements` and avoids AMFI / split-brain conflicts.
+        let saw_entitlements_after = std::cell::Cell::new(true);
+        super::package_ios_with(&work, &host, &cfg, &meta, true, |app, _, ent| {
+            saw_entitlements_after.set(ent.exists());
+            std::fs::create_dir_all(app.join("_CodeSignature"))?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!saw_entitlements_after.get());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

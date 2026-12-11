@@ -26,6 +26,11 @@ pub(crate) struct UpdaterConfig {
     pub(crate) github: Option<String>,
     /// The manifest's URL on a host of the app's own.
     pub(crate) url: Option<String>,
+    /// Lets the app name a manifest at each update check.
+    pub(crate) source: Option<nsh_updater::UpdateSource>,
+    /// Runtime feeds may use plain HTTP on their own origin.
+    #[serde(default)]
+    pub(crate) allow_http: bool,
     /// Other manifests the app's code may check instead, by name
     /// (`checkForUpdate({ channel })`).
     #[serde(default)]
@@ -43,6 +48,12 @@ pub(crate) struct PackagesConfig {
     /// The roots (`nsh keygen`'s `root.pub`, base64) whose certified
     /// release keys sign the app's packages.
     pub(crate) roots: Vec<String>,
+    /// `"runtime"`: the app's code names the feed at each check
+    /// (`checkForPackage({ url })`).
+    pub(crate) source: Option<nsh_updater::PackageSource>,
+    /// Runtime feeds may be plain HTTP, on one origin each.
+    #[serde(default)]
+    pub(crate) allow_http: bool,
 }
 
 /// The app's version, as packages have it.
@@ -61,12 +72,16 @@ fn runtime_config(config: &AppConfig, id: &str) -> anyhow::Result<Option<Config>
     runtime.name = config.name.clone();
     runtime.github = updater.github.clone();
     runtime.url = updater.url.clone();
+    runtime.source = updater.source;
+    runtime.allow_http = updater.allow_http;
     runtime.channels = updater.channels.clone();
     runtime.public_key = updater.public_key.clone();
     runtime.build = Some(config.build.unwrap_or(1).into());
     runtime.packages = updater.packages.as_ref().map(|packages| {
         let mut runtime = Packages::default();
         runtime.roots = packages.roots.iter().map(|r| r.trim().to_owned()).collect();
+        runtime.source = packages.source;
+        runtime.allow_http = packages.allow_http;
         runtime
     });
     runtime.validate().context("nsh.json")?;
@@ -355,14 +370,16 @@ fn notes(args: &[String]) -> anyhow::Result<Notes> {
                 {
                     bail!("--notes: {tag} given twice");
                 }
-                let text = fs::read_to_string(file).with_context(|| format!("read {file}"))?;
+                let text =
+                    fs::read_to_string(file).with_context(|| format!("--notes: read {file}"))?;
                 tagged.push((tag.to_owned(), text.into_bytes()));
             }
             None => {
                 if default.is_some() {
                     bail!("--notes: more than one file without a tag");
                 }
-                default = Some(fs::read_to_string(arg).with_context(|| format!("read {arg}"))?);
+                default =
+                    Some(fs::read_to_string(arg).with_context(|| format!("--notes: read {arg}"))?);
             }
         }
     }
@@ -372,15 +389,34 @@ fn notes(args: &[String]) -> anyhow::Result<Notes> {
     Ok((default, tagged))
 }
 
+/// Why a GitHub manifest without `--base-url` can break: its relative URLs
+/// resolve next to `releases/latest/download/`, which follows the newest
+/// release, so an update checked just before the next release is published
+/// is then looked for in that release. `None`: nothing drifts.
+fn drifting_urls(github: Option<&str>, base_url: Option<&str>) -> Option<String> {
+    let repo = github.filter(|_| base_url.is_none())?;
+    Some(format!(
+        "the archives' URLs are relative to releases/latest/download/, which moves to each new release: \
+         an update checked before the next release is published then fails to download. Pass \
+         --base-url https://github.com/{repo}/releases/download/<tag> with this release's tag"
+    ))
+}
+
 /// `nsh update-manifest`.
 pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
-    let entry = crate::entry::resolve(&dunce::canonicalize(options.entry)?)?;
+    let entry = crate::entry::resolve(&dunce::canonicalize(options.entry)?).with_context(|| {
+        "nsh update-manifest reads the app's nsh.json (its \"updater\", \"id\", \"version\"): \
+         run it in the app's directory, or pass the directory as ENTRY"
+    })?;
     let config = crate::package::read_config(&entry)?;
     let (name, id) = crate::package::release_name_and_id(&entry, &config)?;
     let Some(runtime) = runtime_config(&config, &id)? else {
         bail!("nsh.json has no \"updater\"");
     };
     let version = version(&config);
+    if let Some(warning) = drifting_urls(runtime.github.as_deref(), options.base_url) {
+        ui::warn(warning);
+    }
     let mut platforms = std::collections::BTreeMap::new();
     for archive in options.archives {
         let file = archive
@@ -693,6 +729,46 @@ mod tests {
     }
 
     #[test]
+    fn the_package_keeps_a_shared_runtime_source() {
+        let key = "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=";
+        let config: AppConfig = serde_json::from_str(&format!(
+            r#"{{"version":"1.2.0","updater":{{"publicKey":"{key}","source":"runtime",
+                "allowHttp":true,"packages":{{"roots":["{key}"]}}}}}}"#
+        ))
+        .unwrap();
+        let runtime = runtime_config(&config, "dev.app").unwrap().unwrap();
+        let bytes = serde_json::to_vec(&runtime).unwrap();
+        let shipped = Config::parse(&bytes).unwrap();
+        assert!(!shipped.has_source() && !shipped.runtime_packages());
+        let url = "http://10.0.0.2/latest.json";
+        assert!(shipped.app_feed(url).is_ok());
+        assert!(shipped.package_feed(url).is_ok());
+    }
+
+    #[test]
+    fn the_package_keeps_a_runtime_package_source() {
+        let key = "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=";
+        let config = |packages: &str| -> serde_json::Result<AppConfig> {
+            serde_json::from_str(&format!(
+                r#"{{ "version": "1.2.0", "updater": {{ "publicKey": "{key}",
+                    "packages": {{ "roots": ["{key}"], {packages} }} }} }}"#
+            ))
+        };
+        let runtime = runtime_config(
+            &config(r#""source": "runtime", "allowHttp": true"#).unwrap(),
+            "dev.app",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(runtime.runtime_packages() && !runtime.has_source());
+        assert!(runtime.package_feed("http://10.0.0.2/latest.json").is_ok());
+        // HTTP without a runtime source, and sources it does not know.
+        let fixed = config(r#""allowHttp": true"#).unwrap();
+        assert!(runtime_config(&fixed, "dev.app").is_err());
+        assert!(config(r#""source": "anywhere""#).is_err());
+    }
+
+    #[test]
     fn manifests_offer_a_package_the_app_trusts() {
         let dir = std::env::temp_dir().join(format!("nsh-updater-package-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -732,6 +808,16 @@ mod tests {
         fs::write(&path, bytes).unwrap();
         assert!(package_asset(&path, &runtime, None).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_github_manifest_without_a_base_url_warns() {
+        let warning = drifting_urls(Some("owner/repo"), None).unwrap();
+        assert!(
+            warning.contains("--base-url https://github.com/owner/repo/releases/download/<tag>")
+        );
+        assert!(drifting_urls(Some("owner/repo"), Some("https://x.dev/r")).is_none());
+        assert!(drifting_urls(None, None).is_none());
     }
 
     #[test]

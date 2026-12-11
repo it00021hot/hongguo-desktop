@@ -66,6 +66,10 @@ pub enum Block {
     Paragraph {
         /// Its content.
         content: Vec<Inline>,
+        /// How its lines align (HTML's `<p align="center">`, a block in a
+        /// `<div align="center">`).
+        #[serde(default, skip_serializing_if = "ColumnAlign::is_none")]
+        align: ColumnAlign,
     },
     /// A heading of level 1 to 6.
     Heading {
@@ -77,6 +81,9 @@ pub enum Block {
         /// what links in the document name it by.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         anchor: Option<String>,
+        /// How its lines align, as a paragraph's.
+        #[serde(default, skip_serializing_if = "ColumnAlign::is_none")]
+        align: ColumnAlign,
     },
     /// A quotation, or an alert (GitHub's `> [!NOTE]`).
     Blockquote {
@@ -150,7 +157,37 @@ impl Block {
 
     /// A paragraph of `content`.
     pub fn paragraph(content: Vec<Inline>) -> Self {
-        Block::Paragraph { content }
+        Block::Paragraph {
+            content,
+            align: ColumnAlign::None,
+        }
+    }
+
+    /// Aligns the paragraphs and headings of `blocks` that do not align
+    /// themselves by `align`, at any depth (an aligned HTML container: its
+    /// `text-align` is inherited).
+    pub(crate) fn align_all(blocks: &mut [Block], align: ColumnAlign) {
+        if align.is_none() {
+            return;
+        }
+        for block in blocks {
+            match block {
+                Block::Paragraph { align: own, .. } | Block::Heading { align: own, .. } => {
+                    if own.is_none() {
+                        *own = align;
+                    }
+                }
+                Block::Blockquote { children, .. } | Block::Details { children, .. } => {
+                    Block::align_all(children, align)
+                }
+                Block::List { items, .. } => {
+                    for item in items {
+                        Block::align_all(&mut item.children, align);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The name of its kind (`paragraph`, `codeBlock`; a custom node's
@@ -187,7 +224,7 @@ impl Block {
             }
         };
         match self {
-            Block::Paragraph { content } | Block::Heading { content, .. } => {
+            Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
                 inline_text(content, out)
             }
             Block::Blockquote { children, .. } => blocks(out, children, "\n\n"),
@@ -202,10 +239,7 @@ impl Block {
             Block::CodeBlock(code) => out.push_str(code.code.trim_end_matches('\n')),
             Block::Math { tex } => out.push_str(tex),
             Block::Table(table) => {
-                for (i, row) in std::iter::once(&table.head)
-                    .chain(table.rows.iter())
-                    .enumerate()
-                {
+                for (i, row) in table.all_rows().enumerate() {
                     if i > 0 {
                         out.push('\n');
                     }
@@ -429,7 +463,8 @@ pub struct Table {
     /// The alignment of each column.
     #[serde(default)]
     pub align: Vec<ColumnAlign>,
-    /// The header row's cells.
+    /// The header row's cells; none when the table has no header (an
+    /// HTML table without `<th>` cells).
     pub head: Vec<TableCell>,
     /// The body's rows, each as many cells as the header (Markdown fills
     /// or cuts them to its width).
@@ -438,6 +473,12 @@ pub struct Table {
 }
 
 impl Table {
+    /// Its rows, the header first when it has one.
+    pub(crate) fn all_rows(&self) -> impl Iterator<Item = &Vec<TableCell>> {
+        let head = (!self.head.is_empty()).then_some(&self.head);
+        head.into_iter().chain(&self.rows)
+    }
+
     /// The number of columns.
     pub fn columns(&self) -> usize {
         let width = |row: &Vec<TableCell>| row.iter().map(TableCell::span).sum::<usize>();
@@ -490,6 +531,13 @@ pub enum ColumnAlign {
     Center,
     /// To the right.
     Right,
+}
+
+impl ColumnAlign {
+    /// Whether it leaves alignment to the text's direction.
+    pub(crate) fn is_none(&self) -> bool {
+        *self == ColumnAlign::None
+    }
 }
 
 /// An item of a list.
@@ -777,8 +825,8 @@ export interface TextViewFootnote {
 
 const BLOCK: &str = "/** A block of a `TextViewDocument`, by its `type`. */
 export type TextViewBlock =
-  | { type: \"paragraph\"; content: TextViewInline[] }
-  | { type: \"heading\"; level: 1 | 2 | 3 | 4 | 5 | 6; content: TextViewInline[]; anchor?: string }
+  | { type: \"paragraph\"; content: TextViewInline[]; align?: \"left\" | \"center\" | \"right\" }
+  | { type: \"heading\"; level: 1 | 2 | 3 | 4 | 5 | 6; content: TextViewInline[]; anchor?: string; align?: \"left\" | \"center\" | \"right\" }
   | { type: \"blockquote\"; children: TextViewBlock[]; alert?: TextViewAlert }
   | { type: \"list\"; ordered?: boolean; start?: number; loose?: boolean; items: TextViewListItem[] }
   | ({ type: \"codeBlock\" } & TextViewCodeBlock)
@@ -823,7 +871,7 @@ const TABLE: &str = "/** A table. */
 export interface TextViewTable {
   /** The alignment of each column. */
   align?: (\"none\" | \"left\" | \"center\" | \"right\")[];
-  /** The header row's cells. */
+  /** The header row's cells; empty when the table has none (an HTML table without `<th>` cells). */
   head: { content: TextViewInline[]; colspan?: number }[];
   /** The body's rows. */
   rows?: { content: TextViewInline[]; colspan?: number }[][];
@@ -910,6 +958,7 @@ mod tests {
                 level: 2,
                 content: vec![Inline::text("Hi")],
                 anchor: Some("hi".into()),
+                align: ColumnAlign::None,
             },
             Block::CodeBlock(CodeBlock::new(Some("rust".into()), "fn main() {}")),
             Block::Custom(CustomNode::new("chart").with_text("1,2")),

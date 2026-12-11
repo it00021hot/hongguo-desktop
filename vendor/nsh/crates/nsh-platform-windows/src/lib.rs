@@ -31,6 +31,7 @@ mod app_window;
 #[cfg_attr(not(feature = "media"), path = "audio_off.rs")]
 mod audio;
 mod backdrop;
+mod box_none;
 mod canvas;
 mod chrome;
 mod compose;
@@ -57,7 +58,10 @@ mod navigation;
 mod notifications;
 mod output;
 mod picker;
+mod popup;
 mod presence;
+mod presenting;
+mod quit_request;
 mod render;
 mod richedit;
 mod scroll;
@@ -100,6 +104,7 @@ pub use crate::{
         ComponentContext, ComponentFactory, Components, NativeComponent, Pointer, PointerKind,
         Wheel,
     },
+    presenting::{ElementBounds, element_bounds, presenting_window},
     native_presentation::NativePresentation,
     output::{
         DisplayChromaticities, DisplayLuminance, OutputColorFallbackReason, OutputColorInfo,

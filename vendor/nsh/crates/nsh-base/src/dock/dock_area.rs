@@ -57,8 +57,10 @@
 //! edges: [`super::DropPlaceholderBounds`], `split_placement_at`), shows
 //! the drop indicator part over that group (an overlay above the area, so
 //! the handles' lines never cover it), and the release applies one
-//! move. A locked area, a zoomed one, and a group's last panel when
-//! nothing sits beside the group drag nothing.
+//! move. A locked area, a zoomed one, and the center's last panel when
+//! nothing sits beside its group drag nothing. A dock's last panel can be
+//! dragged out: the dock, empty, then takes no room (it keeps its `open`
+//! and size, and shows again when a panel is added to it).
 //!
 //! # Its bounds
 //!
@@ -116,8 +118,8 @@ pub struct DockPanel {
     pub id: PanelId,
 }
 
-/// A tab, as `renderTab`, `renderDragPreview` and `renderToolbar` render
-/// it.
+/// A tab, as `renderTab`, `renderDragPreview`, `renderToolbar` and
+/// `renderTabBarPrefix` render it.
 #[derive(Clone, Debug, Default, PartialEq, JsObject)]
 #[non_exhaustive]
 pub struct DockTab {
@@ -146,6 +148,9 @@ pub struct DockDropIndicator {
     #[prop(skip_none)]
     pub side: Option<Placement>,
     /// The slot in the group's tab bar it goes to, when dropped on the bar.
+    /// A drag over a tab bar shows the area's insertion line rather than
+    /// the indicator, so `renderDropIndicator` is not called for one and
+    /// this is kept for compatibility.
     #[prop(skip_none)]
     pub index: Option<usize>,
 }
@@ -278,8 +283,13 @@ pub struct DockAreaProps {
     /// The toolbar at the end of a tab group's tab bar, given its displayed
     /// tab: that panel's actions (as a GPUI dock panel's toolbar buttons).
     pub render_toolbar: Prop<Option<Renderer<DockTab>>>,
+    /// What a tab group's tab bar starts with, before its tabs, given its
+    /// displayed tab: room or controls that stay put while the tabs scroll
+    /// (`TabBar::prefix` in GPUI Kit).
+    pub render_tab_bar_prefix: Prop<Option<Renderer<DockTab>>>,
     /// What shows where a drag would land, placed over the part of the
-    /// group it would take.
+    /// group it would take. Not called for a tab bar's slot: there the area
+    /// draws an insertion line between the tabs instead.
     pub render_drop_indicator: Prop<Option<Renderer<DockDropIndicator>>>,
     /// A dock's own chrome (a title strip, a collapse button), before its
     /// layout.
@@ -586,6 +596,7 @@ pub(crate) fn area_view(a: AreaCx) -> View {
             .otherwise(move || regular_view(a)),
         )
         .child(super::tab_group::drop_indicator(a))
+        .child(super::tab_group::drop_line(a))
         .child(drag_preview(a))
 }
 
@@ -610,6 +621,10 @@ pub(crate) struct DropAt {
     pub(crate) index: Option<usize>,
     /// The group's content frame, in the root view's coordinates.
     pub(crate) content: Bounds<Points>,
+    /// Over a tab bar (`index` some): the insertion line at the slot, in
+    /// the root view's coordinates, drawn instead of the drop indicator
+    /// (`tab_group.rs` `slot_line`).
+    pub(crate) line: Option<Bounds<Points>>,
 }
 
 /// The views of a tab group a drag measures: its tab bar, its tabs and
@@ -669,9 +684,9 @@ pub(crate) struct AreaCx {
     /// The area's size.
     size: Signal<Size<Points>>,
     dock_drag: Signal<Option<DockDrag>>,
-    /// Bumped each time the drop indicator's overlay is first laid out (a
-    /// commit after it opened): the key of the drag preview's row, which
-    /// mounts the preview again, above the indicator.
+    /// Bumped each time the drop indicator's or the insertion line's
+    /// overlay is first laid out (a commit after it opened): the key of the
+    /// drag preview's row, which mounts the preview again, above them.
     pub(crate) indicator_shown: Signal<u32>,
     /// The last edit of a controlled area, until the app passes a layout.
     pending: Stored<Option<Area>>,
@@ -816,24 +831,29 @@ impl AreaCx {
         true
     }
 
-    /// The options of panel `panel` (tracked).
-    pub(crate) fn options(self, panel: &PanelId) -> DockPanelOptions {
+    /// Panel `panel`'s flag `flag` (tracked): on unless `panels` lists the
+    /// panel with it off. Read in place, so the checks (several per panel
+    /// whenever a group renders) clone nothing.
+    fn panel_flag(
+        self,
+        panel: &PanelId,
+        flag: impl FnOnce(&DockPanelOptions) -> Option<bool>,
+    ) -> bool {
         self.props.panels.with(|panels| {
             panels
                 .iter()
                 .find(|options| options.id == *panel)
-                .cloned()
-                .unwrap_or_else(|| DockPanelOptions::new(panel.clone()))
+                .and_then(flag)
+                .unwrap_or(true)
         })
     }
 
     /// Whether panel `panel` shows (tracked).
     pub(crate) fn visible(self, panel: &PanelId) -> bool {
-        self.options(panel).visible.unwrap_or(true)
+        self.panel_flag(panel, |options| options.visible)
     }
 
-    /// Whether tab group `node`'s tabs can be dragged out of it and closed
-    /// (tracked).
+    /// Whether tab group `node`'s tabs can be dragged out of it (tracked).
     pub(crate) fn draggable(self, node: NodeId) -> bool {
         let locked = self.props.locked.get() || self.zoomed.get().is_some();
         self.area
@@ -845,15 +865,12 @@ impl AreaCx {
         let Some(node) = self.area.with(|area| area.group_of_panel(panel.as_str())) else {
             return false;
         };
-        self.options(panel).closable.unwrap_or(true)
-            && !self.props.locked.get()
-            && self.draggable_ignoring_zoom(node)
-    }
-
-    fn draggable_ignoring_zoom(self, node: NodeId) -> bool {
         let locked = self.props.locked.get();
-        self.area
-            .with(|area| area.rules(node, locked, |p| self.visible(p)).draggable)
+        self.panel_flag(panel, |options| options.closable)
+            && !locked
+            && self
+                .area
+                .with(|area| area.rules(node, locked, |p| self.visible(p)).closable)
     }
 
     pub(crate) fn close(self, panel: &PanelId) {
@@ -882,6 +899,13 @@ impl AreaCx {
             true => self.presented.get() == Some(placement),
             false => self.area.with(|area| area.is_dock_open(placement)),
         }
+    }
+
+    /// Whether the dock at `placement` shows no panel (tracked): it takes
+    /// no room and presents nothing (`Area::is_dock_empty`).
+    pub(crate) fn is_dock_empty(self, placement: DockPlacement) -> bool {
+        self.area
+            .with(|area| area.is_dock_empty(placement, |p| self.visible(p)))
     }
 
     pub(crate) fn is_dock_open_untracked(self, placement: DockPlacement) -> bool {
@@ -914,8 +938,11 @@ impl AreaCx {
         let zoomable = untracked(|| {
             self.area
                 .with(|area| area.group(node))
-                .and_then(|group| group.active().cloned())
-                .is_some_and(|panel| self.options(&panel).zoomable.unwrap_or(true))
+                .is_some_and(|group| {
+                    group
+                        .active()
+                        .is_some_and(|panel| self.panel_flag(panel, |options| options.zoomable))
+                })
         });
         if zoomable {
             self.set_zoom(Some(node));
@@ -950,6 +977,15 @@ impl AreaCx {
             if was_compact
                 .replace(Some(compact))
                 .is_some_and(|was| was != compact)
+            {
+                untracked(|| self.presented.set(None));
+            }
+        });
+        // A presented drawer whose last panel left it is dismissed, so
+        // the area reports it closed and the next toggle presents again.
+        effect(move || {
+            if let Some(placement) = self.presented.get()
+                && self.is_dock_empty(placement)
             {
                 untracked(|| self.presented.set(None));
             }
@@ -1223,7 +1259,10 @@ fn dock_frame(a: AreaCx, placement: DockPlacement) -> AnyElement {
                     .get()
                     .map_or(Points::ZERO, |info| fit_dock(a, placement, info.size)),
             };
-            let open = move || info.get().is_some_and(|info| info.open);
+            // A dock whose last panel left it takes no room until one
+            // comes back, open or not.
+            let empty = computed(move || a.is_dock_empty(placement));
+            let open = move || info.get().is_some_and(|info| info.open) && !empty.get();
             let terminal = crate::terminal::is_terminal();
             let (axis, edge) = match placement {
                 DockPlacement::Left => (Axis::Horizontal, HandleEdge::Trailing),

@@ -40,7 +40,7 @@ pub(super) fn build(
         .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
         .child(
             crate::view_memory::remember_scroll(
-                virtual_list(
+                list(
                     move || rows.items.with(Vec::len),
                     move |at| {
                         let item = computed(move || {

@@ -30,13 +30,22 @@
 //! content inset, clamped to the content), so lists see the same numbers
 //! as on iOS. Snapping and paging use [`ScrollBehavior::snap_target`].
 //!
-//! Trackpads follow the system: a gesture (`phase`) rubber-bands past the
-//! edges when `bounces`, as AppKit's `.automatic` elasticity does (a
-//! horizontal view only while its content overflows, a vertical one whose
-//! content fits only when no outer vertical view takes the stretch; see
-//! [`bounce_target`]), and springs back when the fingers lift, and the
-//! momentum after it is the system's (`momentumPhase` events), not a glide
-//! of ours; snapping views snap from the release instead. Mouse wheels (no
+//! Trackpads follow the system's phases: a gesture (`phase`) rubber-bands
+//! past the edges when `bounces`, as AppKit's `.automatic` elasticity does
+//! (a horizontal view only while its content overflows, a vertical one
+//! whose content fits only when no outer vertical view takes the stretch;
+//! see [`bounce_target`]) and as stiffly as AppKit's (a twentieth of the
+//! fingers' travel past the edge, given back one to one as they move back:
+//! [`gesture_move`]), and springs back when the fingers lift. A flick
+//! glides on as `NSScrollView`'s do rather than with the system's momentum
+//! events: once the system's momentum begins (it does when fingers lift
+//! moving), from where the fingers left the content, at their speed as
+//! AppKit measures it ([`GestureSpeed`]), on AppKit's curve ([`glide_at`]),
+//! stopping where it is if the momentum ends first (it runs out, or
+//! fingers touch the trackpad: [`momentum_end`]);
+//! a glide that runs into an edge of a view that bounces goes on past it,
+//! and every spring back is `NSScrollView`'s ([`Phase::Coast`]); snapping
+//! views snap from the release instead. Mouse wheels (no
 //! phases) stop at the edges and settle when the notches stop. Mouse drags
 //! never scroll (dragging the content is a touchscreen's way to scroll);
 //! the mouse drags the indicator as a scroll bar.
@@ -52,15 +61,16 @@ use nsh_core::{
     Command, EventKind, EventPayload, Points, ScrollBehavior, Size, StickyCell, ViewKind,
     geometry::point,
     scroll::{
-        dragged, ease_out, indicator_alpha, indicator_span_within, projected, rate,
-        reveal_focus_delta, snap_duration, sticky_shift, thumb_scroll, wheel_glide::Glide,
+        ease_out, indicator_alpha, indicator_hold_left, indicator_span_within, projected, rate,
+        reveal_focus_delta, snap_duration, sticky_shift, thumb_place, thumb_scroll,
+        wheel_glide::Glide,
     },
 };
-use objc2::{MainThreadOnly, define_class, msg_send, rc::Retained};
-use objc2_app_kit::{NSResponder, NSView};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
+use objc2_app_kit::{NSResponder, NSScroller, NSScrollerStyle, NSView};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
-use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSUserDefaults, ns_string};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint};
 use objc2_quartz_core::CALayer;
 
 use crate::{
@@ -74,8 +84,52 @@ const WHEEL_IDLE: f64 = 150.0;
 /// After a trackpad gesture ends, the system's momentum begins within this
 /// long (ms), or there is none.
 const MOMENTUM_WAIT: f64 = 100.0;
-/// Duration of animated scrolls and bounces back (ms).
+/// Duration of animated scrolls (ms).
 const ANIMATION: f64 = 300.0;
+/// Every spring back from past an edge is `NSScrollView`'s
+/// ([`Motion::Spring`], [`bounce_at`]): AppKit's `_NSElasticDeltaForTimeDelta`
+/// (tabulated on macOS 26; WebKit's rubber band calls it) is
+/// `(x0 + BOUNCE_SPEED * v * t) * e^(-t / BOUNCE_TIME)`
+/// for content `x0` past the edge moving at `v` when it starts: where the
+/// fingers let go, at their speed then, or where a glide runs into an edge
+/// of a view that bounces, from the edge at the glide's speed there (as
+/// AppKit's glide calculator springs back, tabulated: [`GLIDE_SCALE`]).
+/// Measured against `NSScrollView` with a trackpad too: run into the top at
+/// 12.8 points per ms it went 114 points past it, out in about 70 ms, back
+/// to a tenth of that by 390 ms and within a point by 580 to 630 ms.
+const BOUNCE_TIME: f64 = 80.0;
+/// See [`BOUNCE_TIME`].
+const BOUNCE_SPEED: f32 = 0.31;
+/// A flick glides as `NSScrollView`'s do ([`glide_at`]), as AppKit's glide
+/// calculator (`_NSScrollingMomentumCatesCalculator`, tabulated on macOS 26)
+/// has it: at `v` points per ms it lasts the cube root of
+/// `v / GLIDE_SCALE` seconds, its speed falling as the cube of the time
+/// left, so it goes a quarter of `v` times that. Measured against
+/// `NSScrollView` with a trackpad too: 36 of the 41 flicks nothing stopped
+/// came to rest within a point of where the calculator put them.
+const GLIDE_SCALE: f64 = 4.0;
+/// The fingers' speed ([`GestureSpeed`]) leaves out an event that comes
+/// within this long (ms) of the last one it took...
+const SPEED_MERGE: f64 = 2.0;
+/// ...and starts over from 0 at one this long (ms) after it.
+const SPEED_RESET: f64 = 200.0;
+/// The share of the fingers' speed so far ([`GestureSpeed`]) that an
+/// event's own speed leaves.
+const SPEED_KEEP: f64 = 0.2;
+/// The time between trackpad events (ms) before any came: the display's
+/// usual rate.
+const EVENT_INTERVAL: f64 = 1000.0 / 120.0;
+/// Trackpads stretch content past an edge as stiffly as `NSScrollView`
+/// does ([`stretched`]): a twentieth of how far the fingers take it past
+/// the edge, AppKit's `_NSElasticDeltaForReboundDelta` on macOS 26
+/// (tabulated, and measured with `NSScrollView`: 300 points of the fingers'
+/// deltas past the top showed 15, 719 showed 37).
+const STRETCH: f32 = 20.0;
+/// A view that pulls to refresh, pulled down short of its refresh
+/// threshold, starts this much as stiff ([`stretch_for`]), as AppKit's
+/// refresh controller makes it: the stiffness rises from it as the fourth
+/// power of the share of the threshold reached.
+const REFRESH_SOFT: f32 = 0.1;
 /// The release speed (points per ms) a settled mouse wheel snaps with:
 /// fast enough to move on to the next snap point.
 const WHEEL_SNAP: f32 = 0.6;
@@ -174,11 +228,28 @@ enum Phase {
         raw: Offset,
         glide: Glide,
     },
-    /// A trackpad gesture ended at `since` (ms); the system's momentum may
-    /// follow.
-    AwaitMomentum { since: f64 },
-    /// The system's momentum scrolls.
-    Momentum,
+    /// A trackpad gesture ended at `since` (ms), the fingers lifting at
+    /// `lift` (ms, the event's time) and moving the offset at `speed`
+    /// (points per ms, [`GestureSpeed`]): the system's momentum may follow,
+    /// and the glide with it ([`momentum_begin`]).
+    AwaitMomentum {
+        since: f64,
+        lift: f64,
+        speed: Offset,
+    },
+    /// Moving on without input from `start` (ms), each axis on its own
+    /// ([`Motion`]), as `NSScrollView` does: a flick's glide, which goes past
+    /// an edge it runs into on a view that bounces and springs back, or a
+    /// spring back from past an edge where the fingers let go. `momentum`
+    /// for a glide, which the system's momentum ending stops
+    /// ([`momentum_end`]): `onMomentumEnd` comes before `onScrollEnd` at
+    /// the end.
+    Coast {
+        start: f64,
+        x: Motion,
+        y: Motion,
+        momentum: bool,
+    },
     /// An eased move from `from` to `to`, started at `start` (ms):
     /// `momentum` for snapping after a fling (momentum events), `end` to
     /// send `onScrollEnd` when it arrives.
@@ -205,6 +276,85 @@ enum Phase {
     },
 }
 
+/// How one axis of a [`Phase::Coast`] moves (offsets along it, times from
+/// the coast's start).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Motion {
+    /// It stays at this offset.
+    Still(f32),
+    /// It glides from `from` at `speed` (points per ms) as `NSScrollView`
+    /// does ([`glide_at`]).
+    Glide { from: f32, speed: f32 },
+    /// It springs back to `edge` as `NSScrollView` does ([`bounce_at`]):
+    /// from `since` (ms), `from` past it and moving at `speed`
+    /// ([`BOUNCE_SPEED`] of the content's speed, points per ms), back within
+    /// `duration` ([`bounce_duration`]).
+    Spring {
+        edge: f32,
+        from: f32,
+        speed: f32,
+        since: f64,
+        duration: f64,
+    },
+}
+
+impl Motion {
+    /// A spring back to `edge` from `from` past it at `speed`, from `since`.
+    fn spring(edge: f32, from: f32, speed: f32, since: f64) -> Self {
+        Self::Spring {
+            edge,
+            from,
+            speed,
+            since,
+            duration: bounce_duration(from, speed),
+        }
+    }
+
+    /// Where it comes to rest (a glide where it would stop, edges aside).
+    fn target(self) -> f32 {
+        match self {
+            Self::Still(at) => at,
+            Self::Glide { from, speed } => from + glide_distance(speed),
+            Self::Spring { edge, .. } => edge,
+        }
+    }
+
+    /// When (ms) it comes to rest, edges aside.
+    fn end(self) -> f64 {
+        match self {
+            Self::Still(_) => 0.0,
+            Self::Glide { speed, .. } => glide_duration(speed),
+            Self::Spring {
+                since, duration, ..
+            } => since + duration,
+        }
+    }
+
+    /// The same motion with its offsets moved by `d`.
+    fn shifted(self, d: f32) -> Self {
+        match self {
+            Self::Still(at) => Self::Still(at + d),
+            Self::Glide { from, speed } => Self::Glide {
+                from: from + d,
+                speed,
+            },
+            Self::Spring {
+                edge,
+                from,
+                speed,
+                since,
+                duration,
+            } => Self::Spring {
+                edge: edge + d,
+                from,
+                speed,
+                since,
+                duration,
+            },
+        }
+    }
+}
+
 /// The running state of a scroll view: input phase, the indicator and
 /// the refresh spinner ([`ScrollState::live`]).
 #[derive(Debug, Default, Clone)]
@@ -216,12 +366,21 @@ pub(crate) struct Live {
     report: bool,
     /// When the indicator was last shown (ms).
     shown: f64,
+    /// A wake-up for the end of the indicator's hold is on its way
+    /// ([`wake_after_hold`]).
+    hold_timer: bool,
     /// The indicator's opacity.
     alpha: f32,
     /// The surface is dark (the indicator's color).
     dark: bool,
     /// The refresh spinner shows.
     refreshing: bool,
+    /// `refreshing` turned off while pulled past the top: the spinner keeps
+    /// turning and fades out until the offset returns to 0.
+    dismissing: bool,
+    /// When the current refresh spin started (ms), so large monotonic
+    /// timestamps do not lose precision in `f32`.
+    spin_start: Option<f64>,
     /// The spinner's angle (radians).
     spin: f32,
     /// The view above the container that holds the indicator and the
@@ -238,6 +397,10 @@ pub(crate) struct Live {
     commit_at: f64,
     /// A bounds-commit task is scheduled.
     commit_armed: bool,
+    /// Sticky cells pinned while the offset shows as a layer transform:
+    /// their layers moved, their `NSView` frames wait for the bounds
+    /// commit ([`pin_sticky`], [`place_shifted`]).
+    shifted: Shifted,
     /// Since when the armed commit found the view at rest (ms): it waits
     /// for the display link to rest at most [`REST_WAIT`] from then.
     rested_at: Option<f64>,
@@ -273,6 +436,13 @@ impl Resampled {
     /// The newest offset (where the events have put the view).
     fn goal(&self) -> Option<Offset> {
         self.points.back().map(|p| p.1)
+    }
+
+    /// How long after an event (ms) the frames show where it put the view:
+    /// a little more than an interval, so the event after it has come by
+    /// then, even a little late.
+    fn delay(&self) -> f64 {
+        self.interval + 2.0
     }
 
     /// Adds where an event at `time` put the offset.
@@ -378,11 +548,349 @@ fn clamp(p: Offset, (min, max): (Offset, Offset)) -> Offset {
     )
 }
 
+/// Where an offset `p` at rest goes back to: within `limits`, or `None`
+/// when it is already there (to half a point).
+fn rest_at(p: Offset, (min, max): (Offset, Offset)) -> Option<Offset> {
+    let to = clamp(p, (min, max));
+    ((to.x - p.x).abs() > 0.5 || (to.y - p.y).abs() > 0.5).then_some(to)
+}
+
 /// `p` moved by `d`, stopping at the limits; past them (the refresh space)
 /// it only moves back.
 fn stop_at_edges(p: Offset, d: Offset, (min, max): (Offset, Offset)) -> Offset {
     let one = |p: f32, d: f32, min: f32, max: f32| (p + d).clamp(min.min(p), max.max(min).max(p));
     Offset::new(one(p.x, d.x, min.x, max.x), one(p.y, d.y, min.y, max.y))
+}
+
+/// How a trackpad gesture stretches content past an edge along one axis
+/// ([`stretched`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Rubber {
+    /// The view bounces: otherwise the content stops at the edges.
+    bounces: bool,
+    /// The refresh threshold (points) of a vertical view that pulls to
+    /// refresh and is not refreshing: past its start (the top) it is less
+    /// stiff short of the threshold.
+    refresh: Option<f32>,
+}
+
+impl Rubber {
+    /// The rubber band of `s` (in `state`) along an axis.
+    fn of(state: &ViewState, s: &ScrollState, horizontal: bool) -> Self {
+        let refreshes = !horizontal
+            && !s.horizontal
+            && !s.live.refreshing
+            && state.events.contains(EventKind::Refresh);
+        Self {
+            bounces: s.behavior.bounces,
+            refresh: refreshes.then(|| s.behavior.refresh_threshold().0),
+        }
+    }
+}
+
+/// How far content shows past an edge for fingers that took it `force`
+/// points past it: a twentieth ([`STRETCH`]), or, past the start of a view
+/// that refreshes at `refresh` points, less stiff short of that: AppKit's
+/// refresh controller divides the fingers' moves by `0.1 + 0.9 p^4` of the
+/// share `p` of the threshold shown, so the fingers take 5.6 times the
+/// threshold to reach it.
+fn stretch_for(force: f32, refresh: Option<f32>) -> f32 {
+    let Some(t) = refresh.filter(|t| *t > 0.0) else {
+        return force / STRETCH;
+    };
+    let full = soft_force(t, t);
+    if force >= full {
+        return t + (force - full) / STRETCH;
+    }
+    // The fingers' travel only grows with the stretch: halve its range.
+    let (mut lo, mut hi) = (0.0f32, t);
+    for _ in 0..30 {
+        let mid = (lo + hi) / 2.0;
+        if soft_force(mid, t) < force {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo + hi) / 2.0
+}
+
+/// The fingers' travel (points) that stretches content `stretch` past the
+/// start of a view that refreshes at `threshold` ([`stretch_for`]): the
+/// stiffness added up.
+fn soft_force(stretch: f32, threshold: f32) -> f32 {
+    let below = stretch.min(threshold);
+    let p = below / threshold;
+    let soft = REFRESH_SOFT * below + (1.0 - REFRESH_SOFT) / 5.0 * below * p.powi(4);
+    STRETCH * (soft + (stretch - below))
+}
+
+/// The fingers' travel (points) that shows content `stretch` past an edge:
+/// [`stretch_for`]'s inverse.
+fn force_for(stretch: f32, refresh: Option<f32>) -> f32 {
+    match refresh.filter(|t| *t > 0.0) {
+        Some(t) => soft_force(stretch, t),
+        None => stretch * STRETCH,
+    }
+}
+
+/// Where content shows along an axis of limits `min..=max` when a
+/// gesture's deltas put it at `raw`: past them stretched as `NSScrollView`
+/// stretches it ([`stretch_for`]), or at them when the view does not
+/// bounce.
+fn stretched(raw: f32, min: f32, max: f32, r: Rubber) -> f32 {
+    if raw < min {
+        if r.bounces {
+            min - stretch_for(min - raw, r.refresh)
+        } else {
+            min
+        }
+    } else if raw > max {
+        if r.bounces {
+            max + stretch_for(raw - max, None)
+        } else {
+            max
+        }
+    } else {
+        raw
+    }
+}
+
+/// Where a gesture's deltas would have put content that shows at `p`
+/// ([`stretched`]'s inverse): fingers that touch stretched content go on
+/// from where it shows.
+fn unstretched(p: f32, min: f32, max: f32, r: Rubber) -> f32 {
+    if p < min {
+        min - force_for(min - p, r.refresh)
+    } else if p > max {
+        max + force_for(p - max, None)
+    } else {
+        p
+    }
+}
+
+/// A trackpad gesture's move by `d` along an axis of limits `min..=max`,
+/// its deltas having put content at `raw` and it showing at `p`: `(raw,
+/// shown)` after it. Past an edge a move further out stretches the content
+/// ([`stretched`]), and a move back takes the stretch back one to one, as
+/// AppKit's does (what goes past the edge then scrolls the content).
+fn gesture_move(raw: f32, p: f32, d: f32, min: f32, max: f32, r: Rubber) -> (f32, f32) {
+    if (p < min && d > 0.0) || (p > max && d < 0.0) {
+        let shown = p + d;
+        return (unstretched(shown, min, max, r), shown);
+    }
+    let raw = raw + d;
+    (raw, stretched(raw, min, max, r))
+}
+
+/// The fingers' speed through a trackpad gesture as AppKit's scrolling
+/// measures it, which `NSScrollView` glides at once they lift
+/// ([`momentum_begin`]): `_NSScrollingConcurrentEventMonitor`'s `velocity`
+/// on macOS 26 (tabulated by feeding it events; by hand it gave the speed
+/// `NSScrollView`'s glides started at in 72 of 74 flicks, to the microsecond
+/// the events' times were logged in). An event counts along the axis it
+/// moves most along (vertically when both are equal), at 0 along the
+/// other, over the time since the last event taken: that speed is all of
+/// it where there is none yet or it turns the other way, and otherwise
+/// leaves [`SPEED_KEEP`] of the speed so far. An event within
+/// [`SPEED_MERGE`] of the last one taken is left out, and one
+/// [`SPEED_RESET`] or more after it starts over from 0. Fingers resting on
+/// the trackpad send events that move by 0, so a few of them after a stop
+/// leave nearly nothing to glide with.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct GestureSpeed {
+    /// Points per ms along each axis (positive: the offset grows).
+    speed: (f64, f64),
+    /// When the last event taken came (ms).
+    last: f64,
+}
+
+impl GestureSpeed {
+    /// A gesture began at `time` (ms): its own move does not count.
+    pub(crate) fn began(time: f64) -> Self {
+        Self {
+            speed: (0.0, 0.0),
+            last: time,
+        }
+    }
+
+    /// The gesture moved the offset by `(dx, dy)` points (0 for fingers
+    /// resting) in an event at `time` (ms).
+    pub(crate) fn add(&mut self, time: f64, dx: f32, dy: f32) {
+        let dt = time - self.last;
+        if dt <= SPEED_MERGE {
+            return;
+        }
+        self.last = time;
+        if dt >= SPEED_RESET {
+            self.speed = (0.0, 0.0);
+            return;
+        }
+        let (dx, dy) = if dx.abs() > dy.abs() {
+            (f64::from(dx), 0.0)
+        } else {
+            (0.0, f64::from(dy))
+        };
+        let one = |speed: f64, d: f64| {
+            let now = d / dt;
+            if now == 0.0 {
+                SPEED_KEEP * speed
+            } else if speed == 0.0 || (now > 0.0) != (speed > 0.0) {
+                now
+            } else {
+                (1.0 - SPEED_KEEP) * now + SPEED_KEEP * speed
+            }
+        };
+        self.speed = (one(self.speed.0, dx), one(self.speed.1, dy));
+    }
+
+    /// The speed now (points per ms).
+    pub(crate) fn get(&self) -> Offset {
+        Offset::new(self.speed.0 as f32, self.speed.1 as f32)
+    }
+}
+
+/// How long (ms) a glide at `speed` (points per ms) lasts ([`GLIDE_SCALE`]).
+fn glide_duration(speed: f32) -> f64 {
+    1000.0 * (f64::from(speed).abs() / GLIDE_SCALE).cbrt()
+}
+
+/// How far (points, signed as `speed`) a glide at `speed` goes in all.
+fn glide_distance(speed: f32) -> f32 {
+    (f64::from(speed) * glide_duration(speed) / 4.0) as f32
+}
+
+/// Where a glide from `from` at `speed` (points per ms) is `t` ms after it
+/// began: `NSScrollView`'s, whose speed falls as the cube of the time left
+/// ([`GLIDE_SCALE`]).
+fn glide_at(from: f32, speed: f32, t: f64) -> f32 {
+    let end = glide_duration(speed);
+    if end <= 0.0 {
+        return from;
+    }
+    let left = (1.0 - t / end).clamp(0.0, 1.0);
+    (f64::from(from) + f64::from(glide_distance(speed)) * (1.0 - left.powi(4))) as f32
+}
+
+/// The speed (points per ms) of a glide at `speed` `t` ms after it began.
+fn glide_speed_at(speed: f32, t: f64) -> f32 {
+    let end = glide_duration(speed);
+    if end <= 0.0 {
+        return 0.0;
+    }
+    let left = (1.0 - t / end).clamp(0.0, 1.0);
+    (f64::from(speed) * left.powi(3)) as f32
+}
+
+/// When (ms after it began) a glide at `speed` has gone `d` points (signed
+/// as `speed`; all of it at most).
+fn glide_time_to(speed: f32, d: f32) -> f64 {
+    let all = f64::from(glide_distance(speed));
+    if all == 0.0 {
+        return 0.0;
+    }
+    let share = (f64::from(d) / all).clamp(0.0, 1.0);
+    glide_duration(speed) * (1.0 - (1.0 - share).powf(0.25))
+}
+
+/// Where one axis of a coast ([`Phase::Coast`]) is `t` ms into it, between
+/// the edges `min` and `max`, and how it moves on (`None` once at rest). A
+/// glide that runs into an edge leaves it as AppKit's glide calculator
+/// does (tabulated): on a view that `bounces` it springs back from the
+/// edge, taking on at the glide's speed there, and on another it stops
+/// there. A glide from past an edge back in runs into the far one only.
+fn coast(m: Motion, t: f64, min: f32, max: f32, bounces: bool) -> (f32, Option<Motion>) {
+    let max = max.max(min);
+    match m {
+        Motion::Still(at) => (at, None),
+        Motion::Glide { from, speed } => {
+            let at = glide_at(from, speed, t);
+            let edge = if speed > 0.0 && at > max && from <= max {
+                Some(max)
+            } else if speed < 0.0 && at < min && from >= min {
+                Some(min)
+            } else {
+                None
+            };
+            match edge {
+                Some(edge) if bounces => {
+                    let since = glide_time_to(speed, edge - from);
+                    let spring = Motion::spring(
+                        edge,
+                        0.0,
+                        glide_speed_at(speed, since) * BOUNCE_SPEED,
+                        since,
+                    );
+                    coast(spring, t, min, max, bounces)
+                }
+                Some(edge) => (edge, None),
+                None if t >= glide_duration(speed) => (at, None),
+                None => (at, Some(m)),
+            }
+        }
+        Motion::Spring {
+            edge,
+            from,
+            speed,
+            since,
+            duration,
+        } => {
+            let t = t - since;
+            if t >= duration {
+                (edge, None)
+            } else {
+                (edge + bounce_at(from, speed, t.max(0.0)), Some(m))
+            }
+        }
+    }
+}
+
+/// How one axis let go at `p`, `back` being where it rests within the
+/// limits, moves on at `speed` (points per ms), as AppKit's glide
+/// calculator takes it on from past an edge (tabulated): it glides back in
+/// where the glide would take it past the edge, and otherwise springs back
+/// from where it is at that speed (going on out first when moving out).
+fn let_go(p: f32, back: f32, speed: f32) -> Motion {
+    if p == back {
+        return Motion::Still(p);
+    }
+    let rests_inside = (p + glide_distance(speed) - back) * (back - p) > 0.0;
+    if (back - p) * speed > 0.0 && rests_inside {
+        Motion::Glide { from: p, speed }
+    } else {
+        Motion::spring(back, p - back, speed * BOUNCE_SPEED, 0.0)
+    }
+}
+
+/// How far past its edge (points, signed as offsets) a spring back is `t`
+/// ms after it started `from` past it, `speed` being [`BOUNCE_SPEED`] of
+/// the content's speed then (points per ms): AppKit's spring
+/// ([`BOUNCE_TIME`]). Leaving the edge it goes out to `speed * BOUNCE_TIME
+/// / e` at `BOUNCE_TIME` and back; let go at rest it falls as
+/// `e^(-t / BOUNCE_TIME)`. 0 once it would cross the edge.
+fn bounce_at(from: f32, speed: f32, t: f64) -> f32 {
+    if from == 0.0 && speed == 0.0 {
+        return 0.0;
+    }
+    let (x0, v0) = (f64::from(from), f64::from(speed));
+    let x = (x0 + v0 * t) * (-t / BOUNCE_TIME).exp();
+    let side = if x0 != 0.0 { x0 } else { v0 };
+    if x * side > 0.0 { x as f32 } else { 0.0 }
+}
+
+/// How long (ms) a spring back from `from` past its edge at `speed`
+/// ([`bounce_at`]) takes to come within half a point of it on its way back.
+fn bounce_duration(from: f32, speed: f32) -> f64 {
+    let (mut t, mut last) = (0.0, from.abs());
+    while t < 10_000.0 {
+        t += 1.0;
+        let x = bounce_at(from, speed, t).abs();
+        if x == 0.0 || (x <= 0.5 && x <= last) {
+            break;
+        }
+        last = x;
+    }
+    t
 }
 
 /// How far a zoomable view is zoomed (1 for any other view): the
@@ -644,13 +1152,14 @@ fn emit(surface: &Rc<Surface>, view: &NshView, kind: EventKind) {
     surface.event(id, kind, EventPayload::Scroll(point(Points(x), Points(y))));
 }
 
-/// Ends momentum or a snap a new input interrupts (`onMomentumEnd`,
-/// as UIKit sends when a drag catches a glide).
+/// Ends a glide, a spring back or a snap a new input interrupts
+/// (`onMomentumEnd` for a glide or a snap after a flick, as UIKit sends
+/// when a drag catches a glide).
 fn interrupt(surface: &Rc<Surface>, view: &NshView) {
     settle(surface, view);
     let momentum = matches!(
         phase(view),
-        Phase::Momentum | Phase::Animate { momentum: true, .. }
+        Phase::Coast { momentum: true, .. } | Phase::Animate { momentum: true, .. }
     );
     set_phase(view, Phase::Idle);
     if momentum {
@@ -672,7 +1181,7 @@ fn feed(surface: &Rc<Surface>, view: &NshView, to: Offset, time: f64) {
         let shown = pos(s);
         let r = s.live.resampled.get_or_insert_with(|| Resampled {
             points: Default::default(),
-            interval: 1000.0 / 120.0,
+            interval: EVENT_INTERVAL,
         });
         if r.points.is_empty() {
             // The motion starts from what shows, an interval before.
@@ -744,8 +1253,10 @@ const COMMIT_MS: u64 = 140;
 fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
     let origin = bounds_origin(view);
     // Every offset, inset, zoom and mirroring change comes through here:
-    // what shows under it changed ([`crate::sight`]).
-    crate::sight::moved();
+    // scrolling can only reveal deferred views inside this view's subtree.
+    if view.has_waiting() {
+        crate::sight::moved();
+    }
     let live = {
         let state = view.state();
         state.input_count != 0 || state.scroll.as_ref().is_some_and(|s| s.behavior.zooms())
@@ -777,6 +1288,31 @@ fn arm_commit(surface: &Rc<Surface>, view: &NshView) {
         (surface.key(), state.id)
     };
     later(COMMIT_MS, move || commit(key, id));
+}
+
+/// Views whose layers show a sticky shift their `NSView` frames do not
+/// have yet ([`Live::shifted`]).
+#[derive(Default, Clone)]
+pub(crate) struct Shifted(Vec<NshView>);
+
+impl std::fmt::Debug for Shifted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Shifted({})", self.0.len())
+    }
+}
+
+/// Gives the sticky cells of `view` pinned by their layers alone
+/// ([`pin_sticky`]) their `NSView` frames, as its offset reaches its
+/// container's bounds ([`NshView::commit_bounds`]): AppKit's hit tests,
+/// conversions and accessibility read the frames.
+pub(crate) fn place_shifted(view: &NshView) {
+    let cells = match view.state_mut().scroll.as_mut() {
+        Some(s) if !s.live.shifted.0.is_empty() => std::mem::take(&mut s.live.shifted.0),
+        _ => return,
+    };
+    for cell in cells {
+        cell.place();
+    }
 }
 
 /// The longest a bounds commit waits for the display link to rest once the
@@ -917,6 +1453,13 @@ fn shown_at(surface: &Rc<Surface>, view: &NshView, to: Offset) {
         // How far it is pulled past its top, when that changes.
         let pulled = (!s.horizontal && (s.y < 0.0 || to.y < 0.0)).then(|| Points((-to.y).max(0.0)));
         (s.x, s.y) = (to.x, to.y);
+        if !s.horizontal && to.y >= 0.0 {
+            s.live.dismissing = false;
+            if !s.live.refreshing {
+                s.live.spin_start = None;
+                s.live.spin = 0.0;
+            }
+        }
         if s.indicator {
             s.live.shown = now();
             s.live.alpha = 1.0;
@@ -931,7 +1474,7 @@ fn shown_at(surface: &Rc<Surface>, view: &NshView, to: Offset) {
         pin_sticky(surface, view);
         update_overlays(view);
     });
-    crate::input::content_moved(surface, true);
+    crate::input::content_moved(surface, Some(view));
     let mut fed = surface.anim.borrow_mut().scrolled(id, x, y);
     if let Some(distance) = pulled {
         fed |= surface.anim.borrow_mut().pulled(id, distance);
@@ -1012,16 +1555,18 @@ fn animate_to(
     ensure_ticking(surface, view);
 }
 
-/// The user let go at `v` points per ms along the main axis (positive:
-/// the offset grows): bounces back, snaps or settles. Snapping uses
-/// `snap_velocity` when it is not 0 (a settled mouse wheel).
-fn release(surface: &Rc<Surface>, view: &NshView, v: f32, snap_velocity: f32) {
+/// The user let go moving the offset at `speed` points per ms (positive:
+/// it grows): springs back or glides back in from past an edge, snaps or
+/// settles. Snapping uses `snap_velocity` when it is not 0 (a settled mouse
+/// wheel), else the speed along the main axis.
+fn release(surface: &Rc<Surface>, view: &NshView, speed: Offset, snap_velocity: f32) {
     settle(surface, view);
-    let (p, back, target) = {
+    let (p, back, target, v) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
         let lims = limits(&state);
         let (p, max) = (pos(s), lims.1.along(s.horizontal));
+        let v = speed.along(s.horizontal);
         let pos = main(s);
         let lead = if s.horizontal {
             s.behavior.content_inset.left.0
@@ -1047,10 +1592,26 @@ fn release(surface: &Rc<Surface>, view: &NshView, v: f32, snap_velocity: f32) {
             )
             .filter(|_| !s.behavior.zooms())
             .map(|t| (p.with(s.horizontal, t.0 + lead), t.0 + lead - pos));
-        (p, clamp(p, lims), target)
+        (p, clamp(p, lims), target, v)
     };
-    if p.distance(back) > 0.5 {
-        animate_to(surface, view, back, ANIMATION, false, true);
+    if p.distance(back) > 0.5 || (back.y == 0.0 && p.y < 0.0) {
+        // From where it showed when the fingers let go, at their speed then
+        // (0 after a pause: [`GestureSpeed`]).
+        let (x, y) = (let_go(p.x, back.x, speed.x), let_go(p.y, back.y, speed.y));
+        let momentum = matches!(x, Motion::Glide { .. }) || matches!(y, Motion::Glide { .. });
+        if momentum {
+            emit(surface, view, EventKind::MomentumStart);
+        }
+        set_phase(
+            view,
+            Phase::Coast {
+                start: now(),
+                x,
+                y,
+                momentum,
+            },
+        );
+        ensure_ticking(surface, view);
     } else if let Some((target, distance)) = target {
         let duration = snap_duration(Points(distance), v);
         if duration > 0.0 {
@@ -1086,14 +1647,99 @@ fn ensure_ticking(surface: &Rc<Surface>, view: &NshView) {
             fading = !fading;
             surface.cosmetic_frame(fading);
         }
-        if left == Tick::Done
-            && let Some(s) = view.state_mut().scroll.as_mut()
-        {
+        if matches!(left, Tick::Busy | Tick::Fading) {
+            return deadline(&view).map_or(Next::Frame, |ms| Next::At(ms / 1000.0));
+        }
+        if left == Tick::Hold {
+            // Measure remaining hold from the current monotonic clock, not the
+            // display link timestamp, because `shown` comes from `now()`.
+            let wait = view
+                .state_mut()
+                .scroll
+                .as_mut()
+                .map(|s| indicator_hold_left(self::now() - s.live.shown));
+            match wait {
+                Some(Some(ms)) => {
+                    if let Some(s) = view.state_mut().scroll.as_mut() {
+                        s.live.ticking = false;
+                    }
+                    wake_after_hold(surface, &view, ms);
+                    return Next::Done;
+                }
+                Some(None) => return Next::Frame,
+                None => {}
+            }
+        }
+        if let Some(s) = view.state_mut().scroll.as_mut() {
             s.live.ticking = false;
         }
-        match left {
-            Tick::Done => Next::Done,
-            _ => deadline(&view).map_or(Next::Frame, |ms| Next::At(ms / 1000.0)),
+        Next::Done
+    });
+}
+
+/// What [`wake_after_hold`] should do when its timer fires.
+enum HoldWake {
+    Done,
+    ClearOverlay,
+    Rearm(u64),
+    Fade,
+}
+
+/// Nothing changes on screen until the indicator's hold ends: no frames until
+/// then, or following the end of a stream would run the display link all along.
+fn wake_after_hold(surface: &Rc<Surface>, view: &NshView, ms: u64) {
+    let armed = view
+        .state_mut()
+        .scroll
+        .as_mut()
+        .is_some_and(|s| !std::mem::replace(&mut s.live.hold_timer, true));
+    if !armed {
+        return;
+    }
+    let key = surface.key();
+    let view = dispatch2::MainThreadBound::new(view.clone(), view.mtm());
+    later(ms, move || {
+        let view = view.into_inner(MainThreadMarker::new().expect("main queue"));
+        let attached = mapped(&view);
+        let action = view
+            .state_mut()
+            .scroll
+            .as_mut()
+            .map_or(HoldWake::Done, |s| {
+                s.live.hold_timer = false;
+                // No frames come out of the window: the indicator is gone when it returns.
+                if !attached {
+                    let had_indicator = s.live.alpha > 0.0;
+                    s.live.alpha = 0.0;
+                    if had_indicator {
+                        HoldWake::ClearOverlay
+                    } else {
+                        HoldWake::Done
+                    }
+                } else if s.live.alpha <= 0.0
+                    || s.live.ticking
+                    || matches!(s.live.phase, Phase::Thumb { .. })
+                {
+                    HoldWake::Done
+                } else if let Some(rem) = indicator_hold_left(now() - s.live.shown) {
+                    HoldWake::Rearm(rem)
+                } else {
+                    HoldWake::Fade
+                }
+            });
+        match action {
+            HoldWake::Done => {}
+            HoldWake::ClearOverlay => update_overlays(&view),
+            HoldWake::Rearm(rem) => {
+                if let Some(surface) = Surface::with_key(key) {
+                    wake_after_hold(&surface, &view, rem);
+                }
+            }
+            HoldWake::Fade => {
+                if let Some(surface) = Surface::with_key(key) {
+                    ensure_ticking(&surface, &view);
+                }
+            }
         }
     });
 }
@@ -1123,13 +1769,14 @@ fn deadline(view: &NshView) -> Option<f64> {
         | Phase::Zoom {
             start, duration, ..
         } => start + duration,
+        Phase::Coast { start, x, y, .. } => start + x.end().max(y.end()),
         Phase::Wheel {
             last,
             gesture: false,
             glide,
             ..
         } => (last + WHEEL_IDLE).max(glide.end()),
-        Phase::AwaitMomentum { since } => since + MOMENTUM_WAIT,
+        Phase::AwaitMomentum { since, .. } => since + MOMENTUM_WAIT,
         _ => return None,
     };
     // A millisecond past it: the frame there finds it ended whatever the
@@ -1144,7 +1791,16 @@ enum Tick {
     Done,
     /// Motion, input it waits for, or the refresh spinner.
     Busy,
+    /// Only the indicator's hold remains.
+    Hold,
     /// Only the indicator's fade.
+    Fading,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Indicator {
+    Gone,
+    Holding,
     Fading,
 }
 
@@ -1159,13 +1815,11 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
         // next one, rather than ending.
         let input = matches!(
             s.live.phase,
-            Phase::Wheel { gesture: true, .. } | Phase::AwaitMomentum { .. } | Phase::Momentum
+            Phase::Wheel { gesture: true, .. } | Phase::AwaitMomentum { .. }
         );
         match s.live.resampled.as_mut() {
             Some(r) => {
-                // A little more than an interval back: the event after it
-                // has come by then, even a little late.
-                let (pos, past) = r.sample(now - r.interval - 2.0);
+                let (pos, past) = r.sample(now - r.delay());
                 if past && !input {
                     s.live.resampled = None;
                 }
@@ -1177,14 +1831,13 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
     if let Some(pos) = sampled {
         moved_to(surface, view, pos);
     }
-    let (phase, p, (min, max)) = {
+    let (phase, p, (min, max), bounces) = {
         let state = view.state();
         let Some(s) = &state.scroll else {
             return Tick::Done;
         };
-        (s.live.phase, pos(s), limits(&state))
+        (s.live.phase, pos(s), limits(&state), s.behavior.bounces)
     };
-    let hi = Offset::new(max.x.max(min.x), max.y.max(min.y));
     match phase {
         Phase::Animate {
             from,
@@ -1203,6 +1856,43 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
                 }
                 if end {
                     emit(surface, view, EventKind::ScrollEnd);
+                }
+            }
+        }
+        // A glide's from when the frames show where the fingers left it.
+        Phase::Coast {
+            start,
+            x,
+            y,
+            momentum,
+        } if now >= start => {
+            let t = now - start;
+            let (at_x, next_x) = coast(x, t, min.x, max.x, bounces);
+            let (at_y, next_y) = coast(y, t, min.y, max.y, bounces);
+            moved_to(surface, view, Offset::new(at_x, at_y));
+            if next_x.is_none() && next_y.is_none() {
+                set_phase(view, Phase::Idle);
+                if momentum {
+                    emit(surface, view, EventKind::MomentumEnd);
+                }
+                emit(surface, view, EventKind::ScrollEnd);
+            } else {
+                // An axis that ran into an edge springs back from it; one
+                // that came to rest stays where it is.
+                let next = (
+                    next_x.unwrap_or(Motion::Still(at_x)),
+                    next_y.unwrap_or(Motion::Still(at_y)),
+                );
+                if next != (x, y) {
+                    set_phase(
+                        view,
+                        Phase::Coast {
+                            start,
+                            x: next.0,
+                            y: next.1,
+                            momentum,
+                        },
+                    );
                 }
             }
         }
@@ -1245,7 +1935,8 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
             ..
         } => {
             // A mouse wheel came to rest: snapping views move on to the
-            // next snap point in the wheel's direction.
+            // next snap point in the wheel's direction, and a view pulled
+            // past an edge bounces back.
             moved_to(surface, view, raw);
             set_phase(view, Phase::Idle);
             let snaps = view
@@ -1253,23 +1944,22 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
                 .scroll
                 .as_ref()
                 .is_some_and(|s| s.behavior.snaps() || s.behavior.paging);
-            if snaps {
-                let v = if total.abs() >= 1.0 {
-                    total.signum() * WHEEL_SNAP
-                } else {
-                    0.0
-                };
-                release(surface, view, 0.0, v);
+            let v = if snaps && total.abs() >= 1.0 {
+                total.signum() * WHEEL_SNAP
             } else {
-                emit(surface, view, EventKind::ScrollEnd);
-            }
+                0.0
+            };
+            release(surface, view, Offset::default(), v);
         }
-        Phase::AwaitMomentum { since } if now - since > MOMENTUM_WAIT => {
+        Phase::AwaitMomentum { since, .. } if now - since > MOMENTUM_WAIT => {
             set_phase(view, Phase::Idle);
             emit(surface, view, EventKind::ScrollEnd);
         }
-        Phase::Idle if p.x > hi.x + 0.5 || p.y > hi.y + 0.5 => {
-            moved_to(surface, view, Offset::new(p.x.min(hi.x), p.y.min(hi.y)));
+        // Nothing moves it: an offset past either end goes back.
+        Phase::Idle => {
+            if let Some(to) = rest_at(p, (min, max)) {
+                moved_to(surface, view, to);
+            }
         }
         _ => {}
     }
@@ -1280,31 +1970,45 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
             return Tick::Done;
         };
         let resampling = s.live.resampled.is_some();
-        let mut fading = false;
+        let mut indicator = Indicator::Gone;
         let mut overlays = false;
         if matches!(s.live.phase, Phase::Thumb { .. }) {
             // A held thumb stays until it is let go (`thumb_end`).
             s.live.shown = now;
         } else if s.live.alpha > 0.0 {
-            let alpha = indicator_alpha(now - s.live.shown);
+            let since = now - s.live.shown;
+            let alpha = indicator_alpha(since);
             if alpha != s.live.alpha {
                 s.live.alpha = alpha;
                 overlays = true;
             }
-            fading = alpha > 0.0;
+            indicator = match indicator_hold_left(since) {
+                Some(_) => Indicator::Holding,
+                None if alpha > 0.0 => Indicator::Fading,
+                None => Indicator::Gone,
+            };
+        }
+        if matches!(s.live.phase, Phase::Idle) && s.live.dismissing {
+            s.live.dismissing = false;
+            if !s.live.refreshing {
+                s.live.spin_start = None;
+                s.live.spin = 0.0;
+            }
+            overlays = true;
         }
         // A deleted view's spinner stops ([`deleted`]).
         let spinning = !s.horizontal
             && main(s) < 0.0
-            && s.live.refreshing
+            && (s.live.refreshing || s.live.dismissing)
             && !s.live.deleted
             && s.behavior.refresh_indicator.is_none();
         if spinning {
-            s.live.spin = ((now / 1000.0) as f32 * 2.0 * PI) % (2.0 * PI);
+            let start = *s.live.spin_start.get_or_insert(now);
+            s.live.spin = spin_angle(now - start);
             overlays = true;
         }
         (
-            what_is_left(&s.live.phase, resampling, fading, spinning),
+            what_is_left(&s.live.phase, resampling, indicator, spinning),
             overlays,
         )
     };
@@ -1315,22 +2019,24 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
 }
 
 /// What a scroll view in `phase` has left after a frame: its own motion
-/// (an animated scroll, a mouse wheel coming to rest, the wait for
-/// momentum), trackpad offsets still to show (`resampling`) or the
+/// (an animated scroll, a glide, a mouse wheel coming to rest, the wait
+/// for momentum), trackpad offsets still to show (`resampling`) or the
 /// refresh spinner (`spinning`) keep it busy; the phases events drive
-/// (a trackpad gesture, momentum, a held thumb) wait for them; the
-/// indicator's fade (`fading`) is all that may be left.
-fn what_is_left(phase: &Phase, resampling: bool, fading: bool, spinning: bool) -> Tick {
+/// (a trackpad gesture, a held thumb) wait for them; otherwise only the
+/// indicator's hold or fade may be left.
+fn what_is_left(phase: &Phase, resampling: bool, indicator: Indicator, spinning: bool) -> Tick {
     let moving = !matches!(
         phase,
-        Phase::Idle | Phase::Thumb { .. } | Phase::Momentum | Phase::Wheel { gesture: true, .. }
+        Phase::Idle | Phase::Thumb { .. } | Phase::Wheel { gesture: true, .. }
     );
     if moving || resampling || spinning {
         Tick::Busy
-    } else if fading {
-        Tick::Fading
     } else {
-        Tick::Done
+        match indicator {
+            Indicator::Fading => Tick::Fading,
+            Indicator::Holding => Tick::Hold,
+            Indicator::Gone => Tick::Done,
+        }
     }
 }
 
@@ -1388,7 +2094,7 @@ fn overlay_layer(
             let host: Retained<Overlay> =
                 unsafe { msg_send![Overlay::alloc(view.mtm()), initWithFrame: view.ns().bounds()] };
             host.setWantsLayer(true);
-            view.ns().addSubview(&host);
+            view.with_body(|body| body.addSubview(&host));
             let host = Retained::into_super(host);
             *overlay = Some(host.clone());
             host
@@ -1513,16 +2219,12 @@ pub(crate) fn update_overlays(view: &NshView) {
         }
     }
     // The refresh spinner.
-    let shows = !s.horizontal
-        && s.y < 0.0
-        && s.behavior.refresh_indicator.is_none()
-        && (s.live.refreshing || refresh_listened);
-    if !shows {
+    let Some((progress, opacity)) = spinner_state(s, refresh_listened) else {
         if let Some(layer) = &s.live.spinner {
             layer.setHidden(true);
         }
         return;
-    }
+    };
     if s.live.spinner.is_none() {
         s.live.spinner = overlay_layer(view, &mut s.live.overlay).inspect(|layer| {
             for _ in 0..SPOKES {
@@ -1535,11 +2237,7 @@ pub(crate) fn update_overlays(view: &NshView) {
     }
     let Some(layer) = &s.live.spinner else { return };
     layer.setHidden(false);
-    let progress = if s.live.refreshing {
-        1.0
-    } else {
-        (-s.y / s.behavior.refresh_threshold().0).min(1.0)
-    };
+    layer.setOpacity(opacity);
     let cy = s.behavior.content_inset.top.0 - s.y - s.behavior.refresh_inset().0 / 2.0;
     layer.setBounds(rect(0.0, 0.0, 0.0, 0.0));
     layer.setPosition(CGPoint::new((w / 2.0) as f64, cy as f64));
@@ -1580,6 +2278,38 @@ pub(crate) fn update_overlays(view: &NshView) {
 /// Spokes of the refresh spinner.
 const SPOKES: usize = 8;
 
+/// Angle (radians) of the refresh spinner `elapsed` ms after it started (one
+/// turn a second), reduced in `f64` before casting to `f32` so large
+/// monotonic clocks stay precise.
+fn spin_angle(elapsed: f64) -> f32 {
+    let frac = elapsed.max(0.0).rem_euclid(1000.0) / 1000.0;
+    frac as f32 * 2.0 * PI
+}
+
+/// Pull progress (`0..=1`) and layer opacity (`0..=1`) of the refresh spinner,
+/// or `None` when it does not show.
+fn spinner_state(s: &ScrollState, refresh_listened: bool) -> Option<(f32, f32)> {
+    let active = s.live.refreshing || s.live.dismissing;
+    if s.horizontal
+        || s.y >= 0.0
+        || s.behavior.refresh_indicator.is_some()
+        || !(active || refresh_listened)
+    {
+        return None;
+    }
+    let progress = if active {
+        1.0
+    } else {
+        (-s.y / s.behavior.refresh_threshold().0).min(1.0)
+    };
+    let opacity = if s.live.dismissing {
+        (-s.y / s.behavior.refresh_inset().0).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    Some((progress, opacity))
+}
+
 // Sticky cells.
 
 /// Calls `f` with the view of node `id` in `view` (a child, or for a list
@@ -1591,8 +2321,20 @@ fn with_cell(surface: &Surface, view: &NshView, id: nsh_core::NodeId, f: impl Fn
         }
         return;
     }
-    // While a batch is applied: look among the children, then deeper (the
-    // cells of a list in the scroll view's viewport are in the list).
+    // While a batch is applied the mounter is borrowed: the scroll items
+    // lend its table to the surface (`Mounter::lend_views`). A cell the
+    // batch deleted has left it, as it left the tree.
+    if let Some(views) = surface.lent_views.borrow().as_ref() {
+        if let Some(cell) = views.get(&id) {
+            f(cell);
+        }
+        return;
+    }
+    // Anything else that moves an offset while a batch is applied: look
+    // among the children, then deeper (the cells of a list in the scroll
+    // view's viewport are in the list).
+    #[cfg(feature = "dev")]
+    surface.cell_walks.set(surface.cell_walks.get() + 1);
     let mut views = view.child_views();
     if let Some(cell) = views.iter().find(|c| c.id() == id) {
         f(cell);
@@ -1609,23 +2351,30 @@ fn with_cell(surface: &Surface, view: &NshView, id: nsh_core::NodeId, f: impl Fn
 
 /// Translates the sticky cells to the offset.
 fn pin_sticky(surface: &Surface, view: &NshView) {
-    let (cells, offset, horizontal) = {
+    let (cells, offset, horizontal, layered) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
         if s.sticky.is_empty() {
             return;
         }
+        // While the offset shows as a layer transform (`apply_offset`), the
+        // cells move by their layers too: an `NSView` frame change makes
+        // AppKit walk the window's views at the next commit, several ms a
+        // frame on a long page. Their frames follow with the bounds.
+        let layered = s.live.commit_armed;
         let lead = if s.horizontal {
             s.behavior.content_inset.left.0
         } else {
             s.behavior.content_inset.top.0
         };
-        (s.sticky.clone(), main(s) - lead, s.horizontal)
+        // The list is shared: this runs on every scroll frame.
+        (Rc::clone(&s.sticky), main(s) - lead, s.horizontal, layered)
     };
     // An animated offset is the graph's (pinned again with its frames,
     // `pin_animated_sticky`, when it is being written).
     let anim = surface.anim.try_borrow().ok();
-    for c in &cells {
+    let mut shifted = Vec::new();
+    for c in cells.iter() {
         let extra = c.offset.zip(anim.as_ref()).map_or(0.0, |(n, a)| a.value(n));
         let t = sticky_shift(Points(offset + extra), c.start, c.end).0;
         let shift = if horizontal { (t, 0.0) } else { (0.0, t) };
@@ -1634,10 +2383,24 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
                 let mut cs = cell.state_mut();
                 std::mem::replace(&mut cs.shift, shift) != shift
             };
-            if changed {
+            if changed && layered {
+                cell.shift_layer();
+                shifted.push(cell.clone());
+            } else if changed {
                 cell.place();
             }
         });
+    }
+    drop(anim);
+    if !shifted.is_empty() {
+        let mut state = view.state_mut();
+        if let Some(s) = state.scroll.as_mut() {
+            for cell in shifted {
+                if !s.live.shifted.0.contains(&cell) {
+                    s.live.shifted.0.push(cell);
+                }
+            }
+        }
     }
 }
 
@@ -1760,7 +2523,11 @@ pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>)
 }
 
 /// `ScrollBy`: the core keeps the visible content in place (items above
-/// the viewport changed size); not clamped, the core knows its content.
+/// the viewport changed size); not clamped, the core knows its content
+/// (a `ScrollContent` later in the batch may make room for it). At rest,
+/// an offset it leaves past either end goes back on the next frame
+/// ([`tick`]): the offset reported is within the content, so the core
+/// would never correct a view resting before its start (#3235).
 pub(crate) fn scroll_by(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
     let (p, d) = {
         let mut state = view.state_mut();
@@ -1777,9 +2544,8 @@ pub(crate) fn scroll_by(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32)
         };
         // A gesture or animation in flight moves along.
         s.live.phase = match s.live.phase {
-            Phase::Thumb { start } => Phase::Thumb {
-                start: start + d.along(s.horizontal),
-            },
+            // The thumb stays under the pointer: the next move scrolls
+            // to where it points, past the shift.
             Phase::Wheel {
                 last,
                 total,
@@ -1808,6 +2574,17 @@ pub(crate) fn scroll_by(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32)
                 momentum,
                 end,
             },
+            Phase::Coast {
+                start,
+                x,
+                y,
+                momentum,
+            } => Phase::Coast {
+                start,
+                x: x.shifted(d.x),
+                y: y.shifted(d.y),
+                momentum,
+            },
             other => other,
         };
         if let Some(r) = s.live.resampled.as_mut() {
@@ -1820,6 +2597,17 @@ pub(crate) fn scroll_by(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32)
     };
     if d != Offset::default() {
         moved_to(surface, view, p + d);
+        let outside = {
+            let state = view.state();
+            state
+                .scroll
+                .as_ref()
+                .is_some_and(|s| s.live.phase == Phase::Idle)
+                && rest_at(p + d, limits(&state)).is_some()
+        };
+        if outside {
+            ensure_ticking(surface, view);
+        }
     }
     report(surface, view);
 }
@@ -1853,16 +2641,16 @@ pub(crate) fn autoscroll(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32
 }
 
 /// `StickyCells`.
-pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCell>) {
+pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: &[StickyCell]) {
     let old = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
-        std::mem::replace(&mut s.sticky, cells)
+        std::mem::replace(&mut s.sticky, cells.into())
     };
     // Cells no longer sticky go back to their frames.
-    for c in old {
+    for c in old.iter() {
         let still = view
             .state()
             .scroll
@@ -1936,6 +2724,15 @@ pub(crate) fn refreshing(surface: &Rc<Surface>, view: &NshView, refreshing: bool
             return;
         }
         s.live.refreshing = refreshing;
+        if refreshing {
+            s.live.dismissing = false;
+        } else if main(s) < 0.0 {
+            s.live.dismissing = true;
+        } else {
+            s.live.dismissing = false;
+            s.live.spin_start = None;
+            s.live.spin = 0.0;
+        }
         (
             main(s),
             matches!(s.live.phase, Phase::Wheel { gesture: true, .. }),
@@ -2196,6 +2993,7 @@ fn pulled_to_refresh(surface: &Surface, view: &NshView) -> bool {
         // Shown right away, as UIRefreshControl does; JS turns it off.
         if let Some(s) = view.state_mut().scroll.as_mut() {
             s.live.refreshing = true;
+            s.live.dismissing = false;
         }
         surface.event(view.id(), EventKind::Refresh, EventPayload::None);
     }
@@ -2239,12 +3037,18 @@ pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
         && (start - THUMB_SLOP..=start + len + THUMB_SLOP).contains(&along)
 }
 
-/// Reveal the indicator on hover unless the user only wants it while scrolling.
+/// Whether the system shows scrollers only while scrolling (the overlay
+/// style, which a trackpad or "Show scroll bars: When scrolling" gives)
+/// rather than as legacy bars that stay where they are. Asked at each use:
+/// AppKit follows the setting and the pointing devices that come and go.
+fn overlay_scrollers(view: &NshView) -> bool {
+    NSScroller::preferredScrollerStyle(view.mtm()) == NSScrollerStyle::Overlay
+}
+
+/// Reveal the indicator on hover, as legacy scrollers are always there;
+/// with overlay scrollers the indicator shows only while scrolling.
 pub(crate) fn hovered(surface: &Rc<Surface>, view: &NshView) {
-    if NSUserDefaults::standardUserDefaults()
-        .stringForKey(ns_string!("AppleShowScrollBars"))
-        .is_some_and(|setting| setting.isEqualToString(ns_string!("WhenScrolling")))
-    {
+    if overlay_scrollers(view) {
         return;
     }
     {
@@ -2272,10 +3076,17 @@ pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
     interrupt(surface, view);
     {
         let mut state = view.state_mut();
+        let Some(s) = state.scroll.as_ref() else {
+            return;
+        };
+        let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
+        let max = limits(&state).1.along(s.horizontal);
+        let travel = thumb(s, w, h).map_or(0.0, |(_, travel)| travel);
+        let start = thumb_place(Points(main(s)), Points(max), Points(travel)).0;
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
-        s.live.phase = Phase::Thumb { start: main(s) };
+        s.live.phase = Phase::Thumb { start };
         s.live.shown = now();
         s.live.alpha = 1.0;
         s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
@@ -2286,7 +3097,8 @@ pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
 
 /// The grabbed indicator was dragged by `(dx, dy)` points since it was
 /// grabbed: the content moves the other way, so the thumb follows the
-/// pointer (a content drag moves the content with it).
+/// pointer (a content drag moves the content with it), at the offset of
+/// its place in the range and travel of now ([`Phase::Thumb`]).
 pub(crate) fn thumb_move(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
     let Phase::Thumb { start } = phase(view) else {
         return;
@@ -2307,7 +3119,7 @@ pub(crate) fn thumb_move(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32
             dx
         };
         let max = lims.1.along(s.horizontal);
-        let to = start + thumb_scroll(Points(d), Points(max), Points(travel)).0;
+        let to = thumb_scroll(Points(start + d), Points(max), Points(travel)).0;
         clamp(pos(s).with(s.horizontal, to), lims)
     };
     moved_to(surface, view, pos);
@@ -2325,7 +3137,7 @@ pub(crate) fn thumb_end(surface: &Rc<Surface>, view: &NshView) {
     }
     ensure_ticking(surface, view);
     emit(surface, view, EventKind::ScrollDragEnd);
-    release(surface, view, 0.0, 0.0);
+    release(surface, view, Offset::default(), 0.0);
 }
 
 // Wheels and trackpads.
@@ -2353,7 +3165,32 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
         return;
     }
     interrupt(surface, view);
-    let raw = current(view);
+    let cleared = view.state_mut().scroll.as_mut().is_some_and(|s| {
+        let cleared = !s.live.refreshing && std::mem::take(&mut s.live.dismissing);
+        if cleared {
+            s.live.spin_start = None;
+            s.live.spin = 0.0;
+        }
+        cleared
+    });
+    if cleared {
+        update_overlays(view);
+    }
+    // Stretched content goes on from where it shows.
+    let raw = {
+        let state = view.state();
+        match &state.scroll {
+            Some(s) => {
+                let (min, max) = limits(&state);
+                let p = pos(s);
+                Offset::new(
+                    unstretched(p.x, min.x, max.x.max(min.x), Rubber::of(&state, s, true)),
+                    unstretched(p.y, min.y, max.y.max(min.y), Rubber::of(&state, s, false)),
+                )
+            }
+            None => Offset::default(),
+        }
+    };
     set_phase(
         view,
         Phase::Wheel {
@@ -2419,24 +3256,25 @@ pub(crate) fn wheel(
         let d = wheel_delta(s, dx * k, dy * k);
         let total = total + d.along(s.horizontal);
         if gesture {
-            // Trackpads stretch past the edges, as macOS does.
-            let raw = prev + d;
-            let stretch = |raw: f32, min: f32, max: f32, horizontal: bool| {
-                let dim = Points(viewport(&state, horizontal));
-                dragged(
-                    Points(raw),
-                    Points(min),
-                    Points(max.max(min)),
-                    dim,
-                    s.behavior.bounces,
-                )
-                .0
-            };
-            let to = Offset::new(
-                stretch(raw.x, min.x, max.x, true),
-                stretch(raw.y, min.y, max.y, false),
+            // Trackpads stretch past the edges as AppKit's do.
+            let p = goal(s);
+            let (rx, x) = gesture_move(
+                prev.x,
+                p.x,
+                d.x,
+                min.x,
+                max.x.max(min.x),
+                Rubber::of(&state, s, true),
             );
-            (to, total, raw, false)
+            let (ry, y) = gesture_move(
+                prev.y,
+                p.y,
+                d.y,
+                min.y,
+                max.y.max(min.y),
+                Rubber::of(&state, s, false),
+            );
+            (Offset::new(x, y), total, Offset::new(rx, ry), false)
         } else {
             // A smooth wheel's steps add up from where the last one
             // pointed, not from where its glide has got to. Past an edge
@@ -2471,18 +3309,21 @@ pub(crate) fn wheel(
     ensure_ticking(surface, view);
 }
 
-/// The trackpad gesture ended with velocity `(vx, vy)` points per second:
-/// springs back from past an edge, snaps, or waits for the system's
-/// momentum.
-pub(crate) fn wheel_end(surface: &Rc<Surface>, view: &NshView, vx: f32, vy: f32) {
+/// The trackpad gesture ended, the fingers lifting at `time` (ms) and
+/// moving the offset at `speed` (points per ms, [`GestureSpeed`]): springs
+/// back from past an edge, snaps, or waits for the system's momentum to
+/// glide ([`momentum_begin`]).
+pub(crate) fn wheel_end(surface: &Rc<Surface>, view: &NshView, speed: Offset, time: f64) {
     let Phase::Wheel { gesture, total, .. } = phase(view) else {
         return;
     };
-    let (v, snaps) = {
+    let (speed, v, snaps) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
+        let speed = wheel_delta(s, speed.x, speed.y);
         (
-            wheel_delta(s, vx, vy).along(s.horizontal) / 1000.0,
+            speed,
+            speed.along(s.horizontal),
             s.behavior.snaps() || s.behavior.paging,
         )
     };
@@ -2495,11 +3336,19 @@ pub(crate) fn wheel_end(surface: &Rc<Surface>, view: &NshView, vx: f32, vy: f32)
     let outside = {
         let state = view.state();
         let p = state.scroll.as_deref().map_or(Offset::default(), goal);
-        p.distance(clamp(p, limits(&state))) > 0.5
+        let back = clamp(p, limits(&state));
+        p.distance(back) > 0.5 || (back.y == 0.0 && p.y < 0.0)
     };
     if gesture && !outside && !snaps {
         // The system's momentum may follow ([`momentum_begin`]).
-        set_phase(view, Phase::AwaitMomentum { since: now() });
+        set_phase(
+            view,
+            Phase::AwaitMomentum {
+                since: now(),
+                lift: time,
+                speed,
+            },
+        );
         ensure_ticking(surface, view);
         return;
     }
@@ -2508,40 +3357,97 @@ pub(crate) fn wheel_end(surface: &Rc<Surface>, view: &NshView, vx: f32, vy: f32)
     } else {
         0.0
     };
-    release(surface, view, v, snap);
+    release(surface, view, speed, snap);
 }
 
 /// The system's momentum after a trackpad gesture began on `view`: whether
-/// the view takes it (not when it springs back or snaps instead).
+/// the view takes it. The system's momentum begins once fingers lift
+/// moving, and the glide `NSScrollView` makes of the flick begins with it:
+/// from where the fingers left the content as the frames showed them
+/// there, at their speed when they lifted ([`GestureSpeed`]), on AppKit's
+/// curve ([`glide_at`]); the momentum's own events go unused. A view that
+/// springs back or snaps instead does not take it; one gliding back in
+/// from past an edge ([`release`]) does, unchanged.
 pub(crate) fn momentum_begin(surface: &Rc<Surface>, view: &NshView) -> bool {
-    if !matches!(phase(view), Phase::AwaitMomentum { .. }) {
-        return false;
+    match phase(view) {
+        Phase::AwaitMomentum { lift, speed, .. } => {
+            let (from, delay) = {
+                let state = view.state();
+                let Some(s) = &state.scroll else { return false };
+                (
+                    goal(s),
+                    s.live.resampled.as_ref().map_or(0.0, Resampled::delay),
+                )
+            };
+            let glide = |from: f32, speed: f32| {
+                if speed == 0.0 {
+                    Motion::Still(from)
+                } else {
+                    Motion::Glide { from, speed }
+                }
+            };
+            set_phase(
+                view,
+                Phase::Coast {
+                    // A momentum later than that starts it where it shows.
+                    start: (lift + delay).max(now()),
+                    x: glide(from.x, speed.x),
+                    y: glide(from.y, speed.y),
+                    momentum: true,
+                },
+            );
+            emit(surface, view, EventKind::MomentumStart);
+            ensure_ticking(surface, view);
+            true
+        }
+        Phase::Coast { momentum: true, .. } => true,
+        _ => false,
     }
-    set_phase(view, Phase::Momentum);
-    emit(surface, view, EventKind::MomentumStart);
-    true
 }
 
-/// The system's momentum moved `view` by `(dx, dy)` points (as
-/// [`wheel`]); it stops at the edges.
-pub(crate) fn momentum(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32, time: f64) {
-    if phase(view) != Phase::Momentum {
+/// The system's momentum ended (it ran out, or fingers touched the
+/// trackpad), fingers began a gesture or the mouse was pressed: a glide
+/// stops where it shows, as `NSScrollView`'s does. Its spring back from an
+/// edge it ran into goes on and ends by itself ([`tick`] sends the events
+/// then).
+pub(crate) fn momentum_end(surface: &Rc<Surface>, view: &NshView) {
+    let Phase::Coast {
+        start,
+        x,
+        y,
+        momentum: true,
+    } = phase(view)
+    else {
         return;
-    }
-    let pos = {
+    };
+    let (lims, bounces) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
-        stop_at_edges(goal(s), wheel_delta(s, dx, dy), limits(&state))
+        (limits(&state), s.behavior.bounces)
     };
-    feed(surface, view, pos, time);
-}
-
-/// The system's momentum on `view` ended.
-pub(crate) fn momentum_end(surface: &Rc<Surface>, view: &NshView) {
-    if phase(view) != Phase::Momentum {
+    let t = (now() - start).max(0.0);
+    let stop = |m: Motion, min: f32, max: f32| match coast(m, t, min, max, bounces) {
+        (_, Some(spring @ Motion::Spring { .. })) => spring,
+        (at, _) => Motion::Still(at),
+    };
+    let (x, y) = (stop(x, lims.0.x, lims.1.x), stop(y, lims.0.y, lims.1.y));
+    if matches!(x, Motion::Spring { .. }) || matches!(y, Motion::Spring { .. }) {
+        set_phase(
+            view,
+            Phase::Coast {
+                start,
+                x,
+                y,
+                momentum: true,
+            },
+        );
         return;
     }
+    settle(surface, view);
     set_phase(view, Phase::Idle);
+    if t > 0.0 {
+        moved_to(surface, view, Offset::new(x.target(), y.target()));
+    }
     emit(surface, view, EventKind::MomentumEnd);
     emit(surface, view, EventKind::ScrollEnd);
 }
@@ -2641,6 +3547,7 @@ pub(crate) fn key_scroll(
         // A repeat continues from where the running scroll goes.
         let base = match s.live.phase {
             Phase::Animate { to, .. } => to,
+            Phase::Coast { x, y, .. } => Offset::new(x.target(), y.target()),
             _ => pos(s),
         };
         // Zoomed content moves along the key's axis.
@@ -2705,6 +3612,50 @@ fn key_scroll_view(view: &NshView, horizontal: bool, dx: f32, dy: f32) -> Option
 pub(crate) fn reveal(surface: &Rc<Surface>, target: &NshView) {
     // The rectangles are AppKit's, which the bounds place.
     commit_ancestors(target);
+    reveal_with(surface, target, |view| {
+        // In the scroll view's coordinates: zoomed, as AppKit converts.
+        target
+            .ns()
+            .convertRect_toView(target.ns().bounds(), Some(view.ns()))
+    });
+}
+
+/// Scrolls the scroll views around `target` (animated) so that `rect` (in
+/// `target`'s coordinates) shows: the caret a key moved a selection's
+/// focus to. A text view draws in its parent's layer, with no superview
+/// AppKit could convert through: `rect` goes up the views' tree instead
+/// ([`rect_in`]).
+pub(crate) fn reveal_rect(surface: &Rc<Surface>, target: &NshView, rect: CGRect) {
+    reveal_with(surface, target, |view| rect_in(target, rect, view));
+}
+
+/// `rect` of `target` in the viewport of `scroll`, a view around it: moved
+/// by the frames of the views between, and by the offset and zoom of each
+/// scroll view on the way, as [`crate::selectable_view`] places its texts.
+fn rect_in(target: &NshView, rect: CGRect, scroll: &NshView) -> CGRect {
+    let (mut x, mut y, mut scale) = (rect.origin.x, rect.origin.y, 1.0);
+    let mut current = target.clone();
+    while let Some(parent) = current.parent_view() {
+        let frame = current.ns().frame();
+        let (ox, oy) = bounds_origin(&parent);
+        let z = f64::from(zoom(&parent));
+        x = (frame.origin.x + x - f64::from(ox)) * z;
+        y = (frame.origin.y + y - f64::from(oy)) * z;
+        scale *= z;
+        if &parent == scroll {
+            break;
+        }
+        current = parent;
+    }
+    CGRect::new(
+        CGPoint::new(x, y),
+        CGSize::new(rect.size.width * scale, rect.size.height * scale),
+    )
+}
+
+/// Scrolls the scroll views around `target` (animated) so that the
+/// rectangle `rect_in` gives in each one's viewport shows.
+fn reveal_with(surface: &Rc<Surface>, target: &NshView, rect_in: impl Fn(&NshView) -> CGRect) {
     // Content moved by the scroll views inside, which rectangles measured
     // now do not show yet.
     let (mut moved_x, mut moved_y) = (0.0, 0.0);
@@ -2714,15 +3665,13 @@ pub(crate) fn reveal(surface: &Rc<Surface>, target: &NshView) {
         if view.kind() != ViewKind::Scroll || !mapped(&view) {
             continue;
         }
-        // In the scroll view's coordinates: zoomed, as AppKit converts.
-        let bounds = target
-            .ns()
-            .convertRect_toView(target.ns().bounds(), Some(view.ns()));
+        let bounds = rect_in(&view);
         let (base, p, lims, dims) = {
             let state = view.state();
             let Some(s) = &state.scroll else { continue };
             let base = match s.live.phase {
                 Phase::Animate { to, .. } => to,
+                Phase::Coast { x, y, .. } => Offset::new(x.target(), y.target()),
                 _ => pos(s),
             };
             let dims = Offset::new(viewport(&state, true), viewport(&state, false));
@@ -2757,6 +3706,34 @@ pub(crate) fn reveal(surface: &Rc<Surface>, target: &NshView) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A view at rest goes back within its limits from past either end:
+    /// a `ScrollBy` that left a list 144 pt before its start comes back
+    /// to it, as one past its end does (#3235); within them (to half a
+    /// point, and the refresh space above the top while it refreshes) it
+    /// stays.
+    #[test]
+    fn a_view_at_rest_goes_back_from_past_either_end() {
+        let limits = (Offset::new(0.0, 0.0), Offset::new(0.0, 600.0));
+        assert_eq!(
+            rest_at(Offset::new(0.0, -144.0), limits),
+            Some(Offset::new(0.0, 0.0))
+        );
+        assert_eq!(
+            rest_at(Offset::new(0.0, 700.0), limits),
+            Some(Offset::new(0.0, 600.0))
+        );
+        assert_eq!(rest_at(Offset::new(0.0, 200.0), limits), None);
+        assert_eq!(rest_at(Offset::new(0.0, -0.4), limits), None);
+        let refreshing = (Offset::new(0.0, -60.0), Offset::new(0.0, 600.0));
+        assert_eq!(rest_at(Offset::new(0.0, -60.0), refreshing), None);
+        // Content shorter than the viewport rests at its start.
+        let short = (Offset::new(0.0, 0.0), Offset::new(0.0, -100.0));
+        assert_eq!(
+            rest_at(Offset::new(0.0, -50.0), short),
+            Some(Offset::new(0.0, 0.0))
+        );
+    }
 
     /// A scroll view of `content` points in a 300 x 200 viewport.
     fn movable_with(content: (f32, f32), horizontal: bool, enabled: bool) -> bool {
@@ -2926,18 +3903,51 @@ mod tests {
             momentum: false,
             end: true,
         };
-        assert_eq!(what_is_left(&gliding, false, true, false), Tick::Busy);
-        assert_eq!(what_is_left(&Phase::Idle, false, true, false), Tick::Fading);
-        assert_eq!(what_is_left(&Phase::Idle, false, false, false), Tick::Done);
-        assert_eq!(what_is_left(&Phase::Idle, true, true, false), Tick::Busy);
-        assert_eq!(what_is_left(&Phase::Idle, false, true, true), Tick::Busy);
         assert_eq!(
-            what_is_left(&Phase::AwaitMomentum { since: 0.0 }, false, true, false),
+            what_is_left(&gliding, false, Indicator::Fading, false),
             Tick::Busy
         );
         assert_eq!(
-            what_is_left(&Phase::Momentum, false, true, false),
+            what_is_left(&Phase::Idle, false, Indicator::Holding, false),
+            Tick::Hold
+        );
+        assert_eq!(
+            what_is_left(&Phase::Idle, false, Indicator::Fading, false),
             Tick::Fading
+        );
+        assert_eq!(
+            what_is_left(&Phase::Idle, false, Indicator::Gone, false),
+            Tick::Done
+        );
+        assert_eq!(
+            what_is_left(&Phase::Idle, true, Indicator::Fading, false),
+            Tick::Busy
+        );
+        assert_eq!(
+            what_is_left(&Phase::Idle, false, Indicator::Fading, true),
+            Tick::Busy
+        );
+        let waiting = Phase::AwaitMomentum {
+            since: 0.0,
+            lift: 0.0,
+            speed: Offset::default(),
+        };
+        assert_eq!(
+            what_is_left(&waiting, false, Indicator::Fading, false),
+            Tick::Busy
+        );
+        let gliding = Phase::Coast {
+            start: 0.0,
+            x: Motion::Still(0.0),
+            y: Motion::Glide {
+                from: 0.0,
+                speed: 1.0,
+            },
+            momentum: true,
+        };
+        assert_eq!(
+            what_is_left(&gliding, false, Indicator::Fading, false),
+            Tick::Busy
         );
     }
 
@@ -3025,5 +4035,363 @@ mod tests {
             350.0
         );
         assert_eq!(key_target(KeyMove::End, 0.0, 400.0, 0.0, 1000.0), 1000.0);
+    }
+
+    #[test]
+    fn refresh_spinner_dismissal_and_large_clock_precision() {
+        let mut s = ScrollState {
+            y: -32.0,
+            ..Default::default()
+        };
+        assert_eq!(spinner_state(&s, true), Some((0.5, 1.0)));
+        assert_eq!(spinner_state(&s, false), None);
+
+        s.y = -56.0;
+        s.live.refreshing = true;
+        assert_eq!(spinner_state(&s, false), Some((1.0, 1.0)));
+
+        // Ending refresh enters dismissing: keeps full spinning progress and
+        // fades out linearly with the remaining offset, including under a top
+        // content inset where the spinner stays visible until y reaches 0.
+        s.behavior.content_inset.top = Points(48.0);
+        s.live.refreshing = false;
+        s.live.dismissing = true;
+        assert_eq!(spinner_state(&s, true), Some((1.0, 1.0)));
+        assert_eq!(spinner_state(&s, false), Some((1.0, 1.0)));
+        s.y = -28.0;
+        assert_eq!(spinner_state(&s, true), Some((1.0, 0.5)));
+        s.y = -2.8;
+        assert_eq!(spinner_state(&s, true), Some((1.0, 0.05)));
+        s.y = 0.0;
+        assert_eq!(spinner_state(&s, true), None);
+
+        // Large elapsed times keep sub-spoke precision when reduced in f64.
+        let step = 2.0 * PI / SPOKES as f32;
+        for i in 0..SPOKES {
+            let angle = spin_angle(10_000_000_000.0 + i as f64 * 125.0);
+            let lead = (angle / step) as usize % SPOKES;
+            assert_eq!(lead, i);
+        }
+    }
+
+    /// A bounce goes out and comes back as `NSScrollView`'s did where it was
+    /// measured ([`BOUNCE_TIME`]): run into the top at 12.8 points per ms it
+    /// goes about 114 points past it in about 70 ms, comes back to a tenth
+    /// of that by about 390 ms and within a point by about 600 ms; at about
+    /// 17 points per ms it goes further. It keeps its view busy until it
+    /// ends.
+    #[test]
+    fn a_bounce_springs_back_as_nsscrollviews_does() {
+        let speed = -12.8 * BOUNCE_SPEED;
+        let at = |t: usize| bounce_at(0.0, speed, t as f64);
+        assert_eq!(at(0), 0.0);
+        let peak = BOUNCE_TIME as usize;
+        let deepest = at(peak);
+        assert!((-125.0..=-105.0).contains(&deepest), "{deepest}");
+        assert!(at(peak - 10) > deepest && at(peak + 10) > deepest);
+        let tenth = (peak..2000).find(|&t| at(t) > deepest * 0.1).unwrap();
+        assert!((370..=410).contains(&tenth), "{tenth}");
+        let point = (peak..2000).find(|&t| at(t) > -1.0).unwrap();
+        assert!((560..=660).contains(&point), "{point}");
+        // It ends within half a point, never past the edge the other way.
+        let end = bounce_duration(0.0, speed);
+        assert!(bounce_at(0.0, speed, end) >= -0.5 && bounce_at(0.0, speed, end - 1.0) < -0.5);
+        assert!((0..2000).all(|t| at(t) <= 0.0));
+        let harder = bounce_at(0.0, -17.0 * BOUNCE_SPEED, BOUNCE_TIME);
+        assert!((-170.0..=-140.0).contains(&harder), "{harder}");
+        let bounce = Phase::Coast {
+            start: 0.0,
+            x: Motion::Still(0.0),
+            y: Motion::spring(0.0, 0.0, speed, 0.0),
+            momentum: true,
+        };
+        assert_eq!(
+            what_is_left(&bounce, false, Indicator::Fading, false),
+            Tick::Busy
+        );
+    }
+
+    /// Past an edge a trackpad stretches content as stiffly as
+    /// `NSScrollView` (a twentieth of the fingers' travel), and fingers
+    /// moving back take the stretch back one to one, then scroll the
+    /// content; stretched content goes on from where it shows. A view that
+    /// pulls to refresh starts at half the fingers' travel past its top and
+    /// reaches its threshold with 5.6 times it, then is as stiff.
+    #[test]
+    fn trackpads_stretch_past_the_edges_as_nsscrollview_does() {
+        let r = Rubber {
+            bounces: true,
+            refresh: None,
+        };
+        assert_eq!(stretched(-300.0, 0.0, 600.0, r), -15.0);
+        assert_eq!(stretched(900.0, 0.0, 600.0, r), 615.0);
+        assert_eq!(stretched(200.0, 0.0, 600.0, r), 200.0);
+        let rigid = Rubber {
+            bounces: false,
+            refresh: None,
+        };
+        assert_eq!(stretched(-300.0, 0.0, 600.0, rigid), 0.0);
+        for p in [-40.0, -3.0, 0.0, 250.0, 612.0] {
+            let back = stretched(unstretched(p, 0.0, 600.0, r), 0.0, 600.0, r);
+            assert!((back - p).abs() < 1e-3, "{p} {back}");
+        }
+        assert_eq!(
+            gesture_move(-300.0, -15.0, -20.0, 0.0, 600.0, r),
+            (-320.0, -16.0)
+        );
+        assert_eq!(
+            gesture_move(-320.0, -16.0, 10.0, 0.0, 600.0, r),
+            (-120.0, -6.0)
+        );
+        assert_eq!(gesture_move(-120.0, -6.0, 10.0, 0.0, 600.0, r), (4.0, 4.0));
+        let refresh = Rubber {
+            bounces: true,
+            refresh: Some(64.0),
+        };
+        assert!((stretched(-10.0, 0.0, 600.0, refresh) + 5.0).abs() < 0.05);
+        let at = stretched(-5.6 * 64.0, 0.0, 600.0, refresh);
+        assert!((at + 64.0).abs() < 0.01, "{at}");
+        let beyond = stretched(-5.6 * 64.0 - 200.0, 0.0, 600.0, refresh);
+        assert!((beyond + 74.0).abs() < 0.01, "{beyond}");
+        for p in [-1.0, -30.0, -64.0, -90.0] {
+            let back = stretched(unstretched(p, 0.0, 600.0, refresh), 0.0, 600.0, refresh);
+            assert!((back - p).abs() < 1e-2, "{p} {back}");
+        }
+        assert_eq!(stretched(900.0, 0.0, 600.0, refresh), 615.0);
+    }
+
+    /// Let go past an edge, a view springs back as AppKit's
+    /// `_NSElasticDeltaForTimeDelta` does (its values, tabulated on macOS
+    /// 26): at rest it falls as e^(-t / 80 ms), 150 points from 90% to 10%
+    /// in about 176 ms and within half a point in about 456 ms; still moving
+    /// out as the fingers lift, it goes further out first and takes longer;
+    /// moving back fast enough to cross the edge, it ends there.
+    #[test]
+    fn a_release_springs_back_as_nsscrollviews_does() {
+        assert!((bounce_at(-100.0, 0.0, 40.0) + 60.65).abs() < 0.01);
+        assert!((bounce_at(-100.0, 0.0, 80.0) + 36.79).abs() < 0.01);
+        assert!((bounce_at(0.0, -BOUNCE_SPEED, 80.0) + 9.12).abs() < 0.01);
+        let at = |t: usize| bounce_at(-150.0, 0.0, t as f64);
+        assert_eq!(at(0), -150.0);
+        let ninety = (0..2000).find(|&t| at(t) > -135.0).unwrap();
+        let tenth = (0..2000).find(|&t| at(t) > -15.0).unwrap();
+        assert!((165..=190).contains(&(tenth - ninety)), "{ninety} {tenth}");
+        let end = bounce_duration(-150.0, 0.0);
+        assert!((440.0..=470.0).contains(&end), "{end}");
+        assert!((0..2000).all(|t| at(t) <= 0.0 && at(t + 1) >= at(t)));
+        let out = -2.0 * BOUNCE_SPEED;
+        assert!((0..400).any(|t| bounce_at(-20.0, out, t as f64) < -25.0));
+        assert!(bounce_duration(-20.0, out) > 400.0);
+        let crossing = bounce_duration(-20.0, 2.0);
+        assert!(crossing <= 11.0, "{crossing}");
+        assert_eq!(bounce_at(-20.0, 2.0, 20.0), 0.0);
+    }
+
+    /// The fingers' speed is what AppKit's scrolling measures
+    /// (`_NSScrollingConcurrentEventMonitor`'s `velocity` on macOS 26,
+    /// tabulated by feeding it events 8.333 ms apart; points per second
+    /// here): each event's own speed takes four fifths, its first sets it
+    /// and turning the other way starts it over; events closer than 2 ms
+    /// to the last one taken are left out, 200 ms or more after it starts
+    /// it over from 0; resting fingers' events take it down a fifth at a
+    /// time; an event counts along the axis it moves most along.
+    #[test]
+    fn the_fingers_speed_is_appkits() {
+        const EVENT: f64 = 8.333;
+        let close = |speed: f32, appkit: f64| {
+            let got = f64::from(speed) * 1000.0;
+            assert!((got - appkit).abs() < 0.05, "{got} vs {appkit}");
+        };
+        // 10 points an event, then each change of `tail` at its gap (ms).
+        let run = |tail: &[(f64, f32, f32)]| {
+            let mut g = GestureSpeed::began(0.0);
+            let mut t = 0.0;
+            for _ in 0..5 {
+                t += EVENT;
+                g.add(t, 0.0, 10.0);
+            }
+            close(g.get().y, 1200.05);
+            tail.iter()
+                .map(|&(dt, dx, dy)| {
+                    t += dt;
+                    g.add(t, dx, dy);
+                    g.get()
+                })
+                .collect::<Vec<_>>()
+        };
+        let step = run(&[
+            (EVENT, 0.0, 30.0),
+            (EVENT, 0.0, 10.0),
+            (EVENT, 0.0, 10.0),
+            (EVENT, 0.0, 10.0),
+        ]);
+        for (got, appkit) in step.iter().zip([3120.12, 1584.06, 1276.85, 1215.41]) {
+            close(got.y, appkit);
+        }
+        let uneven = run(&[
+            (4.0, 0.0, 10.0),
+            (12.0, 0.0, 10.0),
+            (2.0, 0.0, 10.0),
+            (EVENT, 0.0, 10.0),
+        ]);
+        for (got, appkit) in uneven.iter().zip([2240.01, 1114.67, 1114.67, 997.15]) {
+            close(got.y, appkit);
+        }
+        close(run(&[(2.0, 0.0, 10.0)])[0].y, 1200.05);
+        close(run(&[(2.01, 0.0, 10.0)])[0].y, 4220.1);
+        close(run(&[(199.0, 0.0, 10.0)])[0].y, 280.2);
+        let reset = run(&[(200.0, 0.0, 10.0), (EVENT, 0.0, 10.0), (EVENT, 0.0, 20.0)]);
+        for (got, appkit) in reset.iter().zip([0.0, 1200.05, 2160.1]) {
+            close(got.y, appkit);
+        }
+        close(run(&[(EVENT, 0.0, -10.0)])[0].y, -1200.05);
+        let resting = run(&[(EVENT, 0.0, 0.0), (EVENT, 0.0, 0.0), (EVENT, 0.0, 0.0)]);
+        for (got, appkit) in resting.iter().zip([240.01, 48.0, 9.6]) {
+            close(got.y, appkit);
+        }
+        let across = run(&[(EVENT, 8.0, 7.0), (EVENT, 0.0, 10.0)]);
+        close(across[0].x, 960.04);
+        close(across[0].y, 240.01);
+        close(across[1].x, 192.01);
+        close(across[1].y, 1008.04);
+        for (dx, dy) in [(7.0, 8.0), (8.0, 8.0)] {
+            let along = run(&[(EVENT, dx, dy), (EVENT, 0.0, 10.0)]);
+            close(along[0].x, 0.0);
+            close(along[0].y, 1008.04);
+            close(along[1].y, 1161.65);
+        }
+    }
+
+    /// A glide is AppKit's glide calculator's
+    /// (`_NSScrollingMomentumCatesCalculator` on macOS 26, tabulated): its
+    /// length and distance at 1, 3 and 10 points per ms and where it is a
+    /// third and half way through at 1.2345. Into an edge it leaves it at
+    /// its speed there and springs back as the calculator does, from 100
+    /// points short at 2 points per ms; a view that does not bounce stops
+    /// at the edge.
+    #[test]
+    fn a_glide_is_appkits() {
+        for (speed, ms, distance) in [
+            (1.0, 630.0, 157.49),
+            (3.0, 908.6, 681.42),
+            (10.0, 1357.2, 3393.02),
+        ] {
+            assert!((glide_duration(speed) - ms).abs() < 0.1, "{speed}");
+            assert!((glide_distance(speed) - distance).abs() < 0.01, "{speed}");
+        }
+        let end = glide_duration(1.2345);
+        assert!((end - 675.79).abs() < 0.01, "{end}");
+        assert!((glide_at(0.0, 1.2345, end / 3.0) - 167.367).abs() < 0.01);
+        assert!((glide_at(0.0, 1.2345, end / 2.0) - 195.53).abs() < 0.01);
+        assert!((glide_at(0.0, 1.2345, end) - 208.565).abs() < 0.01);
+        assert_eq!(glide_at(0.0, 1.2345, 2.0 * end), glide_at(0.0, 1.2345, end));
+        assert!((glide_time_to(2.0, 100.0) - 55.57).abs() < 0.01);
+        assert!((glide_speed_at(2.0, 55.57) - 1.6087).abs() < 0.001);
+        // Past the bottom edge of a 600-point view of 10,000 points.
+        let glide = Motion::Glide {
+            from: 9300.0,
+            speed: 2.0,
+        };
+        for (t, past) in [
+            (27.78, -47.2823),
+            (105.6, 13.3495),
+            (155.6, 14.2864),
+            (255.6, 8.1849),
+        ] {
+            let (at, _) = coast(glide, t, 0.0, 9400.0, true);
+            assert!((at - 9400.0 - past).abs() < 0.05, "{t}: {at}");
+        }
+        let (at, next) = coast(glide, 105.6, 0.0, 9400.0, true);
+        assert!(matches!(next, Some(Motion::Spring { since, .. }) if (since - 55.57).abs() < 0.01));
+        assert!(at > 9400.0);
+        assert_eq!(coast(glide, 105.6, 0.0, 9400.0, false), (9400.0, None));
+        let (at, next) = coast(glide, 2000.0, 0.0, 9400.0, true);
+        assert_eq!((at, next), (9400.0, None));
+        // Within the limits it comes to rest where the curve ends.
+        let free = Motion::Glide {
+            from: 1000.0,
+            speed: -1.0,
+        };
+        assert_eq!(
+            coast(free, 700.0, 0.0, 9400.0, true),
+            (glide_at(1000.0, -1.0, 700.0), None)
+        );
+        assert!(coast(free, 300.0, 0.0, 9400.0, true).1.is_some());
+    }
+
+    /// Let go past an edge, a view moves on as AppKit's glide calculator
+    /// takes it from there (tabulated, 50 points past the bottom edge of a
+    /// view that ends at 9,400, or past the top): moving back in fast
+    /// enough to glide past the edge it glides in, on the same curve as a
+    /// flick; slower, at rest or moving out it springs back from where it
+    /// is at that speed.
+    #[test]
+    fn letting_go_past_an_edge_is_appkits() {
+        let follow = |m: Motion, appkit: &[(f64, f32)], edge: f32| {
+            for &(t, past) in appkit {
+                let (at, _) = coast(m, t, 0.0, 9400.0, true);
+                assert!((at - edge - past).abs() < 0.05, "{t}: {at}");
+            }
+        };
+        let fast_in = let_go(9450.0, 9400.0, -0.5);
+        assert!(matches!(fast_in, Motion::Glide { .. }), "{fast_in:?}");
+        follow(
+            fast_in,
+            &[
+                (20.0, 40.58),
+                (50.0, 28.51),
+                (100.0, 13.10),
+                (200.0, -4.40),
+                (500.0, -12.50),
+            ],
+            9400.0,
+        );
+        let slow_in = let_go(9450.0, 9400.0, -0.3);
+        assert!(matches!(slow_in, Motion::Spring { .. }), "{slow_in:?}");
+        follow(
+            slow_in,
+            &[
+                (20.0, 37.49),
+                (50.0, 24.27),
+                (100.0, 11.66),
+                (200.0, 2.58),
+                (300.0, 0.52),
+            ],
+            9400.0,
+        );
+        follow(
+            let_go(9450.0, 9400.0, 0.8),
+            &[
+                (20.0, 42.80),
+                (50.0, 33.40),
+                (100.0, 21.43),
+                (200.0, 8.18),
+                (300.0, 2.93),
+            ],
+            9400.0,
+        );
+        follow(
+            let_go(9450.0, 9400.0, 0.0),
+            &[
+                (20.0, 38.94),
+                (50.0, 26.76),
+                (100.0, 14.33),
+                (200.0, 4.10),
+                (300.0, 1.18),
+            ],
+            9400.0,
+        );
+        follow(
+            let_go(-50.0, 0.0, 0.5),
+            &[
+                (20.0, -40.58),
+                (50.0, -28.51),
+                (100.0, -13.10),
+                (200.0, 4.40),
+                (400.0, 12.40),
+            ],
+            0.0,
+        );
+        assert_eq!(let_go(200.0, 200.0, 3.0), Motion::Still(200.0));
     }
 }

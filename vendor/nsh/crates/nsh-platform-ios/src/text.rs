@@ -1,15 +1,19 @@
 //! CoreText text engine: typesets on the engine thread, draws on the main
 //! thread from finished `CTLine`s, so every text is laid out once.
 
-use std::{cell::RefCell, ffi::c_void, ptr::NonNull, sync::Arc};
+use std::{cell::RefCell, ffi::c_void, ops::Range, ptr::NonNull, sync::Arc};
 
 use nsh_core::{
     Affinity, AttributedText, Color, EllipsizeMode, FamilyName, FontFamily, Point, Points,
     ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextPosition,
 };
-use nsh_platform_apple::core_text::{
-    background_key, decoration_key, ellipsis_key, italic, italic_face, paragraph_is_rtl,
-    slant_fallbacks, strikethrough_key, truncated_line_x, underline_key,
+use nsh_platform_apple::{
+    core_text::{
+        background_key, decoration_key, ellipsis_key, italic, italic_face, line_ends_paragraph,
+        paragraph_is_rtl, reaches_past, slant_fallbacks, starts_rtl, strikethrough_key,
+        truncated_line_growth, truncated_line_x, underline_key, with_weights,
+    },
+    generations::Generations,
 };
 use objc2::rc::Retained;
 use objc2_core_foundation::{
@@ -25,47 +29,50 @@ use objc2_core_text::{
     kCTFontCascadeListAttribute, kCTFontFamilyNameAttribute, kCTFontFeatureSettingsAttribute,
     kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue, kCTFontTraitsAttribute,
     kCTFontWeightTrait, kCTForegroundColorAttributeName, kCTKernAttributeName,
-    kCTParagraphStyleAttributeName, kCTRunDelegateAttributeName, kCTRunDelegateCurrentVersion,
-    kCTUnderlineColorAttributeName, kCTUnderlineStyleAttributeName,
+    kCTLanguageAttributeName, kCTParagraphStyleAttributeName, kCTRunDelegateAttributeName,
+    kCTRunDelegateCurrentVersion, kCTUnderlineColorAttributeName, kCTUnderlineStyleAttributeName,
 };
 use objc2_ui_kit::{
     UIFont, UIFontWeight, UIFontWeightBlack, UIFontWeightBold, UIFontWeightHeavy,
     UIFontWeightLight, UIFontWeightMedium, UIFontWeightRegular, UIFontWeightSemibold,
     UIFontWeightThin, UIFontWeightUltraLight,
 };
-use rustc_hash::FxHashMap;
 
 /// Identifies a font: size bits, weight, family, italic, OpenType features.
-type FontKey = (u32, u16, Option<FontFamily>, bool, u8);
+type FontKey = (
+    u32,
+    u16,
+    Option<FontFamily>,
+    bool,
+    u8,
+    nsh_core::FontFeatureSettings,
+);
 
-/// Caches fonts. Bounded: an app animating `fontSize` would otherwise grow
-/// it without limit.
+/// Caches fonts, two generations of 64 ([`Generations`]): an app animating
+/// `fontSize` would otherwise grow it without limit, and clearing it when
+/// full would make the fonts every other text uses again.
 #[derive(Default)]
 struct FontCache {
-    fonts: RefCell<FxHashMap<FontKey, CFRetained<CTFont>>>,
+    fonts: RefCell<Generations<FontKey, CFRetained<CTFont>, 64>>,
 }
 
 impl FontCache {
-    const MAX: usize = 64;
-
-    fn get(&self, style: &ResolvedTextStyle) -> CFRetained<CTFont> {
-        let key = (
+    /// The key of `style`'s font.
+    fn key(style: &ResolvedTextStyle) -> FontKey {
+        (
             style.font_size.0.to_bits(),
             style.font_weight,
             style.font_family,
             style.italic,
             style.font_variant.0,
-        );
-        let mut fonts = self.fonts.borrow_mut();
-        if let Some(font) = fonts.get(&key) {
-            return font.clone();
-        }
-        if fonts.len() >= Self::MAX {
-            fonts.clear();
-        }
-        let font = make_font(style);
-        fonts.insert(key, font.clone());
-        font
+            style.font_feature_settings,
+        )
+    }
+
+    fn get(&self, style: &ResolvedTextStyle) -> CFRetained<CTFont> {
+        self.fonts
+            .borrow_mut()
+            .get_or_insert_with(Self::key(style), || make_font(style))
     }
 
     fn clear(&self) {
@@ -79,7 +86,7 @@ pub(crate) fn make_font(style: &ResolvedTextStyle) -> CFRetained<CTFont> {
         .font_family
         .and_then(|family| listed_fonts(&family.name(), size, style.font_weight))
         .unwrap_or_else(|| (system_font(size, style.font_weight), Vec::new()));
-    let (font, fallbacks) = if style.italic {
+    let (font, mut fallbacks) = if style.italic {
         // The listed families' italic faces. A family without one leans
         // ([`italic`]); as a fallback it stays upright here, where CoreText
         // would ignore the lean, and `slant_fallbacks` leans its runs.
@@ -91,7 +98,18 @@ pub(crate) fn make_font(style: &ResolvedTextStyle) -> CFRetained<CTFont> {
     } else {
         (font, fallbacks)
     };
-    with_cascade(with_features(font, style.font_variant), &fallbacks)
+    let font = with_weights(font, &mut fallbacks, style.font_weight);
+    // CoreText does not propagate the primary font's features to a custom
+    // cascade. Apply explicit settings to those fonts too.
+    let fallbacks = if style.font_feature_settings == Default::default() {
+        fallbacks
+    } else {
+        fallbacks
+            .into_iter()
+            .map(|font| with_features(font, style))
+            .collect()
+    };
+    with_cascade(with_features(font, style), &fallbacks)
 }
 
 /// The fonts of a `fontFamily` list ([`nsh_core::font_families`]): the
@@ -149,21 +167,24 @@ fn with_cascade(font: CFRetained<CTFont>, fallbacks: &[CFRetained<CTFont>]) -> C
     }
 }
 
-/// `font` with the OpenType features of `variant` (`fontVariant`).
-fn with_features(font: CFRetained<CTFont>, variant: nsh_core::FontVariant) -> CFRetained<CTFont> {
-    if variant.0 == 0 {
-        return font;
-    }
-    let one = CFNumber::new_i32(1);
-    let features: Vec<CFRetained<CFDictionary<CFString, CFType>>> = variant
-        .tags()
-        .map(|tag| {
-            let tag = CFString::from_str(tag);
+/// `font` with the effective OpenType feature settings.
+fn with_features(font: CFRetained<CTFont>, style: &ResolvedTextStyle) -> CFRetained<CTFont> {
+    let features: Vec<CFRetained<CFDictionary<CFString, CFType>>> = style
+        .font_feature_settings
+        .effective(style.font_variant)
+        .map(|(tag, value)| {
+            let tag = CFString::from_str(
+                std::str::from_utf8(&tag).expect("validated ASCII OpenType tag"),
+            );
+            let value = CFNumber::new_i64(i64::from(value));
             // SAFETY: immutable CoreText constants.
             let keys = unsafe { [kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue] };
-            CFDictionary::from_slices(&keys, &[tag.as_ref(), one.as_ref()])
+            CFDictionary::from_slices(&keys, &[tag.as_ref(), value.as_ref()])
         })
         .collect();
+    if features.is_empty() {
+        return font;
+    }
     let features = CFArray::from_retained_objects(&features);
     // SAFETY: an immutable CoreText constant.
     let key = unsafe { kCTFontFeatureSettingsAttribute };
@@ -300,6 +321,10 @@ fn line_font(line: &CTLine) -> Option<CFRetained<CTFont>> {
 /// Typesetting state of one text content.
 pub struct Prepared {
     framesetter: CFRetained<CTFramesetter>,
+    /// The frame the last measure typeset, which laying the text out in a
+    /// box it holds takes instead of typesetting it again. The engine
+    /// measures and lays a text out on its own thread, one after the other.
+    typesetting: RefCell<Option<Measured>>,
     string: CFRetained<CFMutableAttributedString>,
     /// String length in UTF-16 units.
     length: CFIndex,
@@ -309,11 +334,51 @@ pub struct Prepared {
     rtl: bool,
     writing_direction: Option<bool>,
     text: Arc<str>,
+    /// How far the root strut's baseline is below its line's top with a
+    /// fixed `lineHeight` (`None`: no fixed line height).
+    strut_up: Option<CGFloat>,
+    /// The root strut font's size.
+    strut_size: CGFloat,
     /// Attachments: placeholder offset (UTF-16) and how far its top is
     /// above the baseline (`TextAttachment::ascent`).
     attachments: Vec<(CFIndex, CGFloat)>,
     /// The hard line breaks: UTF-16 offset and length (2 for CRLF), in order.
     breaks: Vec<(CFIndex, CFIndex)>,
+    /// `textIndent` of each paragraph's first line (0: none).
+    indent: CGFloat,
+    /// Every line starts at the left edge whatever the box's width: left
+    /// aligned, left to right, with no right-to-left character to start a
+    /// right-to-left paragraph.
+    flush_left: bool,
+}
+
+/// How far down a measuring frame reaches: taller than any text (a text
+/// that does not fit is measured by CoreText instead).
+const MEASURE_HEIGHT: CGFloat = 1.0e6;
+
+/// The widest box a measuring frame is typeset in: CoreText suggests
+/// sizes within one this wide.
+const MEASURE_WIDTH: CGFloat = 1.0e7;
+
+/// The frame a measure typeset, all of the text in a box `width` wide and
+/// [`MEASURE_HEIGHT`] tall, and the size it measured.
+struct Measured {
+    frame: CFRetained<CTFrame>,
+    width: CGFloat,
+    size: CGSize,
+}
+
+impl Measured {
+    /// Whether laying the text out `width` wide and `height` tall breaks
+    /// and places its lines as this frame did: as wide (or, for lines
+    /// that all start at the left edge, at least as wide as its widest
+    /// line and no wider than it was measured: the same lines), and tall
+    /// enough for all of them.
+    fn fits(&self, width: CGFloat, height: CGFloat, flush_left: bool) -> bool {
+        let same_lines =
+            width == self.width || (flush_left && self.size.width <= width && width <= self.width);
+        same_lines && height >= self.size.height
+    }
 }
 
 /// A finished line and its origin (CoreText's y-up space, from the bottom of
@@ -321,6 +386,9 @@ pub struct Prepared {
 pub(crate) struct LaidLine {
     pub(crate) line: CFRetained<CTLine>,
     pub(crate) origin: CGPoint,
+    /// The ascent the root strut reserves when the line was moved down to
+    /// its baseline (`None`: CoreText's own metrics).
+    strut_ascent: Option<CGFloat>,
     /// Its characters in the text (before any ellipsis).
     pub(crate) range: CFRange,
     /// Where its caret positions end: `range`'s end, before a hard break
@@ -501,6 +569,11 @@ impl CoreTextLayout {
                     l.line
                         .typographic_bounds(&mut ascent, &mut descent, &mut leading)
                 } as CGFloat;
+                if let Some(strut) = l.strut_ascent {
+                    let total = ascent + descent + leading;
+                    ascent = strut;
+                    descent = (total - leading - strut).max(0.0);
+                }
                 let start = usize::try_from(l.range.location).unwrap_or(0);
                 let end = if l.truncated {
                     usize::try_from(l.caret_end).unwrap_or(start)
@@ -668,7 +741,7 @@ impl CoreTextEngine {
             .map_or_else(Default::default, |s| s.style);
         let f = self.fonts.get(&style);
         // SAFETY: a valid font.
-        let (ascent, descent, leading, x) =
+        let (ascent, descent, _leading, x) =
             unsafe { (f.ascent(), f.descent(), f.leading(), f.x_height()) };
         let align = alignments.get(a.index);
         let font = if align == nsh_core::VerticalAlign::Baseline {
@@ -694,8 +767,17 @@ impl CoreTextEngine {
         if line_height <= 0.0 {
             return (top, up, down);
         }
-        let half = (line_height - (ascent + descent + leading)) / 2.0;
-        let (strut_up, strut_down) = (ascent + half, descent + half);
+        let strut_font = self.fonts.get(&text.paragraph_strut_or_first());
+        // SAFETY: a valid font.
+        let (strut_ascent, strut_descent, strut_leading) = unsafe {
+            (
+                strut_font.ascent(),
+                strut_font.descent(),
+                strut_font.leading(),
+            )
+        };
+        let half = (line_height - (strut_ascent + strut_descent + strut_leading)) / 2.0;
+        let (strut_up, strut_down) = (strut_ascent + half, strut_descent + half);
         if align == nsh_core::VerticalAlign::Middle {
             let grow = (up - strut_up).max(down - strut_down).max(0.0);
             (top, strut_up + grow, strut_down + grow)
@@ -760,6 +842,7 @@ impl CoreTextEngine {
         &self,
         text: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
+        indent: Option<Points>,
     ) -> CFRetained<CFMutableAttributedString> {
         let string =
             CFMutableAttributedString::new(None, 0).expect("CFAttributedStringCreateMutable");
@@ -786,7 +869,8 @@ impl CoreTextEngine {
             // because span offsets are UTF-16 units, like CFString.
             unsafe { CFMutableAttributedString::set_attribute(s, range, Some(key), Some(value)) }
         };
-        let paragraph = paragraph_style(text, self.tallest_attachment_line(text, alignments));
+        let paragraph =
+            paragraph_style(text, indent, self.tallest_attachment_line(text, alignments));
         // SAFETY: immutable CoreText constants (here and below).
         set(
             CFRange {
@@ -796,6 +880,29 @@ impl CoreTextEngine {
             unsafe { kCTParagraphStyleAttributeName },
             paragraph.as_ref(),
         );
+        // Only where the language changes the glyphs or line breaking:
+        // CoreText opens a line break iterator per line in tagged text
+        // (`nsh_platform_apple::core_text::language_ranges`).
+        if let Some(locale) = text.locale {
+            let language = CFString::from_str(locale.as_str());
+            for range in
+                nsh_platform_apple::core_text::language_ranges(&text.text, locale.language())
+            {
+                let end = (range.end as CFIndex).min(length);
+                let location = range.start as CFIndex;
+                if location >= end {
+                    break;
+                }
+                set(
+                    CFRange {
+                        location,
+                        length: end - location,
+                    },
+                    unsafe { kCTLanguageAttributeName },
+                    language.as_ref(),
+                );
+            }
+        }
         for span in &text.spans {
             let range = CFRange {
                 location: span.start as CFIndex,
@@ -812,7 +919,12 @@ impl CoreTextEngine {
                 unsafe { kCTForegroundColorAttributeName },
                 cg_color(style.color).as_ref(),
             );
-            if style.letter_spacing != Points::ZERO {
+            // A zero kern attribute disables CoreText's automatic kerning;
+            // omitting it preserves the font's default. Nonzero spacing
+            // retains the existing letterSpacing behavior.
+            if style.letter_spacing != Points::ZERO
+                || style.font_feature_settings.get(*b"kern") == Some(0)
+            {
                 let kern = CFNumber::new_cgfloat(style.letter_spacing.0 as CGFloat);
                 set(range, unsafe { kCTKernAttributeName }, kern.as_ref());
             }
@@ -1032,14 +1144,18 @@ fn attachment_points(
     points
 }
 
-/// The text's fixed `lineHeight` (its first span's; 0: none).
+/// The text's fixed `lineHeight`: its root paragraph strut's (0: none).
 fn line_height(text: &AttributedText) -> CGFloat {
-    text.spans.first().map_or(0.0, |s| s.style.line_height.0) as CGFloat
+    text.paragraph_strut_or_first().line_height.0 as CGFloat
 }
 
 /// `tallest`: the height a line holding an attachment needs (see
 /// `CoreTextEngine::tallest_attachment_line`); lines may grow up to it.
-fn paragraph_style(text: &AttributedText, tallest: CGFloat) -> CFRetained<CTParagraphStyle> {
+fn paragraph_style(
+    text: &AttributedText,
+    indent: Option<Points>,
+    tallest: CGFloat,
+) -> CFRetained<CTParagraphStyle> {
     let alignment = match text.align {
         // React Native: the right side in right-to-left layouts.
         TextAlign::Auto if text.rtl => CTTextAlignment::Right,
@@ -1073,6 +1189,18 @@ fn paragraph_style(text: &AttributedText, tallest: CGFloat) -> CFRetained<CTPara
             size_of::<CTWritingDirection>(),
         ),
     ];
+    // The first line of each paragraph starts `indent` in from the leading
+    // edge (CSS's `text-indent`; `TextOptions` has dropped a value that is
+    // not positive). CoreText starts a paragraph at each line break of the
+    // text, so one setting covers the block.
+    let indent = indent.map_or(0.0, |indent| indent.0 as CGFloat);
+    if indent != 0.0 {
+        settings.push(setting(
+            CTParagraphStyleSpecifier::FirstLineHeadIndent,
+            (&raw const indent).cast(),
+            size_of::<CGFloat>(),
+        ));
+    }
     let max_line_height = line_height.max(tallest);
     if line_height > 0.0 {
         settings.push(setting(
@@ -1091,6 +1219,62 @@ fn paragraph_style(text: &AttributedText, tallest: CGFloat) -> CFRetained<CTPara
 }
 
 impl Prepared {
+    /// Typesets the text in a box `width` wide and [`MEASURE_HEIGHT`] tall,
+    /// and the size `CTFramesetterSuggestFrameSizeWithConstraints` gives
+    /// it, read from that frame's lines: its widest line without trailing
+    /// white space (a paragraph's first line with its indent), and down to
+    /// the last line's descent, rounded up to a whole point. `None` when
+    /// the box does not hold all of the text.
+    fn frame_size(&self, width: CGFloat) -> Option<(CFRetained<CTFrame>, CGSize)> {
+        // CoreText suggests sizes in a box at most 1e7 wide: a line ending
+        // in U+2028 measures as wide as that box.
+        let rect = CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(width.min(MEASURE_WIDTH), MEASURE_HEIGHT),
+        );
+        // SAFETY: a valid rectangle path and whole-string range; the
+        // frame's own line array (of CTLines) and origins.
+        unsafe {
+            let path = CGPath::with_rect(rect, std::ptr::null());
+            let frame = self.framesetter.frame(WHOLE, &path, None);
+            if self.length > 0 && frame.visible_string_range().length < self.length {
+                return None;
+            }
+            let lines = frame.lines();
+            let count = lines.count();
+            if count == 0 {
+                return Some((frame, CGSize::new(0.0, 0.0)));
+            }
+            let last = count - 1;
+            let mut widest: CGFloat = 0.0;
+            let mut starts_paragraph = true;
+            for i in 0..count {
+                let line = &*lines.value_at_index(i).cast::<CTLine>();
+                let width = line.typographic_bounds(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) - line.trailing_whitespace_width();
+                let indent = if starts_paragraph { self.indent } else { 0.0 };
+                widest = widest.max(width + indent);
+                starts_paragraph = line_ends_paragraph(&self.string, line.string_range());
+            }
+            let line = &*lines.value_at_index(last).cast::<CTLine>();
+            let mut descent = 0.0;
+            line.typographic_bounds(std::ptr::null_mut(), &mut descent, std::ptr::null_mut());
+            let mut origin = CGPoint::new(0.0, 0.0);
+            frame.line_origins(
+                CFRange {
+                    location: last,
+                    length: 1,
+                },
+                NonNull::from(&mut origin),
+            );
+            let height = (MEASURE_HEIGHT - origin.y + descent).ceil();
+            Some((frame, CGSize::new(widest, height)))
+        }
+    }
+
     fn typesetter(&self) -> CFRetained<CTTypesetter> {
         // SAFETY: a valid framesetter.
         unsafe { self.framesetter.typesetter() }
@@ -1098,8 +1282,13 @@ impl Prepared {
 
     /// Length (UTF-16 units) of the first `lines` lines at `width`.
     fn lines_length(&self, lines: u32, width: f64) -> CFIndex {
+        self.last_line(lines, width).end
+    }
+
+    /// The characters of the last of the first `lines` lines at `width`.
+    fn last_line(&self, lines: u32, width: f64) -> Range<CFIndex> {
         let typesetter = self.typesetter();
-        let mut end = 0;
+        let (mut start, mut end) = (0, 0);
         for _ in 0..lines {
             if end >= self.length {
                 break;
@@ -1109,9 +1298,43 @@ impl Prepared {
             if count <= 0 {
                 break;
             }
+            start = end;
             end += count;
         }
-        end
+        start..end
+    }
+
+    /// How much taller (above and below its baseline) the last line gets
+    /// when the text left over after `line` is truncated `width` wide
+    /// ([`truncated_line_growth`]). A clipped line holds the rest of the
+    /// text past the box's edge, not shown, and keeps its line's height.
+    fn truncation_growth(&self, line: Range<CFIndex>, width: f64) -> (CGFloat, CGFloat) {
+        if self.ellipsize == EllipsizeMode::Clip || line.end >= self.length || line.is_empty() {
+            return (0.0, 0.0);
+        }
+        // SAFETY: ranges within the string; the lines typeset from it.
+        unsafe {
+            let typesetter = self.typesetter();
+            let set = typesetter.line(CFRange {
+                location: line.start,
+                length: line.end - line.start,
+            });
+            // The truncated line keeps characters of the rest of the text
+            // and an ellipsis in the font of one of them: no taller than
+            // the rest set on one line. Most texts end in the fonts of
+            // their last line, and skip truncating.
+            let rest = typesetter.line(CFRange {
+                location: line.start,
+                length: self.length - line.start,
+            });
+            if !reaches_past(&rest, &set) {
+                return (0.0, 0.0);
+            }
+            let Some(shown) = self.truncate(line.start, width) else {
+                return (0.0, 0.0);
+            };
+            truncated_line_growth(&self.string, &set, &shown)
+        }
     }
 
     /// `line` (starting at `start`) cut to `width` with an ellipsis, as
@@ -1181,11 +1404,94 @@ impl Prepared {
     }
 }
 
+/// Whether `line` has a run whose own box already reaches past the root
+/// strut: an attachment delegate, or a larger font the fixed line height
+/// holds as it always has.
+fn reaches_past_strut(line: &CTLine, strut_size: CGFloat) -> bool {
+    // SAFETY: the line's own runs and their attribute dictionaries.
+    unsafe {
+        let runs = line.glyph_runs();
+        for i in 0..runs.count() {
+            let run = &*runs.value_at_index(i).cast::<objc2_core_text::CTRun>();
+            let key: *const CFString = kCTRunDelegateAttributeName;
+            if run.attributes().contains_ptr_key(key.cast()) {
+                return true;
+            }
+            let attributes = run.attributes();
+            let attributes: &objc2_core_foundation::CFDictionary<CFString, CFType> =
+                attributes.cast_unchecked();
+            if let Some(font) = attributes
+                .get(kCTFontAttributeName)
+                .and_then(|f| f.downcast::<CTFont>().ok())
+                && font.size() > strut_size + 0.01
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The prepared text with an optional first-line indent.
+fn prepare_options(
+    engine: &CoreTextEngine,
+    text: &AttributedText,
+    alignments: &nsh_core::AttachmentAlignments,
+    indent: Option<Points>,
+) -> Prepared {
+    let string = engine.attributed_string(text, alignments, indent);
+    let attributed: &CFAttributedString = &string;
+    // SAFETY: a valid attributed string.
+    let framesetter = unsafe { CTFramesetter::with_attributed_string(attributed) };
+    Prepared {
+        framesetter,
+        typesetting: RefCell::default(),
+        length: text.text.encode_utf16().count() as CFIndex,
+        string,
+        max_lines: text.max_lines,
+        ellipsize: text.ellipsize,
+        align: text.align,
+        rtl: text.rtl,
+        writing_direction: text.writing_direction,
+        text: Arc::from(text.text.as_str()),
+        strut_size: text.paragraph_strut_or_first().font_size.0 as CGFloat,
+        strut_up: if line_height(text) > 0.0 {
+            let style = text.paragraph_strut_or_first();
+            let font = engine.fonts.get(&style);
+            // SAFETY: a valid font.
+            let (ascent, descent, leading) =
+                unsafe { (font.ascent(), font.descent(), font.leading()) };
+            // CoreText reports fixed-height line ascents in whole
+            // points; quantize the strut the same way so a line of only
+            // smaller spans lands exactly on a root-font line's baseline.
+            Some((ascent + (line_height(text) - (ascent + descent + leading)) / 2.0).round())
+        } else {
+            None
+        },
+        attachments: text
+            .attachments
+            .iter()
+            .map(|a| {
+                (
+                    a.index as CFIndex,
+                    engine.attachment_metrics(text, a, alignments).0,
+                )
+            })
+            .collect(),
+        breaks: hard_breaks(&text.text),
+        indent: indent.map_or(0.0, |indent| indent.0 as CGFloat),
+        flush_left: matches!(text.align, TextAlign::Auto | TextAlign::Left)
+            && !text.rtl
+            && text.writing_direction != Some(true)
+            && !text.text.chars().any(starts_rtl),
+    }
+}
+
 impl TextEngine for CoreTextEngine {
     type Prepared = Prepared;
 
     fn prepare(&self, text: &AttributedText) -> Prepared {
-        self.prepare_aligned(text, &nsh_core::AttachmentAlignments::default())
+        prepare_options(self, text, &nsh_core::AttachmentAlignments::default(), None)
     }
 
     fn prepare_aligned(
@@ -1193,55 +1499,61 @@ impl TextEngine for CoreTextEngine {
         text: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
     ) -> Prepared {
-        let string = self.attributed_string(text, alignments);
-        let attributed: &CFAttributedString = &string;
-        // SAFETY: a valid attributed string.
-        let framesetter = unsafe { CTFramesetter::with_attributed_string(attributed) };
-        Prepared {
-            framesetter,
-            length: text.text.encode_utf16().count() as CFIndex,
-            string,
-            max_lines: text.max_lines,
-            ellipsize: text.ellipsize,
-            align: text.align,
-            rtl: text.rtl,
-            writing_direction: text.writing_direction,
-            text: Arc::from(text.text.as_str()),
-            attachments: text
-                .attachments
-                .iter()
-                .map(|a| {
-                    (
-                        a.index as CFIndex,
-                        self.attachment_metrics(text, a, alignments).0,
-                    )
-                })
-                .collect(),
-            breaks: hard_breaks(&text.text),
-        }
+        prepare_options(self, text, alignments, None)
+    }
+
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+        options: &nsh_core::TextOptions,
+    ) -> Prepared {
+        prepare_options(self, text, alignments, options.indent)
     }
 
     fn measure(&self, prepared: &Prepared, max_width: Option<Points>) -> Size<Points> {
         let width = max_width.map_or(CGFloat::MAX, |w| w.0 as CGFloat);
-        let range = if prepared.max_lines > 0 {
-            CFRange {
-                location: 0,
-                length: prepared.lines_length(prepared.max_lines, width),
+        let last = (prepared.max_lines > 0).then(|| prepared.last_line(prepared.max_lines, width));
+        // Lines cut by `numberOfLines` are measured by CoreText alone (a
+        // frame of them sets its last line apart from the rest), and laying
+        // them out typesets all of the text again.
+        let cut = last.as_ref().filter(|last| last.end < prepared.length);
+        let range = cut.map_or(WHOLE, |last| CFRange {
+            location: 0,
+            length: last.end,
+        });
+        let measured = cut.is_none().then(|| prepared.frame_size(width)).flatten();
+        let size = match measured {
+            Some((frame, size)) => {
+                // The width the frame was typeset at (`frame_size` caps it).
+                *prepared.typesetting.borrow_mut() = Some(Measured {
+                    frame,
+                    width: width.min(MEASURE_WIDTH),
+                    size,
+                });
+                size
             }
-        } else {
-            WHOLE
+            None => {
+                *prepared.typesetting.borrow_mut() = None;
+                // SAFETY: a range within the string, no frame attributes,
+                // no fit range out-param.
+                unsafe {
+                    prepared.framesetter.suggest_frame_size_with_constraints(
+                        range,
+                        None,
+                        CGSize::new(width, CGFloat::MAX),
+                        std::ptr::null_mut(),
+                    )
+                }
+            }
         };
-        // SAFETY: a range within the string, no frame attributes, no fit
-        // range out-param.
-        let size = unsafe {
-            prepared.framesetter.suggest_frame_size_with_constraints(
-                range,
-                None,
-                CGSize::new(width, CGFloat::MAX),
-                std::ptr::null_mut(),
-            )
-        };
-        Size::new(Points(size.width as f32), Points(size.height as f32))
+        let size = Size::new(Points(size.width as f32), Points(size.height as f32));
+        // The last line as the box this returns lays it out: truncated as
+        // wide as the box.
+        let (up, down) = last.map_or((0.0, 0.0), |last| {
+            prepared.truncation_growth(last, size.width.0 as CGFloat)
+        });
+        Size::new(size.width, Points(size.height.0 + (up + down) as f32))
     }
 
     fn first_baseline(&self, prepared: &Prepared, width: Points) -> Option<Points> {
@@ -1256,19 +1568,43 @@ impl TextEngine for CoreTextEngine {
 
     fn layout(&self, prepared: &Prepared, size: Size<Points>) -> TextLayout {
         let (width, height) = (size.width.0 as CGFloat, size.height.0 as CGFloat);
-        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, height));
-        // SAFETY: a valid rectangle path and whole-string range.
-        let mut frame: CFRetained<CTFrame> = unsafe {
-            let path = CGPath::with_rect(rect, std::ptr::null());
-            prepared.framesetter.frame(WHOLE, &path, None)
+        // The frame the text measured this box with: its lines are the same,
+        // a constant way further from the bottom of its taller box.
+        let measured = {
+            let mut typesetting = prepared.typesetting.borrow_mut();
+            let measured = typesetting
+                .as_ref()
+                .filter(|m| m.fits(width, height, prepared.flush_left))
+                .map(|m| m.frame.clone());
+            // A frame this box cannot take is not kept: a text laid out
+            // holds its own lines (the taken frame's, shared with it).
+            if measured.is_none() {
+                *typesetting = None;
+            }
+            measured
         };
-        let mut frame_height = height;
+        let reused = measured.is_some();
+        let mut frame_height = if reused { MEASURE_HEIGHT } else { height };
+        let mut frame: CFRetained<CTFrame> = measured.unwrap_or_else(|| {
+            let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, height));
+            // SAFETY: a valid rectangle path and whole-string range.
+            unsafe {
+                let path = CGPath::with_rect(rect, std::ptr::null());
+                prepared.framesetter.frame(WHOLE, &path, None)
+            }
+        });
         // CoreText drops the first line when its scaled metrics exceed an
         // explicit box height. Keep that line at its normal top position;
-        // the view's bounds still control drawing and clipping.
+        // the view's bounds still control drawing and clipping. A measured
+        // frame is as tall as any text: it dropped nothing.
         // SAFETY: valid framesetter, frame and a range within the string.
         unsafe {
-            if width > 0.0 && height > 0.0 && prepared.length > 0 && frame.lines().count() == 0 {
+            if !reused
+                && width > 0.0
+                && height > 0.0
+                && prepared.length > 0
+                && frame.lines().count() == 0
+            {
                 let range = CFRange {
                     location: 0,
                     length: prepared.lines_length(1, width),
@@ -1314,6 +1650,7 @@ impl TextEngine for CoreTextEngine {
                     LaidLine {
                         line,
                         origin: origins[i as usize],
+                        strut_ascent: None,
                         range,
                         caret_end,
                         truncated: false,
@@ -1347,9 +1684,37 @@ impl TextEngine for CoreTextEngine {
                         width,
                     )
                 };
+                // As `measure` grew the box for it: below the line above.
+                if prepared.ellipsize != EllipsizeMode::Clip {
+                    // SAFETY: lines typeset from the prepared string.
+                    let (up, _) =
+                        unsafe { truncated_line_growth(&prepared.string, &last.line, &truncated) };
+                    last.origin.y -= up;
+                }
                 last.line = truncated;
                 last.caret_end = prepared.length;
                 last.truncated = true;
+            }
+        }
+        // A line made only of smaller inline spans still contains the root
+        // strut. CoreText centers the line's own extent in the fixed height,
+        // so move such a line down to the strut's baseline; a taller span or
+        // attachment already reaches at least that far and is left as laid out.
+        if let Some(strut_up) = prepared.strut_up {
+            for line in &mut lines {
+                let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
+                // SAFETY: a valid line and out pointers.
+                unsafe {
+                    line.line
+                        .typographic_bounds(&mut ascent, &mut descent, &mut leading)
+                };
+                if ascent < strut_up
+                    && !line.truncated
+                    && !reaches_past_strut(&line.line, prepared.strut_size)
+                {
+                    line.origin.y -= strut_up - ascent;
+                    line.strut_ascent = Some(strut_up);
+                }
             }
         }
         let attachments = if prepared.attachments.is_empty() {
@@ -1390,6 +1755,11 @@ impl TextEngine for CoreTextEngine {
                     l.line
                         .typographic_bounds(&mut ascent, &mut descent, &mut leading)
                 };
+                if let Some(strut) = l.strut_ascent {
+                    let total = ascent + descent + leading;
+                    ascent = strut;
+                    descent = (total - leading - strut).max(0.0);
+                }
                 let (cap, x_height) =
                     line_font(&l.line).map_or((ascent * 0.7, ascent * 0.5), |f| {
                         // SAFETY: a valid font.
@@ -1632,6 +2002,88 @@ pub(crate) fn draw_backgrounds(
 #[cfg(test)]
 mod hit_regressions {
     use super::*;
+
+    #[test]
+    fn font_features_change_measured_width_and_cache_key() {
+        let engine = CoreTextEngine::default();
+        engine
+            .register_font(include_bytes!(
+                "../../../examples/gallery/fonts/Pacifico-Regular.ttf"
+            ))
+            .unwrap();
+        let width = |features| {
+            let mut text = AttributedText::default();
+            text.push(
+                "1111",
+                ResolvedTextStyle {
+                    font_family: Some(FontFamily::new("Pacifico")),
+                    font_size: Points(40.0),
+                    font_feature_settings: nsh_core::FontFeatureSettings::parse(features).unwrap(),
+                    ..Default::default()
+                },
+            );
+            engine.measure(&engine.prepare(&text), None).width
+        };
+        let normal = width("normal");
+        assert!(width("'sups' 1") > normal);
+        assert_eq!(width("'sups' 0"), normal);
+        assert_eq!(width("normal"), normal);
+    }
+
+    #[test]
+    fn full_width_feature_changes_measurement_and_resets() {
+        let engine = CoreTextEngine::default();
+        let width = |settings| {
+            let mut text = AttributedText::default();
+            text.push(
+                "Hello",
+                ResolvedTextStyle {
+                    font_family: Some(FontFamily::new("Hiragino Sans")),
+                    font_size: Points(48.0),
+                    font_feature_settings: nsh_core::FontFeatureSettings::parse(settings).unwrap(),
+                    ..Default::default()
+                },
+            );
+            engine.measure(&engine.prepare(&text), None).width.0
+        };
+        let normal = width("normal");
+        let full = width("'fwid' 1");
+        assert!(full > normal + 0.1, "normal {normal}, full {full}");
+        assert_eq!(width("'fwid' 0"), normal);
+        assert_eq!(width("'fwid' 1"), full);
+        assert_eq!(width("normal"), normal);
+    }
+
+    #[test]
+    fn explicit_kerning_off_and_letter_spacing() {
+        let engine = CoreTextEngine::default();
+        let width = |settings, spacing| {
+            let mut text = AttributedText::default();
+            text.push(
+                "AV",
+                ResolvedTextStyle {
+                    font_family: Some(FontFamily::new("Times New Roman")),
+                    font_size: Points(48.0),
+                    font_feature_settings: nsh_core::FontFeatureSettings::parse(settings).unwrap(),
+                    letter_spacing: Points(spacing),
+                    ..Default::default()
+                },
+            );
+            engine.measure(&engine.prepare(&text), None).width.0
+        };
+        let normal = width("normal", 0.0);
+        let off = width("'kern' 0", 0.0);
+        assert!(off > normal + 0.1, "normal {normal}, off {off}");
+        assert_eq!(width("'kern' 1", 0.0), normal);
+        for spacing in [-3.0, 3.0] {
+            let spaced = width("normal", spacing);
+            assert_eq!(width("'kern' 0", spacing), spaced);
+            assert_eq!(width("'kern' 1", spacing), spaced);
+        }
+        assert_eq!(width("'kern' 0", 0.0), off);
+        assert_eq!(width("normal", 0.0), normal);
+    }
+
     fn layout(text: &str, ellipsize: Option<EllipsizeMode>) -> (CoreTextEngine, TextLayout) {
         let engine = CoreTextEngine::default();
         let mut text_value = AttributedText::default();
@@ -1806,5 +2258,514 @@ mod first_baseline {
         );
         let (large, _) = baseline(24.0);
         assert!(large > small * 1.5, "{small} {large}");
+    }
+}
+
+#[cfg(test)]
+mod truncated_tail {
+    use nsh_core::{AttachmentAlignments, TextLine, VerticalAlign};
+
+    use super::*;
+
+    /// What ends the text after the long, small run of words.
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        /// A word in the same font: the control.
+        Same,
+        /// A word in a font three times the size.
+        Big,
+        /// An attachment twice as tall as the line.
+        Tall,
+    }
+
+    const WORDS: &str = "alpha beta gamma delta epsilon zeta eta theta iota kappa ";
+
+    fn text(
+        end: End,
+        mode: EllipsizeMode,
+        max_lines: u32,
+        line_height: f32,
+    ) -> (AttributedText, AttachmentAlignments) {
+        let style = ResolvedTextStyle {
+            font_size: Points(14.0),
+            line_height: Points(line_height),
+            ..Default::default()
+        };
+        let mut t = AttributedText {
+            max_lines,
+            ellipsize: mode,
+            ..Default::default()
+        };
+        let mut a = AttachmentAlignments::default();
+        t.push(WORDS, style);
+        t.push(WORDS, style);
+        match end {
+            End::Same => t.push("omega", style),
+            End::Big => t.push(
+                "OMEGA",
+                ResolvedTextStyle {
+                    font_size: Points(42.0),
+                    ..style
+                },
+            ),
+            End::Tall => {
+                t.push("omega ", style);
+                a.push(
+                    &mut t,
+                    Size::new(Points(20.0), Points(40.0)),
+                    VerticalAlign::Baseline,
+                    style,
+                );
+            }
+        }
+        (t, a)
+    }
+
+    struct Laid {
+        size: Size<Points>,
+        lines: Vec<TextLine>,
+        attachments: Vec<Option<Point<Points>>>,
+    }
+
+    impl Laid {
+        fn last(&self) -> &TextLine {
+            self.lines.last().expect("a line")
+        }
+
+        fn baseline(&self) -> f32 {
+            self.last().y.0 + self.last().ascender.0
+        }
+
+        /// The last line's glyph box sits below the line above it and
+        /// inside the box.
+        fn fits(&self) -> bool {
+            let last = self.last();
+            let (top, bottom) = (last.y.0, last.y.0 + last.ascender.0 + last.descender.0);
+            let above = self
+                .lines
+                .iter()
+                .rev()
+                .nth(1)
+                .map_or(0.0, |l| l.y.0 + l.ascender.0 + l.descender.0);
+            top >= above - 0.5 && bottom <= self.size.height.0 + 0.5
+        }
+    }
+
+    /// Lays the text out in `size`, or the box it measures 150 wide.
+    fn lay((t, a): (AttributedText, AttachmentAlignments), size: Option<Size<Points>>) -> Laid {
+        let engine = CoreTextEngine::default();
+        let prepared = engine.prepare_aligned(&t, &a);
+        let size = size.unwrap_or_else(|| {
+            let size = engine.measure(&prepared, Some(Points(150.0)));
+            // Measuring as wide as it measured keeps its truncation.
+            assert_eq!(engine.measure(&prepared, Some(size.width)), size);
+            size
+        });
+        let layout = engine.layout(&prepared, size);
+        Laid {
+            size,
+            lines: engine.lines(&layout),
+            attachments: engine.attachments(&layout),
+        }
+    }
+
+    /// `ellipsis-start` and `ellipsis-middle` keep the end of the text on
+    /// the last line: a larger font or a taller attachment there grows
+    /// the measured box, below the line above, as on a line not
+    /// truncated. A fixed `lineHeight` holds a larger font as on any line.
+    /// The ellipsis takes the font of the text's end, in every mode.
+    #[test]
+    fn a_kept_end_fits_in_the_measured_box() {
+        for line_height in [0.0, 20.0] {
+            for max_lines in [1, 2] {
+                let same = lay(
+                    text(End::Same, EllipsizeMode::Tail, max_lines, line_height),
+                    None,
+                );
+                if line_height > 0.0 {
+                    assert_eq!(same.size.height.0, line_height * max_lines as f32);
+                }
+                for mode in [
+                    EllipsizeMode::Head,
+                    EllipsizeMode::Middle,
+                    EllipsizeMode::Tail,
+                ] {
+                    for end in [End::Same, End::Big, End::Tall] {
+                        let what = format!(
+                            "{mode:?}, {max_lines} lines, {end:?}, lineHeight {line_height}"
+                        );
+                        let laid = lay(text(end, mode, max_lines, line_height), None);
+                        assert_eq!(laid.lines.len(), max_lines as usize, "{what}");
+                        let grows = match end {
+                            End::Same => false,
+                            End::Big => line_height == 0.0,
+                            End::Tall => mode != EllipsizeMode::Tail,
+                        };
+                        if !grows {
+                            assert_eq!(laid.size, same.size, "{what}");
+                            assert_eq!(laid.baseline(), same.baseline(), "{what}");
+                            continue;
+                        }
+                        assert!(
+                            laid.size.height.0 > same.size.height.0 + 20.0,
+                            "{what}: {:?}",
+                            laid.size
+                        );
+                        assert!(laid.fits(), "{what}: {:?} in {:?}", laid.lines, laid.size);
+                        if let End::Tall = end {
+                            let top = laid.attachments[0].expect("kept").y.0;
+                            let above = laid
+                                .lines
+                                .iter()
+                                .rev()
+                                .nth(1)
+                                .map_or(0.0, |l| l.y.0 + l.height.0);
+                            assert!(
+                                top >= above - 0.5 && top + 40.0 <= laid.size.height.0 + 0.5,
+                                "{what}: {top} in {:?}",
+                                laid.size
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A box too short for the text (`max_lines` 0) ellipsizes its last
+    /// fitting line; a taller end it keeps sits below the line above.
+    #[test]
+    fn a_kept_end_in_a_short_box_stays_below_the_line_above() {
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            for end in [End::Big, End::Tall] {
+                let laid = lay(
+                    text(end, mode, 0, 0.0),
+                    Some(Size::new(Points(150.0), Points(34.0))),
+                );
+                assert_eq!(laid.lines.len(), 2, "{mode:?} {end:?}");
+                let first = &laid.lines[0];
+                assert!(
+                    laid.last().y.0 >= first.y.0 + first.ascender.0 + first.descender.0 - 0.5,
+                    "{mode:?} {end:?}: {:?}",
+                    laid.lines
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cjk_locale_shaping {
+    use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext};
+
+    use super::*;
+
+    fn rasterize_line(tag: &str, sample: &str) -> Vec<u8> {
+        let engine = CoreTextEngine::default();
+        let mut text = AttributedText {
+            locale: nsh_core::platform::Locale::parse(tag),
+            ..Default::default()
+        };
+        let style = ResolvedTextStyle {
+            color: nsh_core::Color::rgba(255, 255, 255, 255),
+            ..Default::default()
+        };
+        text.push(sample, style);
+        let attr =
+            engine.attributed_string(&text, &nsh_core::AttachmentAlignments::default(), None);
+        // SAFETY: valid attributed string built by CoreTextEngine.
+        let line = unsafe { CTLine::with_attributed_string(attr.as_ref()) };
+        let width = 128usize;
+        let height = 32usize;
+        let mut pixels = vec![0u8; width * height];
+        let space = CGColorSpace::new_device_gray().expect("gray colorspace");
+        // SAFETY: `pixels` is valid for `width * height` 8-bit grayscale bytes.
+        let ctx = unsafe {
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                width,
+                height,
+                8,
+                width,
+                Some(&space),
+                0,
+            )
+        }
+        .expect("bitmap context");
+        CGContext::set_gray_fill_color(Some(&ctx), 1.0, 1.0);
+        CGContext::set_text_position(Some(&ctx), 4.0, 8.0);
+        // SAFETY: valid CTLine and CGContext.
+        unsafe { line.draw(&ctx) };
+        pixels
+    }
+
+    #[test]
+    fn cjk_locales_render_distinct_han_variant_glyph_bitmaps() {
+        let renders: Vec<(&str, Vec<u8>)> = ["zh-CN", "zh-TW", "zh-HK", "ja", "ko"]
+            .into_iter()
+            .map(|tag| {
+                let pixels = rasterize_line(tag, "直骨海刃");
+                assert!(
+                    pixels.iter().any(|&p| p > 0),
+                    "{tag} rendered an empty bitmap"
+                );
+                (tag, pixels)
+            })
+            .collect();
+        let by_tag = |target: &str| {
+            renders
+                .iter()
+                .find(|(t, _)| *t == target)
+                .map(|(_, p)| p.as_slice())
+                .unwrap()
+        };
+        assert_ne!(by_tag("zh-CN"), by_tag("zh-TW"));
+        assert_ne!(by_tag("zh-TW"), by_tag("zh-HK"));
+        assert_ne!(by_tag("zh-CN"), by_tag("ja"));
+        assert_ne!(by_tag("ja"), by_tag("ko"));
+    }
+}
+
+#[cfg(test)]
+mod frame_measure {
+    use std::time::Instant;
+
+    use nsh_core::{AttachmentAlignments, VerticalAlign};
+
+    use super::*;
+
+    /// The measure before it read the size from a frame: CoreText's own
+    /// suggestion.
+    fn suggested(p: &Prepared, max_width: Option<Points>) -> Size<Points> {
+        let width = max_width.map_or(CGFloat::MAX, |w| w.0 as CGFloat);
+        let last = (p.max_lines > 0).then(|| p.last_line(p.max_lines, width));
+        let range = last.as_ref().map_or(WHOLE, |last| CFRange {
+            location: 0,
+            length: last.end,
+        });
+        // SAFETY: a range within the string, no frame attributes.
+        let size = unsafe {
+            p.framesetter.suggest_frame_size_with_constraints(
+                range,
+                None,
+                CGSize::new(width, CGFloat::MAX),
+                std::ptr::null_mut(),
+            )
+        };
+        let (up, down) = last.map_or((0.0, 0.0), |last| {
+            p.truncation_growth(last, size.width as f32 as CGFloat)
+        });
+        Size::new(
+            Points(size.width as f32),
+            Points((size.height as f32) + (up + down) as f32),
+        )
+    }
+
+    /// What a layout shows: each line's characters, place and width, and
+    /// where the attachments go.
+    fn shown(layout: &TextLayout) -> Vec<String> {
+        let laid = layout
+            .downcast::<CoreTextLayout>()
+            .expect("a CoreText layout");
+        let mut out: Vec<String> = laid
+            .lines
+            .iter()
+            .map(|l| {
+                // SAFETY: a valid line and null out-params.
+                let width = unsafe {
+                    l.line.typographic_bounds(
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                format!(
+                    "{:?} {:?} {:?} {} {} {width}",
+                    l.range, l.origin, l.strut_ascent, l.caret_end, l.truncated
+                )
+            })
+            .collect();
+        out.push(format!("{} {:?}", laid.height, laid.attachments));
+        out
+    }
+
+    /// Measuring from a frame's lines gives CoreText's suggested size,
+    /// and laying the text out in a box that frame holds reuses it with
+    /// the same lines in the same places as typesetting it again.
+    #[test]
+    fn a_measuring_frame_sizes_and_lays_out_as_coretext() {
+        let engine = CoreTextEngine::default();
+        let texts = [
+            "",
+            "a",
+            "\n",
+            "The quick brown fox jumps over the lazy dog, and keeps running through the long grass.",
+            "first line\nsecond line that is rather longer\n\nafter a blank line\n",
+            "trailing spaces     ",
+            "第 12 条消息：开始处理 T-1012，很快完成。窗口尺寸变化时每一段文字都要按新的宽度重新折行。",
+            "مرحبا بالعالم هذا نص عربي طويل بما يكفي ليلتف على عدة أسطر",
+            "mixed English and עברית text 😀 with emoji 👍🏽 and https://example.com/a/very/long/path",
+            "short\u{2028}a much longer line after a line separator\u{2029}and a paragraph",
+        ];
+        let (mut cases, mut reused) = (0, 0);
+        for text in texts {
+            for (lh, multiple, spacing) in [(0.0, 0.0, 0.0), (20.0, 0.0, 0.0), (0.0, 1.5, 0.3)] {
+                for align in [
+                    TextAlign::Auto,
+                    TextAlign::Center,
+                    TextAlign::Right,
+                    TextAlign::Justify,
+                ] {
+                    for end in 0..3 {
+                        for (rtl, direction) in [(false, None), (true, Some(true))] {
+                            for indent in [None, Some(Points(13.5))] {
+                                for (max_lines, ellipsize) in [
+                                    (0, EllipsizeMode::Tail),
+                                    (2, EllipsizeMode::Tail),
+                                    (1, EllipsizeMode::Middle),
+                                ] {
+                                    let style = ResolvedTextStyle {
+                                        font_size: Points(14.0),
+                                        line_height: Points(lh),
+                                        line_height_multiple: multiple,
+                                        letter_spacing: Points(spacing),
+                                        ..Default::default()
+                                    };
+                                    let mut t = AttributedText {
+                                        align,
+                                        rtl,
+                                        writing_direction: direction,
+                                        max_lines,
+                                        ellipsize,
+                                        paragraph_strut: (lh == 20.0).then_some(style),
+                                        ..Default::default()
+                                    };
+                                    let mut a = AttachmentAlignments::default();
+                                    t.push(text, style);
+                                    if end == 1 {
+                                        t.push(
+                                            " BIG",
+                                            ResolvedTextStyle {
+                                                font_size: Points(30.0),
+                                                ..style
+                                            },
+                                        );
+                                        a.push(
+                                            &mut t,
+                                            Size::new(Points(20.0), Points(40.0)),
+                                            VerticalAlign::Middle,
+                                            style,
+                                        );
+                                    } else if end == 2 {
+                                        t.push(
+                                            " small",
+                                            ResolvedTextStyle {
+                                                font_size: Points(9.0),
+                                                ..style
+                                            },
+                                        );
+                                    }
+                                    let p = prepare_options(&engine, &t, &a, indent);
+                                    for width in
+                                        [None, Some(37.0), Some(80.5), Some(150.0), Some(333.0)]
+                                    {
+                                        let width = width.map(Points);
+                                        cases += 1;
+                                        let measured = engine.measure(&p, width);
+                                        assert_eq!(
+                                            measured,
+                                            suggested(&p, width),
+                                            "{text:?} {t:?} at {width:?}"
+                                        );
+                                        let full = width.unwrap_or(measured.width);
+                                        let boxes = [
+                                            measured,
+                                            Size::new(full, measured.height),
+                                            Size::new(
+                                                Points((measured.width.0 * 2.0).ceil() / 2.0),
+                                                measured.height + Points(0.3),
+                                            ),
+                                        ];
+                                        for size in boxes {
+                                            engine.measure(&p, width);
+                                            reused +=
+                                                p.typesetting.borrow().as_ref().is_some_and(|m| {
+                                                    m.fits(
+                                                        size.width.0 as CGFloat,
+                                                        size.height.0 as CGFloat,
+                                                        p.flush_left,
+                                                    )
+                                                })
+                                                    as usize;
+                                            let laid = shown(&engine.layout(&p, size));
+                                            *p.typesetting.borrow_mut() = None;
+                                            let fresh = shown(&engine.layout(&p, size));
+                                            assert_eq!(
+                                                laid, fresh,
+                                                "{text:?} {t:?} at {width:?} in {size:?}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Left-aligned text not cut by `numberOfLines` takes the measured
+        // frame.
+        assert!(reused * 5 > cases * 3, "{reused} of {} boxes", cases * 3);
+    }
+
+    /// Measuring and laying out a page of paragraphs as before (CoreText's
+    /// suggested size, then a frame typeset again at that size) and as now
+    /// (the measure's frame, laid out from again).
+    ///
+    /// `cargo test --release -p nsh-platform-ios --lib --target aarch64-apple-ios-macabi bench_measure_and_layout -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_measure_and_layout() {
+        let engine = CoreTextEngine::default();
+        let paragraph = "The quick brown fox jumps over the lazy dog, and keeps running \
+                         through the long grass. "
+            .repeat(6);
+        let prepared: Vec<Prepared> = (0..200)
+            .map(|i| {
+                let mut t = AttributedText::default();
+                t.push(
+                    &paragraph,
+                    ResolvedTextStyle {
+                        font_size: Points(14.0 + (i % 4) as f32),
+                        ..Default::default()
+                    },
+                );
+                engine.prepare(&t)
+            })
+            .collect();
+        let width = Some(Points(320.0));
+        let rounds = 20;
+        let start = Instant::now();
+        for _ in 0..rounds {
+            for p in &prepared {
+                let size = suggested(p, width);
+                *p.typesetting.borrow_mut() = None;
+                std::hint::black_box(engine.layout(p, size));
+            }
+        }
+        let before = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..rounds {
+            for p in &prepared {
+                let size = engine.measure(p, width);
+                std::hint::black_box(engine.layout(p, size));
+            }
+        }
+        let after = start.elapsed();
+        println!(
+            "measure and layout of {} paragraphs x {rounds}: suggested size and a new frame \
+             {before:?}; the measuring frame reused {after:?}",
+            prepared.len()
+        );
     }
 }

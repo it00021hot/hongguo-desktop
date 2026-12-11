@@ -15,7 +15,7 @@ use std::collections::HashSet;
 type Profile = Resource<CreatorProfile, bridge::Failure>;
 type Works = Resource<CreatorWorksPage, bridge::Failure>;
 
-pub(super) fn page(session: SessionHandle, nav: Navigation, user_id: String) -> Screen {
+pub(super) fn page(session: SessionHandle, nav: Navigation, user_id: String) -> NavPage {
     if user_id.is_empty() {
         return empty(nav);
     }
@@ -105,7 +105,7 @@ fn open_work(nav: Navigation, works: Works, id: &str) {
     }
 }
 
-fn screen(nav: Navigation, profile: Profile) -> Screen {
+fn screen(nav: Navigation, profile: Profile) -> NavPage {
     crate::shell::page(nav, move || {
         profile.with(|profile| {
             profile
@@ -116,7 +116,7 @@ fn screen(nav: Navigation, profile: Profile) -> Screen {
     })
 }
 
-fn empty(nav: Navigation) -> Screen {
+fn empty(nav: Navigation) -> NavPage {
     crate::shell::page(nav, move || tr("creator.title")).child(
         view().flex_1().items_center().justify_center().p_6().child(
             text(move || tr("detail.noSeries"))

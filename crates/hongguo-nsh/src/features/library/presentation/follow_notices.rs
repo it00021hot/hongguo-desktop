@@ -124,7 +124,7 @@ pub(crate) fn follow_notices(
             },
         ))
         .child(
-            virtual_list(
+            list(
                 move || state.items.with(Vec::len),
                 move |position| {
                     let item = computed(move || {

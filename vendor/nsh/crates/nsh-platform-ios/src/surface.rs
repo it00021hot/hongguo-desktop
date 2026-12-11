@@ -7,38 +7,43 @@ use std::{
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
-use nsh_core::{MountBatch, Points, Size};
+use nsh_core::{
+    Bounds, MountBatch, Points, Size,
+    platform::{ReservedRegion, ReservedRegionKind, ReservedRegions},
+};
 use nsh_engine::{
     App, ColorScheme, Edges, Engine, EngineConfig, Environment, Idiom, Lifecycle, MainThreadTask,
     MountSink, Policy,
 };
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
-    rc::{Retained, Weak},
-    runtime::ProtocolObject,
+    rc::{Allocated, Retained, Weak},
+    runtime::{AnyClass, AnyObject, ProtocolObject},
+    sel,
 };
 use objc2_core_foundation::{CGRect, CGSize};
 use objc2_foundation::{
-    NSCurrentLocaleDidChangeNotification, NSNotification, NSNotificationCenter, NSNumber, NSObject,
-    NSObjectProtocol, NSOperationQueue, NSSet, NSSystemTimeZoneDidChangeNotification, NSTimeZone,
-    NSValue,
+    NSArray, NSCurrentLocaleDidChangeNotification, NSNotification, NSNotificationCenter, NSNumber,
+    NSObject, NSObjectProtocol, NSOperationQueue, NSSet, NSSystemTimeZoneDidChangeNotification,
+    NSTimeZone, NSValue,
 };
 use objc2_ui_kit::{
     NSValueUIGeometryExtensions, UIApplication, UIApplicationDidBecomeActiveNotification,
-    UIApplicationDidEnterBackgroundNotification, UIApplicationState,
-    UIApplicationWillEnterForegroundNotification, UIApplicationWillResignActiveNotification,
-    UIDevice, UIFocusAnimationCoordinator, UIFocusUpdateContext, UIFont, UIFontTextStyleBody,
-    UIKeyboardAnimationCurveUserInfoKey, UIKeyboardAnimationDurationUserInfoKey,
-    UIKeyboardFrameEndUserInfoKey, UIKeyboardWillChangeFrameNotification,
-    UIKeyboardWillHideNotification, UIPress, UIPressesEvent, UIResponder, UISceneActivationState,
-    UISceneDidActivateNotification, UISceneDidEnterBackgroundNotification,
-    UISceneWillDeactivateNotification, UISceneWillEnterForegroundNotification, UITraitCollection,
-    UITraitEnvironment, UIUserInterfaceIdiom, UIUserInterfaceStyle, UIView, UIViewLayoutRegion,
+    UIApplicationDidEnterBackgroundNotification, UIApplicationDidReceiveMemoryWarningNotification,
+    UIApplicationState, UIApplicationWillEnterForegroundNotification,
+    UIApplicationWillResignActiveNotification, UIDevice, UIFocusAnimationCoordinator,
+    UIFocusUpdateContext, UIFont, UIFontTextStyleBody, UIKeyboardAnimationCurveUserInfoKey,
+    UIKeyboardAnimationDurationUserInfoKey, UIKeyboardFrameEndUserInfoKey,
+    UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification, UIPress, UIPressesEvent,
+    UIResponder, UISceneActivationState, UISceneDidActivateNotification,
+    UISceneDidEnterBackgroundNotification, UISceneWillDeactivateNotification,
+    UISceneWillEnterForegroundNotification, UITraitCollection, UITraitEnvironment,
+    UIUserInterfaceIdiom, UIUserInterfaceStyle, UIView, UIViewLayoutRegion,
     UIViewLayoutRegionAdaptivityAxis, UIWindowScene,
 };
 
 use crate::{
-    image::AssetBase,
+    image::{AssetBase, Trim},
     mount::{Mounter, SharedMounter},
     text::CoreTextEngine,
 };
@@ -53,10 +58,12 @@ type TestModel = Arc<std::sync::Mutex<Option<Arc<nsh_testing::agent::Model>>>>;
 
 /// Forwards mount batches and errors from the engine thread to the main
 /// thread.
+#[derive(Clone)]
 struct MainThreadSink {
     mounter: SharedMounter,
     on_error: SharedErrorHandler,
     on_hot_failed: SharedHandler,
+    standalone: bool,
     #[cfg(feature = "dev")]
     test_model: TestModel,
 }
@@ -76,6 +83,19 @@ impl MountSink for MainThreadSink {
         });
     }
 
+    fn resized(&self, size: Size<Points>) {
+        if self.standalone {
+            // A resize can settle without emitting any new frames.
+            let mounter = self.mounter.clone();
+            DispatchQueue::main().exec_async(move || {
+                let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
+                if let Some(mounter) = mounter.get(mtm).borrow_mut().as_mut() {
+                    mounter.resized(size);
+                }
+            });
+        }
+    }
+
     fn request_frame(&self) {
         let mounter = self.mounter.clone();
         DispatchQueue::main().exec_async(move || {
@@ -90,13 +110,7 @@ impl MountSink for MainThreadSink {
         let mounter = self.mounter.clone();
         // The main queue is serial: after the batches submitted before it.
         DispatchQueue::main().exec_async(move || {
-            let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
-            let root = mounter
-                .get(mtm)
-                .borrow()
-                .as_ref()
-                .and_then(|mounter| mounter.ui_view(nsh_core::ROOT_ID));
-            crate::presenting::run_for(root, || task.run());
+            crate::presenting::run_for(mounter, || task.run());
         });
     }
 
@@ -180,6 +194,18 @@ define_class!(
         fn layout_subviews(&self) {
             // SAFETY: calling the superclass implementation.
             let _: () = unsafe { msg_send![super(self), layoutSubviews] };
+            let shared = self
+                .ivars()
+                .running
+                .borrow()
+                .as_ref()
+                .map(|r| r.mounter.clone());
+            if let Some(shared) = shared
+                && let Ok(mut slot) = shared.get(self.mtm()).try_borrow_mut()
+                && let Some(mounter) = slot.as_mut()
+            {
+                mounter.root_shader_layout(self);
+            }
             let size = self.bounds().size;
             if size.width <= 0.0 || size.height <= 0.0 {
                 return;
@@ -188,8 +214,15 @@ define_class!(
                 // UIKit updates the layout regions as it lays the view
                 // out: publish when they moved the safe area without a
                 // resize.
-                let published = self.ivars().environment.get().map(|env| env.safe_area);
-                if published.is_some_and(|safe| safe != self.safe_area()) {
+                // The reserved regions (a fold) move the same way.
+                let published = self
+                    .ivars()
+                    .environment
+                    .get()
+                    .map(|env| (env.safe_area, env.reserved_regions));
+                if published.is_some_and(|(safe, reserved)| {
+                    safe != self.safe_area() || reserved != self.reserved_regions()
+                }) {
                     self.publish_environment();
                 }
                 return;
@@ -436,6 +469,90 @@ impl RootView {
         }
     }
 
+    /// The regions the device reserves in the surface (`reservedRegions()`),
+    /// in the root's points: UIKit's reserved regions (iOS 27.1 on,
+    /// `reservedRegionsOfKind:`) of both kinds, the active ones. None before
+    /// iOS 27.1.
+    fn reserved_regions(&self) -> ReservedRegions {
+        if !self.respondsToSelector(sel!(reservedRegionsOfKind:)) {
+            return ReservedRegions::NONE;
+        }
+        let Some(kinds) = AnyClass::get(c"UIViewReservedRegionKind") else {
+            return ReservedRegions::NONE;
+        };
+        // SAFETY: the class methods of `UIViewReservedRegionKind`, which
+        // exists from iOS 27.1 on, as `reservedRegionsOfKind:` does.
+        let (occlusion, division): (Retained<AnyObject>, Retained<AnyObject>) = unsafe {
+            (
+                msg_send![kinds, occlusionRegionKind],
+                msg_send![kinds, divisionRegionKind],
+            )
+        };
+        let mut regions = Vec::new();
+        for (kind, object) in [
+            (ReservedRegionKind::Occlusion, &occlusion),
+            (ReservedRegionKind::Division, &division),
+        ] {
+            // SAFETY: `reservedRegionsOfKind:` answers an array of
+            // `UIViewReservedRegion`, whose `frame` is a `CGRect` in this
+            // view's coordinates.
+            let found: Retained<NSArray<AnyObject>> =
+                unsafe { msg_send![self, reservedRegionsOfKind: &**object] };
+            for region in found.iter() {
+                // SAFETY: as above.
+                let frame: CGRect = unsafe { msg_send![&*region, frame] };
+                regions.push(ReservedRegion::new(
+                    kind,
+                    Bounds::new(
+                        nsh_core::geometry::point(
+                            Points(frame.origin.x as f32),
+                            Points(frame.origin.y as f32),
+                        ),
+                        Size::new(
+                            Points(frame.size.width as f32),
+                            Points(frame.size.height as f32),
+                        ),
+                    ),
+                ));
+            }
+        }
+        ReservedRegions::new(regions)
+    }
+
+    /// The reserved regions follow the hinge: a display that folds or
+    /// opens keeps its size, so no layout pass reports the fold coming or
+    /// going. A `UIHingeInteraction` (iOS 27.1 on) hears each change of the
+    /// hinge's status; the regions are read again then.
+    fn observe_hinge(this: &Retained<Self>) {
+        let Some(class) = AnyClass::get(c"UIHingeInteraction") else {
+            return;
+        };
+        let weak = Weak::from_retained(this);
+        let status = Cell::new(None::<isize>);
+        let block = RcBlock::new(move |_: NonNull<AnyObject>, update: NonNull<AnyObject>| {
+            let Some(view) = weak.load() else { return };
+            // SAFETY: `UIHingeInteractionUpdate.hinge` (nullable) and
+            // `UIHinge.status` (an `NSInteger` enum).
+            let now: Option<isize> = unsafe {
+                let hinge: Option<Retained<AnyObject>> = msg_send![update.as_ref(), hinge];
+                hinge.map(|h| msg_send![&*h, status])
+            };
+            // The angle changes as the user moves the display: only a new
+            // status (closed, partly or fully open) can move the regions.
+            if status.replace(now) != now {
+                view.publish_environment();
+            }
+        });
+        // SAFETY: `initWithUpdateHandler:` copies the block; the handler
+        // runs on the main thread, where it touches the view.
+        let interaction: Retained<AnyObject> = unsafe {
+            let allocated: Allocated<AnyObject> = msg_send![class, alloc];
+            msg_send![allocated, initWithUpdateHandler: &*block]
+        };
+        // SAFETY: a `UIInteraction`, which the view keeps.
+        let () = unsafe { msg_send![&**this, addInteraction: &*interaction] };
+    }
+
     /// What JS sees through `windowSize()`, `safeArea()`, `keyboard()`...
     fn environment(&self) -> Environment {
         let size = self.bounds().size;
@@ -465,6 +582,7 @@ impl RootView {
             vertical_size_class: size_class(vertical),
             window: Size::new(Points(size.width as f32), Points(size.height as f32)),
             safe_area: self.safe_area(),
+            reserved_regions: self.reserved_regions(),
             // UIKit draws no title bar an app could hide.
             title_bar: Edges::default(),
             keyboard_height: Points(keyboard_height),
@@ -505,15 +623,11 @@ impl RootView {
             // Drawings replayed into Core Graphics bitmaps
             // ([`crate::canvas::Offscreen`]).
             canvas_render: true,
-            // `UIActivityViewController` (`crate::share`).
-            share: true,
             // `UIApplication.openSettingsURLString`. A Mac has no settings
             // page of an iPhone or iPad app's own: Mac Catalyst and an iOS
             // app running on a Mac ("Designed for iPad") report none.
             app_settings: !cfg!(target_abi = "macabi")
                 && !objc2_foundation::NSProcessInfo::processInfo().isiOSAppOnMac(),
-            // `ASWebAuthenticationSession` (`crate::auth_session`).
-            auth_session: true,
             // The notification center.
             notifications: true,
             // AVAudioEngine and AVPlayer.
@@ -671,6 +785,12 @@ impl RootView {
                     target.keyboard().clear();
                 }
                 view.publish_environment();
+                // Nothing of the surface shows until it comes back: its
+                // decoded images no view holds only add to what the
+                // system weighs when it ends background apps.
+                if state == Lifecycle::Background {
+                    view.trim_images(Trim::Background);
+                }
             }
         });
         // SAFETY: immutable UIKit constants.
@@ -697,6 +817,62 @@ impl RootView {
                     Some(&NSOperationQueue::mainQueue()),
                     &block,
                 )
+            });
+        }
+    }
+
+    /// Under memory pressure (`UIApplicationDidReceiveMemoryWarningNotification`)
+    /// the surface lets go of the images it keeps only to show them faster;
+    /// the process's own caches go in [`crate::system::observe_memory`].
+    fn observe_memory_warning(this: &Retained<Self>) {
+        let center = NSNotificationCenter::defaultCenter();
+        let weak = Weak::from_retained(this);
+        let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+            let Some(view) = weak.load() else { return };
+            view.trim_images(Trim::Pressure);
+        });
+        // SAFETY: an immutable UIKit constant; the block only touches the
+        // view on the main queue it is delivered on, and the observer is
+        // removed when the view stops.
+        let observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(UIApplicationDidReceiveMemoryWarningNotification),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &block,
+            )
+        };
+        this.ivars().observers.borrow_mut().push(observer);
+    }
+
+    /// Lets go of the images the surface keeps only to show them faster
+    /// ([`Mounter::trim_images`]); what its views show stays.
+    fn trim_images(&self, trim: Trim) {
+        let Some(mounter) = self
+            .ivars()
+            .running
+            .borrow()
+            .as_ref()
+            .map(|r| r.mounter.clone())
+        else {
+            return;
+        };
+        // A batch being applied holds the mounter: then on the next turn.
+        let busy = match mounter.get(self.mtm()).try_borrow() {
+            Ok(m) => {
+                if let Some(m) = m.as_ref() {
+                    m.trim_images(trim);
+                }
+                false
+            }
+            Err(_) => true,
+        };
+        if busy {
+            DispatchQueue::main().exec_async(move || {
+                let mtm = MainThreadMarker::new().expect("main queue");
+                if let Some(m) = mounter.get(mtm).borrow().as_ref() {
+                    m.trim_images(trim);
+                }
             });
         }
     }
@@ -942,6 +1118,7 @@ impl RootView {
             mounter: mounter.clone(),
             on_error: self.ivars().on_error.clone(),
             on_hot_failed: self.ivars().on_hot_failed.clone(),
+            standalone: crate::app::RootController::for_surface(self).is_some(),
             #[cfg(feature = "dev")]
             test_model: self.ivars().test_model.clone(),
         };
@@ -951,6 +1128,7 @@ impl RootView {
         let tokens = self.ivars().host_tokens.borrow().clone();
         let links = std::mem::take(&mut *self.ivars().url_schemes.borrow_mut());
         let fonts = self.ivars().fonts.borrow().clone();
+        let errors = sink.clone();
         let engine = match Engine::start_with(config, CoreTextEngine::default, sink, |control| {
             if tokens.is_some() {
                 control.set_tokens(tokens);
@@ -963,7 +1141,11 @@ impl RootView {
             }
         }) {
             Ok(engine) => engine,
-            Err(err) => return log::error!("failed to start the engine: {err}"),
+            Err(err) => {
+                let message = format!("failed to start the engine: {err}");
+                log::error!("{message}");
+                return errors.report_error(&message);
+            }
         };
         // The test moves its clock through the engine.
         #[cfg(feature = "dev")]
@@ -1158,9 +1340,12 @@ impl Surface {
         let view = RootView::new(mtm, frame, app.into(), options);
         RootView::observe_keyboard(&view);
         RootView::observe_lifecycle(&view);
+        RootView::observe_memory_warning(&view);
+        crate::system::observe_memory();
         RootView::observe_time_zone(&view);
         RootView::observe_locale(&view);
         RootView::observe_network(&view);
+        RootView::observe_hinge(&view);
         Ok(Surface { view })
     }
 

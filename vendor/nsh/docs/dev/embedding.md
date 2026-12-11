@@ -17,7 +17,7 @@
   `--profile` per bundle, chosen by bundle identifier (`crates/nsh-cli/src/provisioning.rs`). `nsh run --target ios`
   copies them into the simulator's development host as well (`run.rs` `dev_host_extensions`), each identifier's app
   prefix replaced by the host's, since iOS installs an extension only under its containing bundle's. NSH builds no Swift.
-  Android: an APK assembled without Gradle (`aapt2 link`, native libraries stored uncompressed and 16 KB ZIP aligned, `apksigner`;
+  Android: an APK assembled without Gradle (`aapt2 link`, native libraries compressed in release APKs (`extractNativeLibs="true"`), stored and 16 KB ZIP aligned in development APKs and App Bundles, `apksigner`;
   the debug key unless `--keystore`; `android.launchScreen` becomes a generated launch theme). Linux: a directory `<name>/` with the release runner (`crates/nsh-linux-app`) as
   the executable, `nsh/bundle.nshc`, `nsh/assets/` and `nsh/app.json` (the window title, the GTK application id and
   nsh.json `window`, the main window's options, which the runner reads next to itself), `<id>.desktop` (`StartupWMClass`
@@ -27,7 +27,13 @@
   `Contents/Resources/nsh/` holding `bundle.nshc`, `assets/` and `app.json` (the window title, appearance and nsh.json
   `window`), the icon as `AppIcon.icns` (`sips`), any `macos.extensions` in `Contents/PlugIns/`, signed ad hoc
   (`codesign -s -`) by default or with `--sign <identity>` (`--options runtime --timestamp`, Hardened Runtime) and
-  verified with `codesign --verify --deep --strict`; `--run` opens it.
+  verified with `codesign --verify --deep --strict`; `--run` opens it. `--profile <file.provisionprofile>` embeds the
+  app's profile as `Contents/embedded.provisionprofile`, read and checked before the build: the app's identity comes
+  from it and entitlements only a profile grants are checked against it (`provisioning.rs` `macos_entitlements`).
+  `--format pkg` is the Mac App Store package: sandboxed, signed under a Mac App Store profile, extended attributes
+  cleared (App Store Connect refuses quarantined files), then `productbuild --component <name>.app /Applications`
+  signed with `--installer-sign`; its options are checked first, the sandbox and category once the app's crates
+  have added theirs.
   Windows: a directory `<name>\` with the release runner (`crates/nsh-windows-app`, a windowed program: no console)
   as `<name>.exe` (characters Windows forbids in file names dropped), the icon embedded as its icon group 1 (which the
   window class loads, and Explorer and the taskbar show) with Windows' resource update API (`crates/nsh-cli/src/windows.rs`:
@@ -47,7 +53,8 @@
   reads with the app's id (`nsh_engine::Bundle::url_schemes`; a Rust app's `Root::url_schemes`), never
   from the app's code. The platform reports every URL the system opens the app with as the root's `UrlScheme` event; the
   core drops the links of other schemes and keeps the rest until the app listens (`UrlScheme.on("open")`,
-  `next_url_scheme_open()`). Links are untrusted input: the app checks what they ask for, and nothing navigates on its own.
+  `next_url_scheme_open()`; a native module waiting for a link of one scheme, `next_url_scheme_open_for(scheme)`,
+  takes those alone while it waits). Links are untrusted input: the app checks what they ask for, and nothing navigates on its own.
   A signed package embedded in another app claims no schemes: the embedding app owns them.
 - Handoff: `nsh.json` `"handoff": true` makes `nsh package` declare `<id>.url` in `NSUserActivityTypes` on macOS and
   iOS; the release runners turn it on when their bundle declares it (`nsh_platform_apple::handoff::declared`), and an
@@ -56,14 +63,15 @@
   `NSUserActivity` (`nsh_platform_apple::handoff::Activity`) and hand an activity the system continues to the app as a
   link (`continued_url`, the root's `UrlScheme` event); web pages go to the other device's browser, since the core
   takes no web links. The other native platforms ignore the command.
-- Android's `libnsh.so` uses 16 KB ELF LOAD alignment and a 16 KB-aligned RELRO end, set by `nsh-platform-android/build.rs` and
+- Android's `libnsh.so` uses 16 KB ELF LOAD alignment and a 16 KB-aligned RELRO end, and packs its dynamic relocations
+  (`--pack-dyn-relocs=android`, which every supported API level loads), set by `nsh-platform-android/build.rs` and
   the generated Android runtimes' build scripts. `cargo xtask android` checks every linked library's LOAD alignment
-  with the NDK's `llvm-objdump` before copying it into the runtime; `cargo xtask dist` and `cargo xtask android-embed`
-  use the same checked libraries for the APK runtimes and AARs. `android-embed` writes only
+  and packed relocation table with the NDK's `llvm-objdump` before copying it into the runtime; `cargo xtask dist` and
+  `cargo xtask android-embed` use the same checked libraries for the APK runtimes and AARs. `android-embed` writes only
   `dist/nsh/embed/android/{nsh,nsh-dev}.aar` (`--no-dev` leaves out `nsh-dev.aar`; `--abi` repeats to build fewer than
   `arm64-v8a`, `armeabi-v7a` and `x86_64`). APK ZIP alignment is checked separately by `zipalign -c -P 16 -v 4 <app.apk>`.
 - Release runtimes' `lib/<abi>/libnsh.so` is stripped with the NDK's `llvm-strip --strip-unneeded` (a quarter of each
-  library, which APKs store uncompressed; the dynamic symbols JNI needs stay), and checked again; `symbols/<abi>/`
+  library; the dynamic symbols JNI needs stay), and checked again; `symbols/<abi>/`
   keeps the linked library for `ndk-stack` and Play Console. The AARs carry the linked libraries: Gradle strips what
   it packages and extracts the symbols itself. Debug runtimes (and the CLI's debug builds of apps' libraries) are
   stripped with `--strip-debug` instead: their debug info is most of the library and made development APKs too large
@@ -87,6 +95,8 @@
   initial default; explicit main-window attributes and later window updates take precedence. Standard hosts
   leave that option false but can request transparency through their window configuration. A view's
   `behindWindow` material does not enable window transparency. An `AppView` never changes its host's window.
+  An embedded macOS `AppView` (not `run_app`'s) mounts a plain JS root (`mount(App)`, no `<Window>`) in itself,
+  as it does a Rust app, rather than in an implicit `main` window (#3514); the app's `<Window>`s still open windows.
   GPUI and GPUI Kit apps use `nsh_platform_gpui::AppView`, a GPUI view (`gpui.md`): set `AppOptions::inline_root`
   to `true`, create the view with `cx.new(|cx| AppView::new(options, window, cx))` inside a window, load the plain JS
   root with `view.read(cx).load(App::Js(bundle))`, then put the entity in any element tree (in a GPUI Kit window, as
@@ -218,6 +228,15 @@
     `ERR_NSH_QUOTA_EXCEEDED`; `invalid_name`: a `TypeError`), so an app branches on `code` whichever transport answers.
     `host.post` is synchronous and throws the name's `TypeError` or `ERR_ACCESS_DENIED`. *Posts* (`host.post`) reach the same handler with nothing to answer (`HostCall::is_post`); without a
     handler they are dropped.
+  - *Caller-scoped events* (`HostCall::sender`, Rust only for now): a handler that answers over time (sign-in
+    progress, a long request) sends its events to the engine that made the call or post alone. The sender holds the
+    attachment's `Caller` (the engine's queue and a closed flag); `HostSender::send` puts `Message::CallerEvent` on
+    that queue, delivered like `HostEvent`, and returns `Ok(false)` once the caller is closed. The caller closes when
+    another engine attaches (a reload), when its attachment drops, or when the engine starts to stop
+    (`request_shutdown` / `shutdown`); a call made by an engine that no longer runs the view gets a closed sender.
+    `CallerEvent`s are never moved to `HostInbox`: what the stopped engine did not read is dropped with it, not
+    given to the next app. `HostSender::closed()` is a runtime-agnostic future that resolves on close, so a handler
+    can stop the work and wake its waiters.
   - *Threads*: the main thread never waits for JS and JS never waits for the main thread. Rust handlers run on the
     engine thread and must not block it; the SDKs' glue hops to the main thread (iOS: `DispatchQueue.main` in
     `embed.rs`; Android: `NshView.hostMessage`, called over JNI on the engine thread, posts to the UI thread), where
@@ -301,16 +320,18 @@
   Win32; GPUI's takes `cx` as well; the iOS `AppView`'s too), Swift `NshAppView.setThemeOverrides(_:)` (C `nsh_app_set_theme_overrides`), Java
   `NshView.setThemeOverrides`. The value is a theme file in the format of `nsh.json`'s `"theme"` (shadcn's `cssVars`:
   `theme`, `light` and `dark` sections, values as CSS writes them; `components.md` "The theme"); it is parsed on the
-  calling thread by `nsh_base::theme_overrides`, which keeps only the tokens the file sets (a `var()` it names and
-  does not set is the default theme's), and a file that does not parse is an error (Swift throws `NshError`, Java an
-  `IllegalArgumentException`, C returns it) that changes nothing. The tokens go to the engine as host tokens
-  (`EngineControl::set_tokens`, `Core::set_host_tokens`): they win over the app's tokens of the same names in both
-  appearances, the app's others stay (`Tokens::over`), and classes naming the changed tokens (`bg-primary`,
-  `rounded-(--radius)`) are resolved again at once, as are Rust components reading `theme()`. Each platform keeps
-  them on its surface and starts every engine with them (`Engine::start_with`), so they are in the first frame of
-  every app loaded later, a development reload included; `None` / `nil` / `null` gives the app its own theme back. A
-  token takes both appearances: one the file gives only in `light` (or `theme`) is that color in dark mode too, as
-  in a theme file, so an override that differs in dark mode names it in `dark`. GPUI's `AppView::set_theme` /
+  calling thread by `nsh_base::theme_overrides`, which keeps only the tokens the file sets, and a file that does not
+  parse is an error (Swift throws `NshError`, Java an `IllegalArgumentException`, C returns it) that changes nothing.
+  The tokens go to the engine as host tokens (`EngineControl::set_tokens`, `Core::set_host_tokens`) and over the
+  app's theme as written, as CSS custom properties cascade (`Tokens::over`): they win over the app's tokens of the
+  same names, per appearance, the app's colors derived from them (`ring: var(--primary)`) follow them, a `var()`
+  they name and do not set is the app's token, the app's others stay, and classes naming the changed tokens
+  (`bg-primary`, `rounded-(--radius)`) are resolved again at once, as are Rust components reading `theme()`. Each
+  platform keeps them on its surface and starts every engine with them (`Engine::start_with`), so they are in the
+  first frame of every app loaded later, a development reload included; `None` / `nil` / `null` gives the app its
+  own theme back. One the file gives only in `light` (or `theme`) is that color in dark mode too, as in a theme
+  file, so an override that differs in dark mode names it in `dark`; one it gives only in `dark` keeps the app's
+  light color. GPUI's `AppView::set_theme` /
   `set_theme_json` (below) give a whole theme instead, the default's where the file is silent; GPUI's surface keeps
   the two apart and sends the overrides over the theme (`Tokens::over`), so each stays when the other changes.
 - **The iOS SDK** (`crates/xtask/src/ios.rs`): per platform slice (device, simulator, Catalyst) a static
@@ -412,7 +433,14 @@ NSH draws (`src/layers.rs`).
   (`nsh_engine::support_dir()`) on the desktops, where `AppOptions::data_dir` names one app's directory instead (the
   release runners set it from `nsh.json` `dataDir`, the development hosts from `--data-dir`), `Application Support/nsh` on iOS,
   `filesDir/nsh` on Android. `AppOptions::storage`, `NshAppView.storageDirectory` and `NshView.setStorageDirectory`
-  override one app's place; all from the next load.
+  override one app's place from the next load. `nsh_core::prelude::data_dir()` reads the same engine data
+  directory as `process.dataDir` from the reactive runtime.
+- **Native extension files.** The engine resolves `nsh_core::data_dir()` and `nsh_core::cache_dir()` before
+  evaluating app code and carries them in the per-engine context. The data path agrees with
+  `nsh_core::prelude::data_dir()`, `process.dataDir`, and `${dataDir}`. The cache path is `<cache root>/<app id>`,
+  with downloaded images in its `images` subdirectory. On Android, `NshView` supplies the `filesDir/nsh` and
+  `cacheDir/nsh` roots over JNI. Each loaded app gets directories named by its id under those roots. Explicit
+  cache locations and the temporary roots used by Android test hosts follow the same resolution.
 - **Notifications.** The process's notifications (`nsh`'s `Notifications`) belong to the embedding app unless it
   hands them to the app it embeds: `AppOptions::notifications` on macOS and Windows (off by default; `run_app` sets
   it). Then the view's app owns them for the whole process: on macOS NSH becomes the notification center's delegate
@@ -436,9 +464,12 @@ NSH draws (`src/layers.rs`).
   from the next load. A new kind of cache is one more `CachePolicy` field, never another option per platform.
 - **Development.** With feature `dev`, `view.update(cx, |view, cx| view.connect_dev_server(url, cx))` loads the app
   from a `nsh dev` server and reloads it on every change, as `connectDevServer` on iOS and Android: the server's
-  assets, logs forwarded to the developer's terminal, the status line and the error overlay over the view, the reload
+  assets, logs forwarded to the developer's terminal (through the `DevLogger` of `dev::init_logging`, or, in an app
+  with a `log` logger of its own, through `dev::forward` called from that logger; `init_logging` warns when another
+  logger is installed), the status line and the error overlay over the view, the reload
   key. The embedding app's `on_error` keeps hearing the app's errors next to the overlay; connecting again replaces
-  the session. `crates/gpui/nsh-platform-gpui/examples/embed.rs` takes a dev server's URL.
+  the session. `dev` keeps the optional parts the app's build chose ([features.md](features.md)), so an app
+  importing a part its release leaves out fails here as it would there. `crates/gpui/nsh-platform-gpui/examples/embed.rs` takes a dev server's URL.
 - **Errors.** `AppView::on_app_error` hears every error of the app (also logged) as an `AppError` (`nsh_engine`,
   re-exported): its `kind` (`Load`: the bundle did not start; `Uncaught`: an exception escaped a callback, the app goes
   on; `Stopped`: the VM was stopped, reported once; `HotUpdate`; `Asset`), `is_fatal()` (`Load` or `Stopped`: no JS
@@ -451,12 +482,16 @@ NSH draws (`src/layers.rs`).
 
 ## TestFlight uploads
 
-`nsh publish ios <IPA>` (`publish_ios.rs`) uploads a device IPA made by `nsh package` directly
-to App Store Connect's build uploads API. It reads the IPA's Info.plist, verifies the remote app's
-bundle ID, creates a build upload and file reservation, streams the prescribed ranges, and commits
-the SHA-256 checksum. Apple then processes the build; beta distribution and review remain in
-App Store Connect. The existing `.nshpkg` signing form of `publish` is preserved (`./ios` disambiguates
-an entry directory named `ios`).
+`nsh publish ios <IPA>` and `nsh publish macos <PKG>` (`publish_ios.rs`, one code path taking an
+`apple::ApplePlatform`) upload a package made by `nsh package` directly to App Store Connect's build
+uploads API. The IPA's version comes from its Info.plist, the Mac App Store package's from its
+`Distribution` file (`xar.rs`, a read-only XAR reader). It verifies the remote app's bundle ID,
+creates a build upload and file reservation, streams the prescribed ranges, and commits the SHA-256
+checksum. Apple then processes the build; the command then prepares the App Store version (all of
+the platform's versions are read, page by page: App Store Connect keeps one editable version per
+platform, which takes the package's version) and listing, and submits with `--submit`. The existing
+`.nshpkg` signing form of `publish` is preserved (`./ios` and `./macos` disambiguate entry
+directories with those names).
 
 Credentials use flags or `NSH_APP_STORE_{APP_ID,ISSUER_ID,KEY_ID,PRIVATE_KEY}` environment variables,
 never project configuration. Each control request gets a two-minute ES256 JWT; delivery requests
@@ -464,6 +499,6 @@ use only Apple's supplied headers. HTTP redirects are disabled, transfer errors 
 and upload ranges must cover the file exactly. The CLI uses the existing ring dependency tree for
 P-256 signing, and existing ureq, base64, sha2, zip and plist crates.
 
-Unit tests verify JWT signatures and claims, request bodies, IPA metadata and range validation.
-A real upload requires a macOS machine, an App Store-signed IPA and an owner's App Store Connect
+Unit tests verify JWT signatures and claims, request bodies, IPA and package metadata, paging and
+range validation. A real upload requires a macOS machine, an App Store-signed package and an owner's App Store Connect
 team API key; local tests do not prove Apple's signing validation or TestFlight processing.

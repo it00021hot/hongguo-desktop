@@ -10,8 +10,8 @@ use std::{
 use nsh_core::{element::Os, keymap::When, prelude::*};
 
 use super::{
-    EditorCommand, EditorContextMenuEvent, EditorEvent, EditorFoldRange, EditorProps,
-    EditorSelection,
+    EditorCommand, EditorContextMenuEvent, EditorEvent, EditorFoldRange, EditorPosition,
+    EditorProps, EditorSelection,
     commands::{Case, Command, EditOptions, Outcome},
     diagnostics,
     fold::FoldRange,
@@ -20,7 +20,7 @@ use super::{
     layout::{self, AutoScroll},
     search,
     select::{ExpandStack, SelectionHistory},
-    state::{Font, State},
+    state::{Composing, Font, State},
     types::{Selection, Selections},
 };
 use crate::sink_text::{sink_edit, utf16_to_byte};
@@ -28,6 +28,10 @@ use crate::sink_text::{sink_edit, utf16_to_byte};
 /// The sink is emptied once it holds this many bytes (and no composition
 /// is in progress).
 const SINK_LIMIT: usize = 256;
+
+/// How many reported texts an echo of the app's `value` is looked for in
+/// (`State::unechoed`).
+const UNECHOED_LIMIT: usize = 64;
 
 /// How long a forward move of the sink's own caret waits for the text it
 /// may belong to (`sink_selection`).
@@ -54,6 +58,13 @@ struct Drag {
     /// Where an Alt+Shift press was in the rows' box: the drag makes a block
     /// selection from there.
     block: Option<Point<Points>>,
+}
+
+/// A reveal asked for before the first layout (`Ed::reveal_offset`).
+#[derive(Debug, Clone, Copy)]
+struct PendingReveal {
+    position: EditorPosition,
+    center: bool,
 }
 
 /// What the native input that takes typed text holds.
@@ -95,6 +106,14 @@ pub(crate) struct Ed {
     pub(crate) sel_rev: Signal<u64>,
     /// Diagnostics, decorations or search matches changed.
     pub(crate) marks_rev: Signal<u64>,
+    /// The search's current match may have changed (the primary selection
+    /// moved) while the matches did not: only the matches' layer reads it,
+    /// so a caret move does not lay out every row in view again.
+    pub(crate) current_match_rev: Signal<u64>,
+    /// What an input method composes changed.
+    pub(crate) composition_rev: Signal<u64>,
+    /// What an input method is composing and where it shows (`follow_composition`).
+    pub(crate) composing: Signal<Option<Composing>>,
     /// The vertical scroll view's offset.
     pub(crate) scroll_y: Signal<Points>,
     /// The horizontal scroll view's offset.
@@ -103,6 +122,9 @@ pub(crate) struct Ed {
     pub(crate) viewport: Signal<Size<Points>>,
     /// The width the text area shows (wrapping and horizontal scrolling).
     pub(crate) text_width: Signal<Points>,
+    /// The width of the horizontal scroll view's content, as last laid
+    /// out (stale while lines wrap).
+    pub(crate) text_content_width: Signal<Points>,
     /// Where the rows' box is in the vertical scroll view's content.
     pub(crate) rows_top: Signal<Points>,
     /// The editor has the keyboard focus.
@@ -118,6 +140,12 @@ pub(crate) struct Ed {
     line_copy: Rc<RefCell<Option<String>>>,
     /// Whether a highlighting pass is scheduled.
     highlighting: Rc<Cell<bool>>,
+    /// A reveal the ref asked for before the first layout, made once the
+    /// editor has a size (`scroll_into_view` can't scroll a viewport of no
+    /// height).
+    pending_reveal: Rc<Cell<Option<PendingReveal>>>,
+    /// The rows' box has been laid out (`rows_top` holds its place).
+    rows_laid_out: Rc<Cell<bool>>,
     pub(crate) vscroll: ElementRef,
     pub(crate) hscroll: ElementRef,
     pub(crate) input: ElementRef,
@@ -169,6 +197,8 @@ impl Ed {
             untracked(|| super::languages::resolve(name.as_deref().unwrap_or("")));
         let options = options_of(&props, language);
         let mut state = State::new(&text, language, options, font, measure);
+        state.font_scale = untracked(text_scale);
+        state.set_measure_font(Rc::new(|font: &Font| measurer(font)));
         state.set_language(language, syntax);
         state.reported = Some((state.buffer.version(), text));
         let sel_history = SelectionHistory::new(&state.selections);
@@ -180,10 +210,14 @@ impl Ed {
             hl_rev: signal(0),
             sel_rev: signal(0),
             marks_rev: signal(0),
+            current_match_rev: signal(0),
+            composition_rev: signal(0),
+            composing: signal(None),
             scroll_y: signal(px(0.0)),
             scroll_x: signal(px(0.0)),
             viewport: signal(Size::default()),
             text_width: signal(px(0.0)),
+            text_content_width: signal(px(0.0)),
             rows_top: signal(px(0.0)),
             focused: signal(false),
             blink: signal(true),
@@ -192,6 +226,8 @@ impl Ed {
             drag: Rc::default(),
             line_copy: Rc::default(),
             highlighting: Rc::default(),
+            pending_reveal: Rc::default(),
+            rows_laid_out: Rc::default(),
             vscroll: element_ref(),
             hscroll: element_ref(),
             input: element_ref(),
@@ -209,9 +245,11 @@ impl Ed {
             definition: super::definition::Definition::new(),
         };
         ed.follow_props();
+        ed.follow_composition();
         ed.follow_hooks();
         ed.follow_completion();
         ed.follow_definition();
+        ed.report_scroll();
         ed.bind_keys();
         ed.load_syntaxes();
         ed
@@ -322,11 +360,13 @@ impl Ed {
                 ed.props.font_size.get(),
                 ed.props.line_height.get(),
             );
+            let scale = text_scale();
             let mut st = ed.st.borrow_mut();
             st.display.set_cells(crate::terminal::is_terminal());
             if st.font != font {
                 st.display.set_measure(measurer(&font));
                 st.font = font;
+                st.font_scale = scale;
                 st.relayout();
                 drop(st);
                 ed.bump_text();
@@ -376,6 +416,34 @@ impl Ed {
             ed.marks_rev.update(|r| *r += 1);
             ed.bump_text();
         });
+        let ed = self.clone();
+        effect(move || {
+            let items = ed.props.blocks.get();
+            // The rows below a block changed places.
+            if ed.st.borrow_mut().set_blocks(items) {
+                ed.bump_text();
+            }
+        });
+    }
+
+    /// Keeps `composing` up to date. Without a composition only its start
+    /// is followed: carets and edits then cost nothing here. The rows and
+    /// marks read `composing`, so a keystroke of an input method redraws
+    /// the composing row alone (and the marks over the rows).
+    fn follow_composition(&self) {
+        let ed = self.clone();
+        effect(move || {
+            ed.composition_rev.get();
+            if ed.st.borrow().composition.is_some() {
+                // The caret, the text or its layout move it.
+                ed.sel_rev.get();
+                ed.text_rev.get();
+            }
+            let composing = ed.st.borrow().composing();
+            if ed.composing.with_untracked(|c| *c != composing) {
+                ed.composing.set(composing);
+            }
+        });
     }
 
     /// The app's `value`: taken as an edit unless it is the text already
@@ -389,15 +457,33 @@ impl Ed {
                 .as_ref()
                 .is_some_and(|(v, text)| *v == version && text.as_ref() == value)
             {
+                st.unechoed.clear();
+                // Its own text passed back at mount is no echo.
+                st.echoes |= st.reported_pending;
+                st.reported_pending = false;
                 return;
             }
+            // A text reported before the last one, from an app that passes
+            // `onChange` back: an older report, the newer ones on their way.
+            // (An app that does not pass reports back sets its own texts.)
+            if let Some(i) = st
+                .unechoed
+                .iter()
+                .position(|t| st.echoes && t.as_ref() == value)
+            {
+                st.unechoed.drain(..=i);
+                return;
+            }
+            st.unechoed.clear();
             let before = st.selections.clone();
             let changes = st.buffer.set_text(value, &before, &before);
             st.changed(&changes);
             st.reported = Some((st.buffer.version(), value.to_owned().into()));
+            st.reported_pending = false;
             changes
         };
         if !changes.is_empty() {
+            self.end_snippet();
             self.bump_text();
             self.bump_selection();
             self.schedule_highlight();
@@ -410,8 +496,25 @@ impl Ed {
         self.text_rev.update(|r| *r += 1);
     }
 
+    /// The selections changed: a label they now touch or no longer touch
+    /// shows its range's text or its label again, which lays its line out
+    /// again.
     pub(crate) fn bump_selection(&self) {
+        let relaid = self.st.borrow_mut().sync_labels();
+        if relaid {
+            self.bump_text();
+        }
         self.sel_rev.update(|r| *r += 1);
+    }
+
+    /// The label box of replacing decoration `item` (of look and font
+    /// `key`) was laid out `width` wide: the caret and presses after it go
+    /// by that width.
+    pub(crate) fn set_label_width(&self, item: usize, key: super::state::LabelKey, width: Points) {
+        let relaid = self.st.borrow_mut().set_label_width(item, key, width.0);
+        if relaid {
+            self.bump_text();
+        }
     }
 
     // Keys.
@@ -537,6 +640,7 @@ impl Ed {
                 self.schedule_highlight();
                 self.show_caret();
                 self.completion_edited(&changes);
+                self.snippet_edited(&changes);
             }
         }
         self.restart_blink();
@@ -720,13 +824,20 @@ impl Ed {
         if text.is_empty() {
             return;
         }
-        let outcome = {
+        let (outcome, composed) = {
             let mut st = self.st.borrow_mut();
-            st.composition = None;
-            st.editing(1, |e| e.insert(text))
+            let composed = st.composition.take().is_some();
+            (st.editing(1, |e| e.insert(text)), composed)
         };
         let edited = matches!(outcome, Outcome::Edited(_));
         self.after_typing(outcome);
+        // Only once the rows follow the edit (`after_typing`): a change
+        // before it runs `follow_composition` at once, which redraws the
+        // composing row with the rows of the text before the edit, slicing
+        // the new text apart (#4825).
+        if composed {
+            self.composition_rev.update(|r| *r += 1);
+        }
         if edited {
             self.completion_typed(text);
         }
@@ -736,6 +847,14 @@ impl Ed {
     /// it holds is what was just typed, which an input method may still
     /// replace).
     fn after_typing(&self, outcome: Outcome) {
+        if matches!(outcome, Outcome::Moved) {
+            // Stepping over an auto-closed character moves the caret without editing the text.
+            self.bump_selection();
+            self.report_selections();
+            self.show_caret();
+            self.restart_blink();
+            return;
+        }
         if let Outcome::Edited(changes) = outcome {
             {
                 let mut st = self.st.borrow_mut();
@@ -750,6 +869,7 @@ impl Ed {
             self.report_search();
             self.schedule_highlight();
             self.show_caret();
+            self.snippet_edited(&changes);
             self.restart_blink();
         }
     }
@@ -933,8 +1053,9 @@ impl Ed {
     }
 
     /// An input method's composition started, changed or ended: its text
-    /// shows at the caret and the text waits for the commit, which asks for
-    /// no completions (the input method offers its own candidates).
+    /// shows at the caret, in the caret's row (`State::row_content`), and
+    /// the text waits for the commit, which asks for no completions (the
+    /// input method offers its own candidates).
     pub(crate) fn composition(&self, composing: bool, text: &str) {
         let (started, held) = {
             let mut sink = self.sink.borrow_mut();
@@ -949,9 +1070,15 @@ impl Ed {
         if let Some(held) = held {
             self.without_completions(|| self.sink_edited(&held));
         }
-        {
+        let changed = {
             let mut st = self.st.borrow_mut();
-            st.composition = (composing && !text.is_empty()).then(|| text.to_owned());
+            let composition = (composing && !text.is_empty()).then(|| text.to_owned());
+            let changed = st.composition != composition;
+            st.composition = composition;
+            changed
+        };
+        if changed {
+            self.composition_rev.update(|r| *r += 1);
         }
         self.bump_selection();
     }
@@ -991,7 +1118,7 @@ impl Ed {
             st.editing(1, |e| e.copy())
         };
         *self.line_copy.borrow_mut() = line_wise.then(|| text.clone());
-        drop(set_clipboard(text));
+        drop(set_clipboard_text(text));
     }
 
     pub(crate) fn cut(&self) {
@@ -1000,7 +1127,7 @@ impl Ed {
             st.editing(1, |e| e.cut())
         };
         *self.line_copy.borrow_mut() = line_wise.then(|| text.clone());
-        drop(set_clipboard(text));
+        drop(set_clipboard_text(text));
         self.after(outcome);
     }
 
@@ -1018,7 +1145,7 @@ impl Ed {
     pub(crate) fn paste_clipboard(&self) {
         let ed = self.clone();
         spawn(async move {
-            let text = clipboard_string().await;
+            let text = clipboard_text().await;
             ed.paste(&text);
         });
     }
@@ -1045,13 +1172,13 @@ impl Ed {
                 }
                 n if n >= 3 => {
                     let line = st.buffer.line_of(offset);
-                    let range = super::movement::lines_range(&st.buffer, line, line);
+                    let start = st.buffer.line_start(line);
                     let end = if line + 1 < st.buffer.line_count() {
                         st.buffer.line_start(line + 1)
                     } else {
                         st.buffer.len()
                     };
-                    Selection::new(range.start.min(st.buffer.line_start(line)), end)
+                    Selection::new(start, end)
                 }
                 _ => Selection::caret(offset),
             };
@@ -1197,6 +1324,11 @@ impl Ed {
             return;
         }
         self.focused.set(focused);
+        // Labels the selections touch show their text only while focused.
+        let relaid = self.st.borrow_mut().set_focused(focused);
+        if relaid {
+            self.bump_text();
+        }
         self.cx.emit(if focused {
             EditorEvent::Focus
         } else {
@@ -1316,6 +1448,9 @@ impl Ed {
     pub(crate) fn replace_current(&self, with: &str) {
         let outcome = {
             let mut st = self.st.borrow_mut();
+            if st.options.read_only {
+                return;
+            }
             let Some(index) = st.current_match() else {
                 drop(st);
                 self.find(true);
@@ -1331,23 +1466,46 @@ impl Ed {
             st.editing(1, |e| e.replace(vec![(range, text)]))
         };
         self.after(outcome);
-        self.find(true);
+        // Advance from the end of the replaced range rather than calling
+        // `find(true)`: when the replacement itself contains the query, the
+        // selection spans the whole replacement so `current_match()` is `None`,
+        // and `find(true)` would search from `primary.start()` and re-select
+        // the match inside the replacement. Reading the post-edit primary
+        // selection's end also handles no-op replacements (where `e.replace`
+        // returns `Outcome::Nothing`) and `e.replace` normalizing `\r\n` to
+        // `\n`.
+        {
+            let mut st = self.st.borrow_mut();
+            let from = st.selections.primary().end();
+            let Some(index) = search::next_match(&st.matches, from) else {
+                return;
+            };
+            let range = st.matches[index].clone();
+            st.selections = Selections::single(Selection::new(range.start, range.end));
+        }
+        self.after(Outcome::Moved);
     }
 
     pub(crate) fn replace_all(&self, with: &str) -> u32 {
-        let (count, outcome) = {
+        let outcome = {
             let mut st = self.st.borrow_mut();
+            if st.options.read_only {
+                return 0;
+            }
             let Some(search) = st.search.clone() else {
                 return 0;
             };
             let st = &mut *st;
             let ranges =
                 search::replace_all(&st.buffer, &st.matches, &search, &mut st.compiled, with);
-            let count = ranges.len() as u32;
             if ranges.is_empty() {
                 return 0;
             }
-            (count, st.editing(1, |e| e.replace(ranges)))
+            st.editing(1, |e| e.replace(ranges))
+        };
+        let count = match &outcome {
+            Outcome::Edited(changes) => changes.len() as u32,
+            _ => 0,
         };
         self.after(outcome);
         count
@@ -1410,6 +1568,40 @@ impl Ed {
 
     // Reports.
 
+    /// Reports the offset, the content's size and the viewport's
+    /// (`onScroll`) once the editor is laid out, and again whenever one of
+    /// them changes. An event no handler waits for is dropped before it
+    /// reaches JS, so the per-frame report of a scroll costs an app that
+    /// does not listen nothing there.
+    fn report_scroll(&self) {
+        let ed = self.clone();
+        let reported = Cell::<Option<(Point<Points>, Size<Points>, Size<Points>)>>::new(None);
+        effect(move || {
+            let viewport = ed.viewport.get();
+            let height = ed.content_height.get();
+            if viewport == Size::default() || height <= px(0.0) {
+                return;
+            }
+            // Wrapped lines do not scroll sideways (the horizontal scroll
+            // view is gone, what it last reported with it).
+            let (x, beyond) = match ed.props.soft_wrap.get() {
+                true => (px(0.0), px(0.0)),
+                false => (
+                    ed.scroll_x.get(),
+                    (ed.text_content_width.get() - ed.text_width.get()).max(px(0.0)),
+                ),
+            };
+            let now = (
+                Point::new(x, ed.scroll_y.get()),
+                Size::new(viewport.width + beyond, height),
+                viewport,
+            );
+            if reported.replace(Some(now)) != Some(now) {
+                ed.cx.emit(EditorEvent::Scroll(now.0, now.1, now.2));
+            }
+        });
+    }
+
     fn report_text(&self) {
         let text = {
             let mut st = self.st.borrow_mut();
@@ -1418,7 +1610,20 @@ impl Ed {
                 return;
             }
             let text = SharedString::from(st.buffer.text());
-            st.reported = Some((version, text.clone()));
+            // Only a report not passed back yet awaits its echo: a text the
+            // app has passed back, then passes again, is the app's answer
+            // to the newer report (a filter turning the keystroke down).
+            if let Some((_, last)) = st.reported.replace((version, text.clone()))
+                && std::mem::replace(&mut st.reported_pending, true)
+            {
+                // Bounded: an app that never passes the text back keeps no
+                // long history.
+                if st.unechoed.len() == UNECHOED_LIMIT {
+                    st.unechoed.pop_front();
+                }
+                st.unechoed.push_back(last);
+            }
+            st.reported_pending = true;
             text
         };
         self.cx.emit(EditorEvent::Change(text));
@@ -1451,7 +1656,7 @@ impl Ed {
     fn report_search_position(&self) {
         let has = self.st.borrow().search.is_some();
         if has {
-            self.marks_rev.update(|r| *r += 1);
+            self.current_match_rev.update(|r| *r += 1);
             self.report_search();
         }
     }
@@ -1460,20 +1665,101 @@ impl Ed {
 
     /// Scrolls the primary caret into view.
     pub(crate) fn show_caret(&self) {
-        let (point, lh) = {
+        let (point, height) = {
             let st = self.st.borrow();
-            (st.caret_point(st.primary_head()), st.line_height())
+            st.caret_box(st.primary_head())
         };
-        self.scroll_into_view(point, lh);
+        self.scroll_into_view(point, height);
     }
 
-    /// Scrolls so that a caret at `point` of the rows' box (a line `lh`
-    /// tall) shows, with a row of margin.
-    pub(crate) fn scroll_into_view(&self, point: Point<Points>, lh: Points) {
+    /// Scrolls the caret box at `offset` into view (`center`: to the
+    /// middle of the viewport), or, before the first layout, once the
+    /// editor has a size: the ref's reveals, which an app makes as soon as
+    /// it has the ref, before the editor is laid out. The last one asked
+    /// for is made.
+    pub(crate) fn reveal_offset(&self, offset: usize, center: bool) {
+        if !self.laid_out() {
+            // Kept as a position: the text can change before the layout.
+            let position = self.st.borrow().position(offset);
+            self.pending_reveal
+                .set(Some(PendingReveal { position, center }));
+            return;
+        }
+        self.pending_reveal.set(None);
+        let (point, height) = self.st.borrow().caret_box(offset);
+        self.scroll_into_view(point, height);
+        if center {
+            self.center_vertically(point, height);
+        }
+    }
+
+    /// The viewport and the rows' box are laid out: a reveal can scroll.
+    fn laid_out(&self) -> bool {
+        self.rows_laid_out.get() && self.viewport.get_untracked().height.0 > 0.0
+    }
+
+    /// Makes the reveal asked for before the first layout, once the
+    /// viewport and the rows' box are laid out: after this layout's
+    /// handlers, which place the rows (`rows_top`) and size the text area.
+    pub(crate) fn reveal_pending(&self) {
+        if self.pending_reveal.get().is_none() || !self.laid_out() {
+            return;
+        }
+        let ed = self.clone();
+        nsh_core::element::after_render(move || {
+            // The editor can be taken down in the same update.
+            if ed.viewport.try_get().is_none() {
+                return;
+            }
+            if let Some(pending) = ed.pending_reveal.take() {
+                let (offset, unfolded) = {
+                    let mut st = ed.st.borrow_mut();
+                    let offset = st.offset_of(pending.position);
+                    // Folded again since it was asked for.
+                    (offset, st.reveal(offset))
+                };
+                if unfolded {
+                    ed.bump_text();
+                    ed.report_folds();
+                }
+                ed.reveal_offset(offset, pending.center);
+            }
+        });
+    }
+
+    /// Forgets a reveal waiting for the first layout.
+    pub(crate) fn drop_pending_reveal(&self) {
+        self.pending_reveal.set(None);
+    }
+
+    /// The rows' box is laid out.
+    pub(crate) fn rows_laid_out(&self) {
+        self.rows_laid_out.set(true);
+        self.reveal_pending();
+    }
+
+    /// Scrolls so that a row at `point` of the rows' box (`lh` tall) is in
+    /// the middle of the viewport, as far as the text goes.
+    pub(crate) fn center_vertically(&self, point: Point<Points>, lh: Points) {
         let viewport = self.viewport.get_untracked();
         if viewport.height.0 <= 0.0 {
             return;
         }
+        let middle = self.rows_top.get_untracked() + point.y + lh / 2.0;
+        let target = (middle - viewport.height / 2.0).max(px(0.0));
+        self.scroll_y.set(target);
+        self.vscroll.scroll_to(Point::new(px(0.0), target), false);
+    }
+
+    /// Scrolls so that a caret at `point` of the rows' box (`height` tall,
+    /// its row's height) shows, with rows of margin.
+    pub(crate) fn scroll_into_view(&self, point: Point<Points>, height: Points) {
+        let viewport = self.viewport.get_untracked();
+        if viewport.height.0 <= 0.0 {
+            return;
+        }
+        // The margin is in rows of the editor's font.
+        let lh = self.st.borrow().line_height();
         let top = self.rows_top.get_untracked() + point.y;
         let y = self.scroll_y.get_untracked();
         let margin = layout::surrounding_margin(
@@ -1483,8 +1769,8 @@ impl Ed {
         );
         let target_y = if top - margin < y {
             Some((top - margin).max(px(0.0)))
-        } else if top + lh + margin > y + viewport.height {
-            Some(top + lh + margin - viewport.height)
+        } else if top + height + margin > y + viewport.height {
+            Some(top + height + margin - viewport.height)
         } else {
             None
         }
@@ -1518,25 +1804,44 @@ impl Ed {
     }
 
     pub(crate) fn scroll_to_line(&self, line: usize) {
-        let (point, lh) = {
+        let offset = {
             let mut st = self.st.borrow_mut();
             let offset = st.buffer.line_start(line);
             st.reveal(offset);
-            (st.caret_point(offset), st.line_height())
+            offset
         };
         self.bump_text();
         self.report_folds();
-        self.scroll_into_view(point, lh);
+        self.reveal_offset(offset, false);
     }
 
     /// The display rows to make: those in view and a few around them.
     pub(crate) fn visible_rows(&self) -> std::ops::Range<usize> {
-        let lh = self.st.borrow().line_height().0.max(1.0);
-        let count = self.st.borrow().display.row_count();
+        let st = self.st.borrow();
+        let lh = st.line_height().0.max(1.0);
+        let count = st.display.row_count();
         let y = (self.scroll_y.get() - self.rows_top.get()).0.max(0.0);
         let height = self.viewport.get().height.0.max(lh * 40.0);
-        let last = (((y + height) / lh).ceil() as usize).min(count);
-        let first = ((y / lh).floor() as usize).min(last);
+        let (first, last) = if st.display.rows_height().0 <= 0.0 {
+            (0, 0)
+        } else {
+            // The row the bottom edge is in shows (with the blocks above
+            // it), unless its slot starts there; a bottom past the last
+            // row's ends with it.
+            let bottom = Points(y + height);
+            let last = if bottom >= st.display.rows_height() {
+                count
+            } else {
+                let row = st.display.row_at_y(bottom);
+                row + usize::from(st.display.slot_top(row) < bottom)
+            };
+            let first = match Points(y) >= st.display.rows_height() {
+                true => last,
+                false => st.display.row_at_y(Points(y)).min(last),
+            };
+            (first, last)
+        };
+        drop(st);
         self.rows_window.rows(first..last, count)
     }
 
@@ -1788,14 +2093,20 @@ pub(crate) fn font_family(family: Option<SharedString>) -> SharedString {
 /// text's (`fontScale`; a terminal's Cells stay as they are). Columns, rows
 /// and widths are measured in it, so a line fits where it is drawn.
 pub(crate) fn drawn_font(family: SharedString, size: Points, line_height: Points) -> Font {
-    let scale = match crate::terminal::is_terminal() {
-        true => 1.0,
-        false => nsh_core::element::font_scale(),
-    };
+    let scale = text_scale();
     Font {
         family,
         size: size * scale,
         line_height: crate::terminal::row_height(line_height * scale),
+    }
+}
+
+/// How much the core grows a code view's font sizes: the user's text size
+/// (`fontScale`), 1 in a terminal (its Cells stay as they are).
+fn text_scale() -> f32 {
+    match crate::terminal::is_terminal() {
+        true => 1.0,
+        false => nsh_core::element::font_scale(),
     }
 }
 

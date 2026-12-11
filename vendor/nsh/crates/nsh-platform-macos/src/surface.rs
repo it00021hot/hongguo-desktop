@@ -31,7 +31,9 @@
 //! content and showed its background in the new area until the animation
 //! ended. An engine that misses the deadline (JS busy) is not waited for
 //! again until it catches up, so a slow app resizes as before, a frame or
-//! more behind.
+//! more behind; meanwhile each step applies, without waiting, what the
+//! engine finished since the last one, or an animated resize would show
+//! the size of the step that missed until it ended (#4353).
 
 use std::{
     cell::{Cell, RefCell},
@@ -39,10 +41,10 @@ use std::{
     path::PathBuf,
     rc::{Rc, Weak},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crossbeam_channel::{Receiver, Sender};
@@ -80,6 +82,27 @@ enum Message {
     /// A function the app runs on the main thread
     /// ([`MountSink::run_on_main_thread`]), after the batches before it.
     Run(MainThreadTask),
+}
+
+/// A batch with `rasters` is about to wait behind `queued`: the batches
+/// waiting right before it (back to the first message that is not a batch,
+/// which may read what they mount) let go of the texts it painted again
+/// ([`crate::text::Rasters::supersede`]). While the main thread falls
+/// behind (a busy machine, a label that ticks on every batch), each
+/// waiting batch held a 4–8 MiB atlas of pictures that would show for a
+/// frame at most, and what the queue held grew with it; now only the last
+/// batch to paint a text holds its picture.
+fn supersede(queued: &mut VecDeque<Message>, rasters: &crate::text::Rasters) {
+    let mut later: rustc_hash::FxHashSet<NodeId> = rasters.ids().collect();
+    for message in queued.iter_mut().rev() {
+        if later.is_empty() {
+            break;
+        }
+        let Message::Batch(batch, _, earlier) = message else {
+            break;
+        };
+        earlier.supersede(&mut batch.items, &mut later);
+    }
 }
 
 /// How long the main thread waits for the layout at a new window size
@@ -126,6 +149,9 @@ struct Sink {
     /// The backing scale of the surface's window (`f64` bits), which its
     /// texts are painted at ([`Surface::raster_scale`]).
     raster_scale: Arc<AtomicU64>,
+    /// Live node sizes and layouts remembered across batches so updated
+    /// texts without a new frame still paint off the main thread.
+    raster_state: Mutex<crate::text::RasterState>,
 }
 
 impl Sink {
@@ -147,7 +173,13 @@ impl MountSink for Sink {
         // The texts are painted here, off the main thread, which then only
         // shows them: Core Animation would draw each in its commit.
         let scale = f64::from_bits(self.raster_scale.load(Ordering::Relaxed));
-        let rasters = crate::text::prerender(&batch, scale);
+        let rasters = {
+            let mut state = self
+                .raster_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            crate::text::prerender(&batch, scale, &mut state)
+        };
         let sent = self.perf.load(Ordering::Relaxed).then(Instant::now);
         self.send(Message::Batch(batch, sent, rasters));
     }
@@ -229,6 +261,15 @@ pub(crate) struct Surface {
     pub(crate) root: NshView,
     /// Views by node id, and what mounting needs between items.
     pub(crate) mounter: RefCell<Mounter>,
+    /// The mounter's view table while it applies a scroll item
+    /// ([`Mounter::lend_views`]): the mounter is borrowed then, and the
+    /// scroll view looks up its sticky cells here.
+    pub(crate) lent_views: RefCell<Option<FxHashMap<NodeId, NshView>>>,
+    /// How many times a sticky cell was looked up by walking the scroll
+    /// view's subtree, with no view table at hand: a test hook
+    /// ([`crate::AppView::sticky_cell_walks`]).
+    #[cfg(feature = "dev")]
+    pub(crate) cell_walks: Cell<usize>,
     /// The native animation graph.
     pub(crate) anim: RefCell<UiAnimation>,
     /// Stacks, screens and modals.
@@ -236,9 +277,6 @@ pub(crate) struct Surface {
     /// The app's own windows (`Window.open`), by the dialog root each
     /// shows ([`crate::window`]).
     pub(crate) windows: RefCell<rustc_hash::FxHashMap<NodeId, crate::window::AppWindow>>,
-    /// The share menu showing and the share it started
-    /// ([`crate::share`]).
-    pub(crate) share: crate::share::Showing,
     /// Pointer input state ([`crate::input`]).
     pub(crate) input: crate::input::Input,
     /// The text selection ([`crate::text::Selected`]).
@@ -287,12 +325,16 @@ pub(crate) struct Surface {
     ticking: Cell<usize>,
     /// How many of the frame callbacks have only cosmetic work left (a
     /// scroll indicator fading out, keyframes repeating forever): what
-    /// [`Surface::animating`] does not count.
-    #[cfg(feature = "dev")]
+    /// [`Surface::moving`] and [`Surface::animating`] do not count.
     cosmetic_frames: Cell<usize>,
-    /// The model of a test session's app (`nsh test --target`).
+    /// The model of the app the agent's steps see: a test session's (`nsh
+    /// test --target`), or a development session's (`nsh test --attach`).
     #[cfg(feature = "dev")]
     test_model: RefCell<Option<std::sync::Arc<nsh_testing::agent::Model>>>,
+    /// Whether a test drives the app (`nsh test --target`), not only an
+    /// attached session's steps ([`Surface::testing`]).
+    #[cfg(feature = "dev")]
+    testing: Cell<bool>,
     /// The display link, once something wanted frames, and the root it
     /// was made from (it is made again from another window's:
     /// [`Surface::follow_windows`]).
@@ -348,6 +390,9 @@ pub(crate) struct Surface {
     /// The surface fills the standalone runner's window ([`crate::run_app`]),
     /// not a view of a host app.
     pub(crate) standalone: Cell<bool>,
+    /// The overlays shown beyond their windows, in panels of their own
+    /// ([`crate::popup`]).
+    pub(crate) popups: crate::popup::Popups,
     /// An embedded AppView opts out of painting a surface background
     /// ([`crate::AppOptions::transparent`]). Standalone windows instead
     /// track their live transparency in `main_window`.
@@ -379,6 +424,8 @@ pub(crate) struct Surface {
     pub(crate) file_drop: crate::file_drop::State,
     /// The GPU device and the shader views rendering ([`crate::shader`]).
     pub(crate) shaders: crate::shader::Shaders,
+    /// The GPU views ([`crate::gpu_view`]).
+    pub(crate) gpu: RefCell<crate::gpu_view::SurfaceGpu>,
 }
 
 /// A per-frame callback ([`Surface::add_frame_callback`]): gets the frame
@@ -408,8 +455,8 @@ impl From<bool> for Next {
 }
 
 impl Surface {
-    /// A surface with no app yet.
-    pub(crate) fn new(mtm: MainThreadMarker, environment: Environment) -> Rc<Surface> {
+    /// A surface with no app yet, not registered for the event monitors.
+    fn detached(mtm: MainThreadMarker, environment: Environment) -> Rc<Surface> {
         let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         let root = NshView::new(mtm, ROOT_ID, nsh_core::ViewKind::View);
         let surface = Rc::new(Surface {
@@ -417,10 +464,12 @@ impl Surface {
             mtm,
             root: root.clone(),
             mounter: RefCell::new(Mounter::new(root.clone())),
+            lent_views: RefCell::new(None),
+            #[cfg(feature = "dev")]
+            cell_walks: Cell::new(0),
             anim: RefCell::new(UiAnimation::default()),
             nav: RefCell::default(),
             windows: RefCell::default(),
-            share: Default::default(),
             input: Default::default(),
             selection: Default::default(),
             engine: RefCell::new(None),
@@ -439,10 +488,11 @@ impl Surface {
             frame_callbacks: RefCell::default(),
             background_frames: Cell::new(0),
             ticking: Cell::new(0),
-            #[cfg(feature = "dev")]
             cosmetic_frames: Cell::new(0),
             #[cfg(feature = "dev")]
             test_model: RefCell::default(),
+            #[cfg(feature = "dev")]
+            testing: Cell::new(false),
             link: RefCell::new(None),
             link_rate: Cell::new(None),
             link_screen_max: Cell::new(0.0),
@@ -461,6 +511,7 @@ impl Surface {
             resized: RefCell::default(),
             background: Cell::new(None),
             standalone: Cell::new(false),
+            popups: Default::default(),
             transparent: Cell::new(false),
             on_error: RefCell::new(None),
             on_hot_update_failed: RefCell::new(None),
@@ -476,18 +527,35 @@ impl Surface {
             main_window: Default::default(),
             window: Default::default(),
             shaders: Default::default(),
+            gpu: Default::default(),
         });
-        SURFACES.with(|s| s.borrow_mut().insert(key, Rc::downgrade(&surface)));
+        root.set_surface(Rc::downgrade(&surface));
+        surface
+    }
+
+    /// A surface with no app yet.
+    pub(crate) fn new(mtm: MainThreadMarker, environment: Environment) -> Rc<Surface> {
+        let surface = Self::detached(mtm, environment);
+        SURFACES.with(|s| s.borrow_mut().insert(surface.key, Rc::downgrade(&surface)));
         // CoreText's first use loads fonts and caches (tens of
         // milliseconds): done off the main thread before the first text.
         static PREWARM: std::sync::Once = std::sync::Once::new();
         PREWARM.call_once(|| {
             std::thread::spawn(crate::text::prewarm);
         });
-        root.set_surface(Rc::downgrade(&surface));
         crate::keyboard::install(&surface);
         crate::input::install(&surface);
         surface
+    }
+
+    /// A surface without the process-wide event monitors, for unit tests
+    /// that mount views without starting AppKit.
+    #[cfg(test)]
+    pub(crate) fn detached_for_tests(
+        mtm: MainThreadMarker,
+        environment: Environment,
+    ) -> Rc<Surface> {
+        Self::detached(mtm, environment)
     }
 
     /// The surface's key ([`Surface::with_key`]).
@@ -520,6 +588,7 @@ impl Surface {
             perf: self.perf_on.clone(),
             chunks: self.chunks.borrow().clone(),
             raster_scale: self.raster_scale.clone(),
+            raster_state: Mutex::default(),
         };
         *self.rx.borrow_mut() = Some(rx);
         *self.pending.borrow_mut() = pending;
@@ -595,9 +664,9 @@ impl Surface {
         self.resize_late.set(false);
         self.frame_callbacks.borrow_mut().clear();
         self.background_frames.set(0);
-        #[cfg(feature = "dev")]
         self.cosmetic_frames.set(0);
         crate::shader::clear(self);
+        crate::gpu_view::clear(self);
     }
 
     /// Calls `f` with the engine's control, if an app runs.
@@ -694,6 +763,7 @@ impl Surface {
             s.frame.size.width.0 = width;
             s.frame.size.height.0 = height;
         }
+        crate::shader::root_resized(self, &self.root);
         self.control(|c| c.resize(Size::new(Points(width), Points(height))));
         self.window_environment();
         crate::navigation::surface_resized(self, width, height);
@@ -708,10 +778,7 @@ impl Surface {
     /// batches are being applied or the windows are borrowed: a resize
     /// from there would apply batches inside them.
     pub(crate) fn await_layout(self: &Rc<Self>, id: NodeId, size: Size<Points>) {
-        if self.resize_late.get()
-            || self.mounter.try_borrow_mut().is_err()
-            || self.windows.try_borrow_mut().is_err()
-        {
+        if self.mounter.try_borrow_mut().is_err() || self.windows.try_borrow_mut().is_err() {
             return;
         }
         let Some(rx) = self.rx.borrow().clone() else {
@@ -720,27 +787,42 @@ impl Surface {
         if self.control.borrow().is_none() {
             return;
         }
+        // An engine behind is not waited for, but what it finished since
+        // the last step is applied now: in AppKit's animated resizes the
+        // main queue does not drain, and a missed deadline left the content
+        // at that step's size until the animation ended (#4353).
+        let late = self.resize_late.get();
         let deadline = Instant::now() + RESIZE_WAIT;
         let monitor = self.perf.borrow().clone();
         let mut applied = false;
         // Measured as main-thread work: the wait is part of the frame.
         self.measure(true, || {
             quiet(|| {
-                // What waited for a frame comes before the new layout.
-                let queued = std::mem::take(&mut *self.queued.borrow_mut());
-                for message in queued {
-                    applied |= self.handle(message, monitor.as_deref());
-                }
+                // What waited for a frame comes before the new layout:
+                // one at a time, as in [`Surface::drain`], for a nested
+                // pass takes what follows.
                 loop {
-                    let Ok(message) = rx.recv_deadline(deadline) else {
-                        self.resize_late.set(true);
+                    let Some(message) = self.queued.borrow_mut().pop_front() else {
                         break;
                     };
-                    let done = matches!(message, Message::Resized(i, s) if i == id && s == size);
                     applied |= self.handle(message, monitor.as_deref());
-                    if done {
+                }
+                let mut done = false;
+                while !done {
+                    let message = match late {
+                        true => rx.try_recv().ok(),
+                        false => rx.recv_deadline(deadline).ok(),
+                    };
+                    let Some(message) = message else {
                         break;
-                    }
+                    };
+                    done = matches!(message, Message::Resized(i, s) if i == id && s == size);
+                    applied |= self.handle(message, monitor.as_deref());
+                }
+                // Only the layout at this size catches the engine up: one
+                // of an earlier step, applied above, does not.
+                if !done {
+                    self.resize_late.set(true);
                 }
                 if applied {
                     self.write_animations();
@@ -789,13 +871,21 @@ impl Surface {
         let monitor = self.perf.borrow().clone();
         let start = monitor.as_ref().map(|_| Instant::now());
         self.pending.borrow().store(false, Ordering::Release);
-        let messages: Vec<Message> = match &*self.rx.borrow() {
-            Some(rx) => rx.try_iter().collect(),
-            None => return,
+        let Some(rx) = self.rx.borrow().clone() else {
+            return;
         };
         let mut applied = false;
         quiet(|| {
-            for message in messages {
+            // Taken one at a time, never collected first: applying one may
+            // wait for a layout in a nested pass that reads what follows
+            // (a window AppKit resizes as it shows, [`Surface::await_layout`],
+            // #4389), and what this pass would then apply after it is older
+            // than what it already applied. What came by the start is all
+            // this pass takes, so a busy engine cannot hold it.
+            for _ in 0..rx.len() {
+                let Ok(message) = rx.try_recv() else {
+                    break;
+                };
                 // A batch waits while the platform's own animations run;
                 // whatever follows a waiting batch waits behind it, which
                 // keeps the order (a frame request only sets a flag).
@@ -805,7 +895,11 @@ impl Surface {
                     _ => !self.queued.borrow().is_empty(),
                 };
                 if wait {
-                    self.queued.borrow_mut().push_back(message);
+                    let mut queued = self.queued.borrow_mut();
+                    if let Message::Batch(_, _, rasters) = &message {
+                        supersede(&mut queued, rasters);
+                    }
+                    queued.push_back(message);
                     continue;
                 }
                 applied |= self.handle(message, monitor.as_deref());
@@ -857,8 +951,13 @@ impl Surface {
                     f();
                 }
             }
-            Message::Resized(..) => self.resize_late.set(false),
-            Message::Run(task) => task.run(),
+            Message::Resized(id, size) => {
+                self.resize_late.set(false);
+                crate::window::laid_out(self, id, size);
+            }
+            // A module's main-thread function: this surface is current
+            // while it runs (`crate::native_view`, `crate::presenting_view`).
+            Message::Run(task) => crate::presenting::run_for(Rc::downgrade(self), || task.run()),
             Message::LoadChunk(id) => {
                 // The chunk's file name is its id: `is_chunk_name`
                 // (nsh-js) restricted it to a plain `<stem>.js`, so this
@@ -933,33 +1032,37 @@ impl Surface {
             }
         }
         self.mounter.borrow_mut().end_batch(self);
-        crate::text_input::warm_later(self);
         if let Some(window) = self.root.ns().window() {
             self.set_raster_scale(window.backingScaleFactor());
         }
-        crate::access::batch_applied();
-        crate::window::batch_applied(self);
+        // Before a window shows: AppKit may resize it as it does, and the
+        // batches of its new layout apply then ([`Surface::await_layout`]).
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.test_model.borrow() {
             model.apply(batch);
         }
+        crate::access::batch_applied();
+        crate::window::batch_applied(self);
+        crate::popup::sync(self);
     }
 
     /// Writes the animated values to the views and reports finished
     /// animations.
     pub(crate) fn write_animations(&self) {
-        let (finished, moved) = {
+        let (finished, mut moved) = {
             let mut anim = self.anim.borrow_mut();
             anim.write(&self.mounter.borrow());
             let mut moved = Vec::new();
             anim.write_components(
-                |id| crate::native::has_component(self, id),
+                |id| crate::native::has_component(self, id) || crate::gpu_view::has(self, id),
                 |id, name, value| moved.push((id, std::sync::Arc::<str>::from(name), value)),
             );
             (std::mem::take(&mut anim.finished), moved)
         };
         // Shaders whose animated uniforms moved render from the next frame.
         crate::shader::wake(self);
+        // GPU views' renderers take theirs on the render thread.
+        crate::gpu_view::animated(self, &mut moved);
         // No surface state borrowed while the app's components run.
         crate::native::component_animated(self, moved);
         crate::scroll::pin_animated_sticky(self);
@@ -999,17 +1102,22 @@ impl Surface {
         });
     }
 
-    /// Whether something on the surface moves or is about to: batches
-    /// waiting, a frame JS asked for, the animation graph, the platform's
-    /// own animations (transitions, navigation, scroll glides, keyframes),
-    /// or a mouse button held (a drag, a gesture). Costly one-time work
-    /// waits for none of it ([`when_idle`]).
+    /// Whether something on the surface moves and will stop, or is about
+    /// to: batches waiting, a frame JS asked for, the animation graph's
+    /// animations that end, the platform's own animations (transitions,
+    /// navigation, scroll glides, keyframes that end), or a mouse button
+    /// held (a drag, a gesture). Costly one-time work waits for it
+    /// ([`when_idle`]). What repeats forever (a spinner's keyframes, a
+    /// looping animated value) or only fades (a scroll indicator) is not
+    /// counted: it never stops, so waiting for it would only delay the
+    /// work (a web view's first load by [`crate::native`]'s `LOAD_WAIT`
+    /// each time, a warm-up for good).
     pub(crate) fn moving(&self) -> bool {
         !self.queued.borrow().is_empty()
             || self.js_frame.get()
-            || self.anim.borrow().animating()
+            || self.anim.borrow().finishing()
             || self.frame_callbacks.borrow().len() + self.ticking.get()
-                > self.background_frames.get()
+                > self.background_frames.get() + self.cosmetic_frames.get()
             || objc2_app_kit::NSEvent::pressedMouseButtons() != 0
     }
 
@@ -1028,14 +1136,9 @@ impl Surface {
     /// repeating forever, a spinner, which never end) or no longer is; it
     /// ends with `on` false.
     pub(crate) fn cosmetic_frame(&self, on: bool) {
-        #[cfg(feature = "dev")]
-        {
-            let n = self.cosmetic_frames.get();
-            self.cosmetic_frames
-                .set(if on { n + 1 } else { n.saturating_sub(1) });
-        }
-        #[cfg(not(feature = "dev"))]
-        let _ = on;
+        let n = self.cosmetic_frames.get();
+        self.cosmetic_frames
+            .set(if on { n + 1 } else { n.saturating_sub(1) });
     }
 
     /// Whether a native animation runs: the graph's (not one looping
@@ -1048,13 +1151,21 @@ impl Surface {
         self.anim.borrow().finishing()
             || self.frame_callbacks.borrow().len() > self.cosmetic_frames.get()
             || !self.queued.borrow().is_empty()
+            || self.native.hosted_content_loading()
     }
 
-    /// Keeps the model `nsh test --target` steps see of the app
+    /// Keeps the model the agent's steps see of the app
     /// ([`nsh_testing::agent::Model`]): every batch applied and every error
-    /// go to it from now on.
+    /// go to it from now on. `testing`: a test drives the app (`nsh test
+    /// --target`, [`Surface::testing`]); otherwise `nsh test --attach` may
+    /// drive it as it runs.
     #[cfg(feature = "dev")]
-    pub(crate) fn set_test_model(&self, model: Option<std::sync::Arc<nsh_testing::agent::Model>>) {
+    pub(crate) fn set_test_model(
+        &self,
+        model: Option<std::sync::Arc<nsh_testing::agent::Model>>,
+        testing: bool,
+    ) {
+        self.testing.set(testing && model.is_some());
         *self.test_model.borrow_mut() = model;
     }
 
@@ -1084,6 +1195,15 @@ impl Surface {
     /// that shows ([`crate::window::link_root`]): the window it followed
     /// may have hidden, closed or been covered since it last ran, and its
     /// link would not fire.
+    /// Whether the surface's display link is currently unpaused and ticking.
+    #[cfg(feature = "dev")]
+    pub(crate) fn display_link_running(&self) -> bool {
+        self.link
+            .borrow()
+            .as_ref()
+            .is_some_and(|l| !l.link.isPaused())
+    }
+
     pub(crate) fn ensure_ticking(self: &Rc<Self>) {
         if !self.wants_frames() {
             if self.perf.borrow().is_none() {
@@ -1335,7 +1455,7 @@ impl Surface {
     /// Whether `nsh test --target` drives the app ([`Surface::set_test_model`]).
     pub(crate) fn testing(&self) -> bool {
         #[cfg(feature = "dev")]
-        return self.test_model.borrow().is_some();
+        return self.testing.get();
         #[cfg(not(feature = "dev"))]
         false
     }
@@ -1377,19 +1497,21 @@ impl Surface {
         if self.applying.get() {
             return;
         }
-        self.last_tick.set(objc2_quartz_core::CACurrentMediaTime());
+        let clock = objc2_quartz_core::CACurrentMediaTime();
+        self.last_tick.set(clock);
         let Some(monitor) = self.perf.borrow().clone() else {
             return quiet(|| self.tick(now, drawn));
         };
         let start = Instant::now();
         let dirty = self.wants_frames();
         quiet(|| self.tick(now, drawn));
-        let cost = start.elapsed();
+        let ticked = Instant::now();
+        let cost = ticked.duration_since(start);
         monitor.record_work(cost, dirty);
         crate::fps::ticked(cost);
         monitor.vsync(
-            Instant::now(),
-            std::time::Duration::from_secs_f64(period.max(0.0)),
+            vsync_at(start, clock, now, drawn, ticked),
+            Duration::from_secs_f64(period.max(0.0)),
         );
     }
 
@@ -1397,12 +1519,17 @@ impl Surface {
     /// ([`nsh_core::animation::Animator::tick_frame`]).
     fn tick(self: &Rc<Self>, now: f64, drawn: bool) {
         let applied = self.apply_queued(FRAME_BATCHES);
-        if self.anim.borrow().animating() {
+        let ticked = if self.anim.borrow().animating() {
             if drawn {
                 self.anim.borrow_mut().tick_frame(now);
             } else {
                 self.anim.borrow_mut().tick(now);
             }
+            true
+        } else {
+            false
+        };
+        if applied || ticked {
             self.write_animations();
         }
         let callbacks = std::mem::take(&mut *self.frame_callbacks.borrow_mut());
@@ -1430,7 +1557,7 @@ impl Surface {
         // only a move can show a view put off. A transform counts only
         // when its subtree has deferred drawing or placement, so an
         // endless animation elsewhere does not force a pass every frame.
-        if applied || crate::sight::moves() != self.revisited.get() {
+        if applied || self.needs_revisit() {
             self.revisit();
         }
         // A pad hosted above its input's transforms takes the place those
@@ -1456,9 +1583,6 @@ impl Surface {
             };
             applied |= self.handle(message, monitor.as_deref());
         }
-        if applied {
-            self.write_animations();
-        }
         applied
     }
 
@@ -1476,6 +1600,22 @@ impl Surface {
         }
         if !on {
             self.revisit();
+        }
+    }
+
+    /// Whether something that can show a deferred view moved since the last
+    /// revisit pass, or a view was queued while a batch held the mounter.
+    pub(crate) fn needs_revisit(&self) -> bool {
+        crate::sight::moves() != self.revisited.get() || !self.resized.borrow().is_empty()
+    }
+
+    /// Runs [`Self::revisit`] inside [`quiet`] only when
+    /// [`Self::needs_revisit`] holds, so input events that queue work for the
+    /// next display-link tick (such as resampled trackpad scrolls) do not force
+    /// a redundant pass.
+    pub(crate) fn revisit_if_moved(&self) {
+        if self.needs_revisit() {
+            quiet(|| self.revisit());
         }
     }
 
@@ -1595,9 +1735,63 @@ fn keeper_runs_frame(at: f64, scheduled: f64, last_tick: f64) -> bool {
     last_tick < at || last_tick <= scheduled
 }
 
+/// When the performance monitor counts a frame's refresh
+/// ([`nsh_engine::perf::PerfMonitor::vsync`]): a display link frame at the
+/// link's timestamp `now` (`CACurrentMediaTime`'s clock), as an `Instant`
+/// from `entry` and `clock`, read together when the frame began; so the
+/// gaps between frames are whole refreshes, a skipped one a gap of two,
+/// however long each frame's tick took. A frame a deadline ran without
+/// the link keeps the time its tick ended (`ticked`).
+fn vsync_at(entry: Instant, clock: f64, now: f64, drawn: bool, ticked: Instant) -> Instant {
+    if !drawn {
+        return ticked;
+    }
+    let since = clock - now;
+    let at = if since >= 0.0 {
+        entry.checked_sub(Duration::from_secs_f64(since))
+    } else {
+        entry.checked_add(Duration::from_secs_f64(-since))
+    };
+    at.unwrap_or(entry)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{frame_rate_range, keeper_runs_frame, keeper_wait};
+    use std::time::{Duration, Instant};
+
+    use nsh_engine::perf::PerfMonitor;
+
+    use super::{frame_rate_range, keeper_runs_frame, keeper_wait, vsync_at};
+
+    #[test]
+    fn vsync_gaps_follow_display_timestamps() {
+        // The display link fires for refreshes exactly 1/120 s apart, a
+        // little after each (0-1 ms), and the frames' ticks cost 0-3 ms:
+        // the gaps are the refreshes', whatever the ticks cost.
+        let monitor = PerfMonitor::new();
+        let period = 1.0 / 120.0;
+        let origin = Instant::now();
+        let clock_origin = 1000.0;
+        let instant = |clock: f64| origin + Duration::from_secs_f64(clock - clock_origin);
+        for i in 0..200u32 {
+            let now = clock_origin + f64::from(i) * period;
+            let clock = now + f64::from(i % 7) * 0.000_15;
+            let cost = Duration::from_micros(u64::from(i * 1103 % 3000));
+            let entry = instant(clock);
+            monitor.record_work(cost, true);
+            let at = vsync_at(entry, clock, now, true, entry + cost);
+            monitor.vsync(at, Duration::from_secs_f64(period));
+        }
+        let snapshot = monitor.snapshot();
+        let p95 = snapshot.frame_interval.p95.as_secs_f64() * 1000.0;
+        assert!((p95 - 8.33).abs() <= 0.05, "gap p95 {p95:.3} ms");
+        assert_eq!(snapshot.dropped, 0.0);
+        // A frame the link gave without a refresh (a deadline's) is timed
+        // when it ran.
+        let entry = instant(2000.0);
+        let ticked = entry + Duration::from_millis(2);
+        assert_eq!(vsync_at(entry, 2000.0, 2000.0, false, ticked), ticked);
+    }
 
     #[test]
     fn a_deadline_left_in_the_past_does_not_spin_its_timer() {

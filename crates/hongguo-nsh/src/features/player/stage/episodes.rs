@@ -207,7 +207,7 @@ fn grid(state: MenuState, busy: Memo<bool>, action: impl Fn(MenuAction) + Copy +
             },
         ))
         .child(dynamic(move || {
-            virtual_list(
+            list(
                 move || slice.with(Vec::len),
                 move |at| {
                     let episode =
@@ -281,7 +281,7 @@ fn season_list(state: MenuState, action: impl Fn(MenuAction) + Copy + 'static) -
             },
         ))
         .child(dynamic(move || {
-            virtual_list(
+            list(
                 move || state.seasons.items.with(Vec::len),
                 move |at| {
                     let season = computed(move || {

@@ -31,7 +31,7 @@
 
 use super::{
     Core, Key, Kind, NO_KEY, ScrollState, dirty,
-    list::{Outer, PendingScroll, StickyRange, ignored, replay},
+    list::{Outer, PendingScroll, StickyRange, ignored, push_pending, replay},
 };
 use crate::{
     ListViewport,
@@ -51,6 +51,73 @@ pub(super) struct Asked {
     by: f32,
 }
 
+/// Declared main-axis scroll range `(min, max)` of an outer scroll view or
+/// list (`None` before its viewport has been laid out).
+pub(super) fn scroll_bounds(node: &super::Node) -> Option<(f32, f32)> {
+    if let Some(own) = node.list.as_ref() {
+        return Some(own.offset_limits());
+    }
+    let scroll = node.scroll.as_ref()?;
+    let inset = scroll.behavior.content_inset;
+    let (lead, trail, viewport, content) = if scroll.horizontal {
+        (
+            inset.left.0,
+            inset.right.0,
+            node.frame.size.width.0,
+            scroll.content.map(|c| c.width.0),
+        )
+    } else {
+        (
+            inset.top.0,
+            inset.bottom.0,
+            node.frame.size.height.0,
+            scroll.content.map(|c| c.height.0),
+        )
+    };
+    if viewport.is_nan() {
+        return None;
+    }
+    let min = -lead;
+    let max = (content.unwrap_or(viewport) + trail - viewport).max(min);
+    Some((min, max))
+}
+
+fn clamp_bounds(offset: f32, bounds: Option<(f32, f32)>) -> f32 {
+    match bounds {
+        Some((min, max)) => offset.clamp(min, max),
+        None => offset,
+    }
+}
+
+impl Asked {
+    /// Where `at` ends up with the asked scroll applied.
+    pub(super) fn target(&self, at: f32, bounds: Option<(f32, f32)>) -> f32 {
+        match self.to {
+            Some((to, _)) => clamp_bounds(to + self.by, bounds),
+            None => at + self.by,
+        }
+    }
+
+    /// Where `at` shows once the instant asked scroll is applied: an
+    /// animated scroll not applied yet has not moved the content.
+    pub(super) fn shown(&self, at: f32, bounds: Option<(f32, f32)>) -> f32 {
+        match self.to {
+            Some((to, false)) => clamp_bounds(to + self.by, bounds),
+            _ => at + self.by,
+        }
+    }
+
+    /// Accumulated unclamped target of an instant outer `ScrollTo`, if one is
+    /// queued (for reconciling an outer list's logical offset after its bounds
+    /// refresh in a later layout round).
+    pub(super) fn instant_target(&self) -> Option<f32> {
+        match self.to {
+            Some((to, false)) => Some(to + self.by),
+            _ => None,
+        }
+    }
+}
+
 /// What a parent-viewport list is virtualized against in this update.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct OuterInput {
@@ -58,10 +125,12 @@ pub(super) struct OuterInput {
     pub(super) view: Key,
     /// Where the list's content starts in the view's content.
     pub(super) start: f32,
-    /// The view's offset, its pending scrolls included.
+    /// The offset the view's scrolls go to, its pending scrolls included.
     pub(super) offset: f32,
     /// Its viewport's size.
     pub(super) viewport: f32,
+    /// The earliest offset it scrolls to (negative under a leading inset).
+    pub(super) min: f32,
     /// The furthest it scrolls.
     pub(super) max: f32,
     /// None of the scrolls issued to it is pending.
@@ -93,22 +162,22 @@ fn spacer_style(horizontal: bool, len: f32) -> taffy::Style {
     }
 }
 
-/// The main-axis offset of a plain scroll view: the reported one with the
-/// scrolls not applied yet and the ones asked this commit.
-fn scroll_offset(scroll: &ScrollState) -> f32 {
+/// The main-axis offset a plain scroll view's lists virtualize against:
+/// the reported one with every scroll not applied yet (an animated one's
+/// target included, so the rows it goes to render) and the ones asked
+/// this commit. What shows meanwhile is `Core::content_offset`'s.
+fn scroll_offset(node: &super::Node) -> f32 {
+    let scroll = node.scroll.as_ref().expect("scroll");
     let reported = if scroll.horizontal {
         scroll.offset.0
     } else {
         scroll.offset.1
     };
-    let mut at = replay(reported, &scroll.pending);
-    if let Some(asked) = &scroll.asked {
-        if let Some((to, _)) = asked.to {
-            at = to;
-        }
-        at += asked.by;
-    }
-    at
+    let at = replay(reported, &scroll.pending);
+    scroll
+        .asked
+        .as_ref()
+        .map_or(at, |asked| asked.target(at, scroll_bounds(node)))
 }
 
 impl<M: TextEngine> Core<M> {
@@ -468,33 +537,35 @@ impl<M: TextEngine> Core<M> {
             k = n.parent;
         }
         let view = &self.nodes[outer.view as usize];
-        let (offset, viewport, max, settled) = if !outer.scrolls {
+        let (offset, viewport, min, max, settled) = if !outer.scrolls {
             let size = if outer.view == self.root {
                 self.viewport
             } else {
                 let l = self.rounded_layout(view.layout?);
                 crate::geometry::size_pt(l.size.width, l.size.height)
             };
-            (0.0, main(size.width, size.height), 0.0, true)
+            (0.0, main(size.width, size.height), 0.0, 0.0, true)
         } else {
             let scroll = view.scroll.as_ref()?;
             match view.list.as_ref() {
-                Some(own) => (
-                    own.offset,
-                    own.viewport,
-                    (own.content_len() - own.viewport).max(0.0),
-                    own.settled() && scroll.asked.is_none(),
-                ),
+                Some(own) => {
+                    let (min, max) = own.offset_limits();
+                    (
+                        own.offset,
+                        own.viewport,
+                        min,
+                        max,
+                        own.settled() && scroll.asked.is_none(),
+                    )
+                }
                 None => {
                     let viewport = main(view.frame.size.width, view.frame.size.height);
-                    if viewport.is_nan() {
-                        return None;
-                    }
-                    let content = scroll.content.map_or(viewport, |c| main(c.width, c.height));
+                    let (min, max) = scroll_bounds(view)?;
                     (
-                        scroll_offset(scroll),
+                        scroll_offset(view),
                         viewport,
-                        (content - viewport).max(0.0),
+                        min,
+                        max,
                         scroll.pending.is_empty() && scroll.asked.is_none(),
                     )
                 }
@@ -505,6 +576,7 @@ impl<M: TextEngine> Core<M> {
             start,
             offset,
             viewport,
+            min,
             max,
             settled,
             inset,
@@ -537,12 +609,10 @@ impl<M: TextEngine> Core<M> {
         asked.by += by;
         if let Some(own) = node.list.as_mut() {
             // A list of its own moves its window as for its own commands.
-            if let Some((to, animated)) = to
-                && !animated
-            {
-                own.jump(to);
+            match asked.to {
+                Some((to, false)) => own.jump(own.clamped(to + asked.by)),
+                _ => own.offset += by,
             }
-            own.offset += by;
             own.dirty = true;
         }
         self.dependents_dirty(view);
@@ -585,6 +655,7 @@ impl<M: TextEngine> Core<M> {
             };
             let horizontal = scroll.horizontal;
             let content_item = scroll.content_item.filter(|&(b, _)| b == batch);
+            let bounds = scroll_bounds(&self.nodes[view as usize]);
             let along = |v: f32| {
                 if horizontal {
                     (Points(v), Points::ZERO)
@@ -592,42 +663,63 @@ impl<M: TextEngine> Core<M> {
                     (Points::ZERO, Points(v))
                 }
             };
-            if let Some((to, animated)) = asked.to {
+            // Emit relative compensation before any `ScrollTo` so mount order
+            // always matches issued sequence numbers: an instant `ScrollTo`
+            // absorbs `asked.by` into one clamped jump, while an animated
+            // `ScrollTo` starts from the compensated offset and lands at the
+            // clamped `to + asked.by`.
+            let (to, by) = match asked.to {
+                Some((to, animated)) => (
+                    Some((clamp_bounds(to + asked.by, bounds), animated)),
+                    if animated { asked.by } else { 0.0 },
+                ),
+                None => (None, asked.by),
+            };
+            if by != 0.0 {
+                let node = &mut self.nodes[view as usize];
                 match node.list.as_mut() {
-                    Some(own) => own.issue_scroll_to(to),
-                    None => issue(scroll, PendingScroll::To(to)),
+                    Some(own) => own.issue_scroll_by(by),
+                    None => issue(node.scroll.as_mut().expect("scroll"), PendingScroll::By(by)),
+                }
+                let (dx, dy) = along(by);
+                let item = MountItem::ScrollBy { id, dx, dy };
+                let before = (by < 0.0)
+                    .then_some(content_item)
+                    .flatten()
+                    .and_then(|(_, i)| {
+                        let start = i.max(self.after_mounted_scroll(id));
+                        let at = self.mount.get(start..)?.iter().position(
+                            |m| matches!(m, MountItem::ScrollContent { id: c, .. } if *c == id),
+                        )?;
+                        Some(start + at)
+                    });
+                match before {
+                    Some(at) => self.mount.insert(at, item),
+                    None => self.mount.push(item),
+                }
+            }
+            if let Some((to, animated)) = to {
+                let node = &mut self.nodes[view as usize];
+                match node.list.as_mut() {
+                    Some(own) => {
+                        if !animated {
+                            own.jump(to);
+                        }
+                        own.issue_scroll_to(to, animated);
+                    }
+                    None => issue(
+                        node.scroll.as_mut().expect("scroll"),
+                        PendingScroll::To {
+                            offset: to,
+                            animated,
+                        },
+                    ),
                 }
                 let (x, y) = along(to);
                 self.mount.push(MountItem::Command {
                     id,
                     command: Command::ScrollTo { x, y, animated },
                 });
-            }
-            if asked.by != 0.0 {
-                let node = &mut self.nodes[view as usize];
-                match node.list.as_mut() {
-                    Some(own) => own.issue_scroll_by(asked.by),
-                    None => issue(
-                        node.scroll.as_mut().expect("scroll"),
-                        PendingScroll::By(asked.by),
-                    ),
-                }
-                let (dx, dy) = along(asked.by);
-                let item = MountItem::ScrollBy { id, dx, dy };
-                let before =
-                    (asked.by < 0.0)
-                        .then_some(content_item)
-                        .flatten()
-                        .and_then(|(_, i)| {
-                            let at = self.mount.get(i..)?.iter().position(
-                                |m| matches!(m, MountItem::ScrollContent { id: c, .. } if *c == id),
-                            )?;
-                            Some(i + at)
-                        });
-                match before {
-                    Some(at) => self.mount.insert(at, item),
-                    None => self.mount.push(item),
-                }
             }
         }
     }
@@ -723,7 +815,7 @@ fn issue(scroll: &mut ScrollState, pending: PendingScroll) {
         }
     }
     if !scroll.dependents.is_empty() {
-        scroll.pending.push((scroll.issued, pending));
+        push_pending(&mut scroll.pending, scroll.issued, pending);
     }
 }
 

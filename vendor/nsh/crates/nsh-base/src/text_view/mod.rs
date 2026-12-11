@@ -6,7 +6,7 @@ mod common;
 pub mod document;
 mod extension;
 mod formula;
-mod highlight;
+pub(crate) mod highlight;
 mod html;
 mod markdown;
 #[cfg(feature = "math")]
@@ -21,20 +21,23 @@ mod view;
 #[cfg(all(feature = "math", target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use self::formula::install as install_math;
+pub(crate) use self::parts::{merge_styles, state_part_style};
 pub use self::{
     document::{
         Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, ImageLength,
         Inline, ListItem, Table, TableCell,
     },
     extension::{
-        MarkdownExtension, MarkdownOptions, MarkdownPlugin, MarkdownPlugins, ParseContext, Parser,
-        mdast,
+        ConversionId, MarkdownExtension, MarkdownOptions, MarkdownPlugin, MarkdownPlugins,
+        ParseContext, Parser, mdast,
     },
+    markdown::MarkdownStream,
     parts::{PartStyle, TextViewClasses, TextViewPart, TextViewParts, TextViewStyles},
     selection::{TextSelectionFormat, TextSelectionOptions},
     view::{
         CodeHighlighter, TextView, TextViewApi, TextViewCodeAction, TextViewCodeActionEvent,
-        TextViewElement, TextViewEvent, TextViewLinkPressEvent, TextViewLinks, TextViewMath,
+        TextViewContextMenuSelectEvent, TextViewElement, TextViewEvent, TextViewImageContext,
+        TextViewImageLink, TextViewLinkPressEvent, TextViewLinks, TextViewMath, TextViewMenuItem,
         TextViewProps, TextViewSelectionEvent, TextViewTaskPressEvent, text_view,
     },
 };

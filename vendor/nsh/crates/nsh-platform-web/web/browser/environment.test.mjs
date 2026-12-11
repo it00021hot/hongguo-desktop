@@ -34,7 +34,7 @@ const settings = (changes = {}) => ({
 /** What the engine sends (`set_environment` in `src/browser/engine.rs`). */
 const engine = (changes = {}) => ({
   horizontalSizeClass: "compact", verticalSizeClass: "regular",
-  window: { width: 390, height: 844 }, safeArea: { top: 0, right: 0, bottom: 0, left: 0 },
+  window: { width: 390, height: 844 }, safeArea: { top: 0, right: 0, bottom: 0, left: 0 }, reservedRegions: [],
   titleBar: { height: 0, left: 0, right: 0 }, keyboard: { height: 0, duration: 250 },
   colorScheme: "light", fontScale: 1, rtl: false, reduceMotion: false, pixelRatio: 2, screenReader: false,
   locale: "de-AT", host: false, lifecycle: "active", shaders: true, wakeCount: 0, localeSettings: settings(),
@@ -69,6 +69,21 @@ test("the environment serves every export of nsh/device and nsh/accessibility", 
       assert.equal(namespace[name], env.api[name], `${specifier}'s \`${name}\` is nsh's`);
     }
   }
+});
+
+test("the input modality is the engine's, none before any input", () => {
+  const { env, writes } = environment();
+  assert.equal(env.api.inputModality(), null);
+  env.setInputModality("pointer");
+  assert.equal(env.modules["nsh/device"].inputModality(), "pointer");
+  env.setInputModality("keyboard");
+  assert.equal(env.api.inputModality(), "keyboard");
+  // A report of the same input writes nothing; the environment leaves it.
+  env.setInputModality("keyboard");
+  env.update(engine());
+  assert.equal(env.api.inputModality(), "keyboard");
+  assert.deepEqual(writes.slice(0, 2), ["pointer", "keyboard"]);
+  assert.equal(writes.filter(value => value === "keyboard").length, 1);
 });
 
 test("the browser reports no system wakes", () => {
@@ -122,6 +137,21 @@ test("the network is the engine's", () => {
   const before = writes.length;
   env.update(engine({ network: { ...offline } }));
   assert.equal(writes.length, before);
+});
+
+test("the reserved regions are the engine's", () => {
+  const { env, writes } = environment();
+  // None before the engine reports, as natively.
+  assert.deepEqual(env.api.reservedRegions(), []);
+  const fold = () => [{ kind: "division", bounds: { origin: { x: 460, y: 0 }, size: { width: 31, height: 669 } } }];
+  env.update(engine({ reservedRegions: fold() }));
+  assert.deepEqual(env.modules["nsh/device"].reservedRegions(), fold());
+  // The same regions again write nothing, down to their bounds' origins.
+  const before = writes.length;
+  env.update(engine({ reservedRegions: fold() }));
+  assert.equal(writes.length, before);
+  env.update(engine());
+  assert.deepEqual(env.api.reservedRegions(), []);
 });
 
 test("whether shaders draw is the engine's", () => {
@@ -201,6 +231,19 @@ test("platform.select checks platform.name before platform.os and reads a built-
   assert.equal(env.api.platform.select({ web: "w", native: "n", default: "d" }), "n");
 });
 
+test("select taken out of platform picks the same value as platform.select before and after an update", () => {
+  const { env } = environment();
+  const { platform } = env.api;
+  const { select } = platform;
+  const web = { web: "w", desktop: "d", default: "-" };
+  assert.equal(select(web), platform.select(web));
+
+  env.update(engine({
+    platform: { name: "miniprogram", os: "ios", version: "18.0", idiom: "phone", desktop: false, appleKeyboard: true },
+  }));
+  const miniprogram = { miniprogram: "mp", ios: "i", mobile: "m", native: "n", default: "d" };
+  assert.equal(select(miniprogram), platform.select(miniprogram));
+});
 
 test("size classes follow the engine, with no write for a resize inside one class", () => {
   const { env, writes } = environment();

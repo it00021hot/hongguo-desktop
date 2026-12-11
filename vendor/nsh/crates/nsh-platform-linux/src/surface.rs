@@ -28,7 +28,7 @@ use std::{
 };
 
 use crossbeam_channel::{Receiver, Sender};
-use gtk4::{self as gtk, glib, prelude::*};
+use gtk4::{self as gtk, gdk, glib, prelude::*};
 use nsh_core::{EventKind, EventPayload, MountBatch, MountItem, NodeId, Points, ROOT_ID, Size};
 use nsh_engine::{Engine, EngineConfig, EngineControl, Environment, MainThreadTask, MountSink};
 use rustc_hash::FxHashMap;
@@ -54,6 +54,9 @@ enum Message {
     /// A function the app runs on the main thread
     /// ([`MountSink::run_on_main_thread`]), after the batches before it.
     Run(MainThreadTask),
+    /// The engine laid root `id` out at a size ([`MountSink::root_resized`]),
+    /// after the batch that came of it.
+    RootResized(NodeId, Size<Points>),
 }
 
 thread_local! {
@@ -68,6 +71,42 @@ static NEXT_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// ([`Surface::keep_deadline`], seconds): more than a frame, so while the
 /// window shows the frame clock's frame always comes first.
 const LATE: f64 = 0.05;
+
+/// A frame clock [`Surface::answer_before_paint`] runs on, and whether
+/// input came since its last frame.
+type AnsweredClock = (glib::WeakRef<gdk::FrameClock>, Rc<Cell<bool>>);
+
+/// How long a frame with refresh interval `refresh_us` waits for the engine's
+/// answer to input ([`Surface::answer_before_paint`]).
+///
+/// While animations or scroll glides are ticking (`animating`), the wait stays
+/// tight (at most 3 ms and 40% of the refresh) so the frame still makes its
+/// refresh. When the window is idle, waiting up to 75% of the refresh
+/// (clamped to 4–6 ms) lets single-shot click/key responses land in the same
+/// frame instead of spilling into the next.
+fn answer_budget_for(refresh_us: u64, animating: bool) -> Duration {
+    if animating {
+        let budget = Duration::from_millis(3);
+        if refresh_us == 0 {
+            return budget;
+        }
+        return budget.min(Duration::from_micros(refresh_us * 2 / 5));
+    }
+    if refresh_us == 0 {
+        return Duration::from_millis(6);
+    }
+    Duration::from_micros((refresh_us * 3 / 4).clamp(4_000, 6_000))
+}
+
+/// How long a frame of `clock` waits for the engine's answer to input
+/// ([`Surface::answer_before_paint`]).
+fn answer_budget(clock: &gdk::FrameClock, animating: bool) -> Duration {
+    let refresh = clock
+        .current_timings()
+        .map_or(0, |t| t.refresh_interval())
+        .max(0) as u64;
+    answer_budget_for(refresh, animating)
+}
 
 /// Forwards batches from the engine thread to the main thread.
 struct Sink {
@@ -112,6 +151,10 @@ impl MountSink for Sink {
     fn run_on_main_thread(&self, task: MainThreadTask) {
         self.send(Message::Run(task));
     }
+
+    fn root_resized(&self, id: NodeId, size: Size<Points>) {
+        self.send(Message::RootResized(id, size));
+    }
 }
 
 /// Called when the app reports a fatal error (development hosts show it).
@@ -134,9 +177,17 @@ pub(crate) struct Surface {
     /// What the main window keeps: its attributes, its state's
     /// bookkeeping ([`crate::window`]).
     pub(crate) main_window: RefCell<crate::window::MainWindow>,
+    /// The surface is [`crate::run_app`]'s: the standalone app's, filling a
+    /// window of its own, not one embedded in another app's.
+    pub(crate) standalone: Cell<bool>,
+    /// The overlays shown beyond their windows, in popups of their own
+    /// ([`crate::popup`]).
+    pub(crate) popups: crate::popup::Popups,
     /// The view the screen reader's focus is on while the keyboard focus
     /// is elsewhere ([`crate::access::focus`]).
     pub(crate) reader_focus: RefCell<glib::WeakRef<NshView>>,
+    /// Views naming controlled elements ([`crate::access`]).
+    pub(crate) relations: RefCell<crate::access::Relations>,
     /// Pointer input state ([`crate::input`]).
     pub(crate) input: crate::input::Input,
     pub(crate) file_drop: crate::file_drop::State,
@@ -164,6 +215,12 @@ pub(crate) struct Surface {
     /// The view whose frame clock runs the tick callback
     /// ([`crate::window::tick_root`]), while it runs.
     ticking: RefCell<Option<NshView>>,
+    /// The frame clocks of the windows the user gave input to, each with
+    /// whether input came since its last frame ([`Surface::input_given`]).
+    answered_clocks: RefCell<Vec<AnsweredClock>>,
+    /// The engine did not answer input within a frame's budget and has not
+    /// yet: frames do not wait for it ([`Surface::answer_before_paint`]).
+    answer_late: Arc<AtomicBool>,
     /// Frame callbacks of the platform's own animations (transitions,
     /// screen transitions, scroll glides), called on every frame until
     /// they are done, each with its deadline ([`Next::At`]; a new one's is
@@ -173,18 +230,22 @@ pub(crate) struct Surface {
     /// clock's, or one a deadline ran without it. Frames never go back
     /// before it.
     last_frame: Cell<f64>,
-    /// When the last frame ran (seconds, GLib's monotonic time, which the
-    /// frame clock's times are on): whether frames come
-    /// ([`Surface::keep_deadline`]).
-    last_run: Cell<f64>,
+    /// How many frames ran (the clock's and the keeper's): whether one ran
+    /// since the keeper's timer was armed ([`Surface::keep_deadline`]).
+    frames: Cell<u64>,
     /// The deadline the scheduled timer waits for
     /// ([`Surface::keep_deadline`]).
     keeper: Cell<Option<f64>>,
     on_error: RefCell<Option<ErrorHandler>>,
     on_hot_update_failed: RefCell<Option<Box<dyn Fn()>>>,
-    /// The model of a test session's app (`nsh test --target linux`).
+    /// The model of the app the agent's steps see: a test session's (`nsh
+    /// test --target linux`), or a development session's (`nsh test --attach`).
     #[cfg(feature = "dev")]
     test_model: RefCell<Option<Arc<nsh_testing::agent::Model>>>,
+    /// Whether a test drives the app (`nsh test --target linux`), not only an
+    /// attached session's steps ([`Surface::testing`]).
+    #[cfg(feature = "dev")]
+    testing: Cell<bool>,
     /// The GPU device shader views render with, opened when the first
     /// shader is mounted (`None` inside: there is none).
     shader_renderer: std::cell::OnceCell<Option<Rc<nsh_engine::shader::Renderer>>>,
@@ -213,6 +274,8 @@ pub(crate) struct Surface {
     /// The performance monitor, while it measures ([`crate::fps`]).
     fps: RefCell<Option<Rc<crate::fps::Fps>>>,
     pub(crate) fps_overlay: RefCell<glib::WeakRef<gtk::Overlay>>,
+    /// The GPU views and their render thread ([`crate::gpu`]).
+    pub(crate) gpu: RefCell<crate::gpu::SurfaceGpu>,
 }
 
 /// A per-frame callback ([`Surface::add_frame_callback`]): gets the frame
@@ -272,7 +335,10 @@ impl Surface {
             nav: RefCell::default(),
             windows: RefCell::default(),
             main_window: RefCell::default(),
+            standalone: Cell::new(false),
+            popups: Default::default(),
             reader_focus: RefCell::default(),
+            relations: Default::default(),
             input: Default::default(),
             file_drop: Default::default(),
             engine: RefCell::new(None),
@@ -286,14 +352,18 @@ impl Surface {
             host_tokens: RefCell::new(None),
             js_frame: Cell::new(false),
             ticking: RefCell::new(None),
+            answered_clocks: RefCell::default(),
+            answer_late: Arc::default(),
             frame_callbacks: RefCell::default(),
             last_frame: Cell::new(0.0),
-            last_run: Cell::new(0.0),
+            frames: Cell::new(0),
             keeper: Cell::new(None),
             on_error: RefCell::new(None),
             on_hot_update_failed: RefCell::new(None),
             #[cfg(feature = "dev")]
             test_model: RefCell::default(),
+            #[cfg(feature = "dev")]
+            testing: Cell::new(false),
             shader_renderer: std::cell::OnceCell::new(),
             audio: Default::default(),
             asset_base: RefCell::new(None),
@@ -307,6 +377,7 @@ impl Surface {
             selection: Default::default(),
             fps: RefCell::new(None),
             fps_overlay: RefCell::default(),
+            gpu: RefCell::default(),
         });
         SURFACES.with(|s| s.borrow_mut().insert(key, Rc::downgrade(&surface)));
         let weak = Rc::downgrade(&surface);
@@ -316,8 +387,16 @@ impl Surface {
             }
         });
         reveal_on_frames(root.upcast_ref());
-        root.connect_realize(|root| {
+        // GPU views that came into sight are drawn in the frame that shows them.
+        let weak = Rc::downgrade(&surface);
+        root.connect_realize(move |root| {
             if let Some(clock) = root.frame_clock() {
+                let weak = weak.clone();
+                clock.connect_layout(move |_| {
+                    if let Some(surface) = weak.upgrade() {
+                        crate::gpu::reveal(&surface);
+                    }
+                });
                 crate::fps::log_first_frame(&clock);
             }
         });
@@ -370,13 +449,16 @@ impl Surface {
     }
 
     /// Its key ([`Surface::by_key`]).
-    #[cfg(feature = "dev")]
     pub(crate) fn key(&self) -> u64 {
         self.key
     }
 
+    /// Every surface of this thread.
+    pub(crate) fn all() -> Vec<Rc<Surface>> {
+        SURFACES.with(|s| s.borrow().values().filter_map(Weak::upgrade).collect())
+    }
+
     /// The surface `key` names, while it exists.
-    #[cfg(feature = "dev")]
     pub(crate) fn by_key(key: u64) -> Option<Rc<Surface>> {
         SURFACES.with(|s| s.borrow().get(&key).and_then(Weak::upgrade))
     }
@@ -392,11 +474,18 @@ impl Surface {
                 .map_or(true, |nav| nav.transitioning())
     }
 
-    /// Keeps the model `nsh test --target` steps see of the app
+    /// Keeps the model the agent's steps see of the app
     /// ([`nsh_testing::agent::Model`]): every batch applied and every error
-    /// go to it from now on.
+    /// go to it from now on. `testing`: a test drives the app (`nsh test
+    /// --target`, [`Surface::testing`]); otherwise `nsh test --attach` may
+    /// drive it as it runs.
     #[cfg(feature = "dev")]
-    pub(crate) fn set_test_model(&self, model: Option<Arc<nsh_testing::agent::Model>>) {
+    pub(crate) fn set_test_model(
+        &self,
+        model: Option<Arc<nsh_testing::agent::Model>>,
+        testing: bool,
+    ) {
+        self.testing.set(testing && model.is_some());
         *self.test_model.borrow_mut() = model;
     }
 
@@ -404,7 +493,7 @@ impl Surface {
     /// the agent's pointer is its only one (`input::install_on`).
     pub(crate) fn testing(&self) -> bool {
         #[cfg(feature = "dev")]
-        return self.test_model.borrow().is_some();
+        return self.testing.get();
         #[cfg(not(feature = "dev"))]
         false
     }
@@ -478,19 +567,25 @@ impl Surface {
     pub(crate) fn stop(&self) {
         crate::global_shortcut::clear(self);
         crate::tray::clear(self);
+        crate::quit_request::stopped(self);
         // Dropping the engine joins its thread.
         self.control.borrow_mut().take();
         self.engine.borrow_mut().take();
         self.rx.borrow_mut().take();
+        // The dialogs first, while the windows they show on are known; then
+        // the windows, each taking its root view out of its overlay while
+        // the view is alive. The mounter unparenting it under the overlay
+        // and dropping it left the overlay a freed child (#4690).
+        crate::system::clear(self);
+        crate::window::clear(self);
         self.mounter.borrow_mut().clear();
         self.native.clear();
-        crate::system::clear(self);
         *self.anim.borrow_mut() = UiAnimation::default();
         self.nav.borrow_mut().reset();
         crate::input::reset(self);
+        crate::access::reset(self);
         crate::selectable_view::reset(self);
         crate::keymap::clear(self);
-        crate::window::clear(self);
         crate::keyboard::reset(self);
         self.js_frame.set(false);
     }
@@ -500,6 +595,78 @@ impl Surface {
         if let Some(control) = &*self.control.borrow() {
             f(control);
         }
+    }
+
+    /// The user gave input on the window whose frames `clock` runs (a
+    /// pointer, key or scroll event reached it): that window's next frame
+    /// waits for what the engine makes of it
+    /// ([`Surface::answer_before_paint`]). Only input: what animations and
+    /// resizes send every frame is not waited for, which would cost an
+    /// engine round trip a frame.
+    pub(crate) fn input_given(self: &Rc<Self>, clock: &gdk::FrameClock) {
+        if self.testing() {
+            return;
+        }
+        let mut clocks = self.answered_clocks.borrow_mut();
+        clocks.retain(|(c, _)| c.upgrade().is_some());
+        if let Some((_, sent)) = clocks
+            .iter()
+            .find(|(c, _)| c.upgrade().as_ref() == Some(clock))
+        {
+            sent.set(true);
+            return;
+        }
+        // GDK runs a frame as soon as it has delivered an input event, so
+        // the engine's batch for a hover, press or key, a fraction of a
+        // millisecond later, missed that frame and waited a whole refresh
+        // for the next.
+        let sent = Rc::new(Cell::new(true));
+        clocks.push((clock.downgrade(), sent.clone()));
+        let weak = Rc::downgrade(self);
+        clock.connect_before_paint(move |clock| {
+            if sent.take()
+                && let Some(surface) = weak.upgrade()
+            {
+                surface.answer_before_paint(clock);
+            }
+        });
+    }
+
+    /// Before a frame of a window the user gave input to paints: waits up
+    /// to [`answer_budget`] for the engine to run what came of the input
+    /// and applies the batches it made, so the frame shows the answer
+    /// instead of the next one. An engine that takes longer (a slow
+    /// handler) is not waited for, nor again until it has answered: its
+    /// batch comes in a later frame, as before, and the frames meanwhile
+    /// keep their time for the platform's own animations.
+    fn answer_before_paint(self: &Rc<Self>, clock: &gdk::FrameClock) {
+        if self.answer_late.load(Ordering::Acquire) {
+            return;
+        }
+        crate::text_input::flush_pending();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let late = self.answer_late.clone();
+        match &*self.control.borrow() {
+            Some(control) => control.flush(move |_| {
+                late.store(false, Ordering::Release);
+                let _ = tx.send(());
+            }),
+            None => return,
+        }
+        if rx
+            .recv_timeout(answer_budget(clock, self.wants_frames()))
+            .is_err()
+        {
+            // The callback clears it once the engine gets there.
+            self.answer_late.store(true, Ordering::Release);
+            if rx.try_recv().is_err() {
+                return;
+            }
+            self.answer_late.store(false, Ordering::Release);
+        }
+        // Batches applied here are laid out and painted by this frame; what
+        // they ask of the window itself (a size, a task) comes next frame.
+        self.drain();
     }
 
     /// Sends an event to JS.
@@ -555,6 +722,7 @@ impl Surface {
             s.frame.size.width.0 = width;
             s.frame.size.height.0 = height;
         }
+        crate::shader::resized(&self.root);
         self.control(|c| c.resize(Size::new(Points(width), Points(height))));
         crate::system::window_environment(self);
         crate::navigation::surface_resized(self, width, height);
@@ -604,7 +772,12 @@ impl Surface {
                         f();
                     }
                 }
-                Message::Run(task) => task.run(),
+                // A module's main-thread function: this surface is current
+                // while it runs (`crate::native_view`, `crate::presenting_window`).
+                Message::Run(task) => {
+                    crate::presenting::run_for(Rc::downgrade(self), || task.run())
+                }
+                Message::RootResized(id, size) => crate::window::laid_out(self, id, size),
             }
         }
         if applied {
@@ -624,16 +797,96 @@ impl Surface {
 
     fn apply(self: &Rc<Self>, batch: &MountBatch) {
         crate::access::prepare(batch);
-        for item in &batch.items {
+        use nsh_core::{Command, ViewKind};
+
+        // Only the latest focus request can still be pending. Remember its last
+        // setup item once, rather than rescanning the remaining batch on every item.
+        let mut deferred: Option<(NodeId, usize, &MountItem)> = None;
+        let mut dismiss_keyboard = false;
+        for (idx, item) in batch.items.iter().enumerate() {
             self.anim.borrow_mut().apply(item);
+            if let MountItem::Command {
+                id,
+                command: Command::Focus,
+            } = item
+            {
+                deferred = None;
+                dismiss_keyboard = false;
+                let ready = self.mounter.borrow().views.get(id).is_some_and(|v| {
+                    v.root().is_some()
+                        && (v.kind() == ViewKind::Input || crate::key_focus::is_stop(v))
+                });
+                if !ready
+                    && let Some(last) = batch.items[idx + 1..].iter().rposition(|later| {
+                        matches!(later,
+                        MountItem::Create { id: target, .. }
+                        | MountItem::Insert { child: target, .. }
+                        | MountItem::ViewProps { id: target, .. }
+                        | MountItem::Events { id: target, .. } if target == id)
+                    })
+                {
+                    deferred = Some((*id, idx + 1 + last, item));
+                    continue;
+                }
+            }
             if !matches!(
                 item,
                 MountItem::Animation(_) | MountItem::AnimationBindings { .. }
             ) {
                 self.mounter.borrow_mut().apply(self, item);
             }
+            let Some((target, last, focus)) = deferred else {
+                continue;
+            };
+            if let MountItem::Command { id, command } = item {
+                let mounter = self.mounter.borrow();
+                let view = mounter.views.get(id);
+                let superseded = match command {
+                    Command::Blur if *id == ROOT_ID => {
+                        // dismiss_keyboard ends editing, not keyboard focus on a button.
+                        dismiss_keyboard = true;
+                        false
+                    }
+                    Command::Blur => *id == target,
+                    // SelectAll can take physical focus on the containing selectable
+                    // area, even when the command targets one of its text descendants.
+                    Command::SelectAll => view
+                        .and_then(crate::selectable_view::area_of)
+                        .is_some_and(|area| {
+                            area.is_focus() && crate::selectable_view::has_selection(self, &area)
+                        }),
+                    // A reader-only focus leaves the physical keyboard focus alone.
+                    Command::AccessibilityFocus => view.is_some_and(|v| {
+                        v.is_focus()
+                            || (v.kind() == ViewKind::Input
+                                && v.root()
+                                    .and_then(|r| r.focus())
+                                    .is_some_and(|w| w.is_ancestor(v)))
+                    }),
+                    _ => false,
+                };
+                if superseded {
+                    deferred = None;
+                    continue;
+                }
+            }
+            if idx == last {
+                let input = || {
+                    self.mounter
+                        .borrow()
+                        .views
+                        .get(&target)
+                        .is_some_and(|v| v.kind() == ViewKind::Input)
+                };
+                if !dismiss_keyboard || !input() {
+                    self.mounter.borrow_mut().apply(self, focus);
+                }
+                deferred = None;
+            }
         }
         self.mounter.borrow_mut().end_batch(self);
+        // Overlays shown beyond their windows get their popups.
+        crate::popup::sync(self);
         // Windows whose first frame this was show.
         crate::window::batch_applied(self);
         #[cfg(feature = "dev")]
@@ -650,11 +903,13 @@ impl Surface {
             anim.write(&self.mounter.borrow());
             let mut moved = Vec::new();
             anim.write_components(
-                |id| crate::native::has_component(self, id),
+                |id| crate::native::has_component(self, id) || crate::gpu::has(self, id),
                 |id, name, value| moved.push((id, std::sync::Arc::<str>::from(name), value)),
             );
             (std::mem::take(&mut anim.finished), moved)
         };
+        let mut moved = moved;
+        crate::gpu::animated(self, &mut moved);
         // No surface state borrowed while the app's components run.
         crate::native::component_animated(self, moved);
         crate::scroll::pin_animated_sticky(self);
@@ -763,7 +1018,7 @@ impl Surface {
     /// transition detaches its views when it does, a modal reports its
     /// dismissal, an animation its end to JS, a scroll its end). A timer
     /// waits for the next deadline ([`Surface::deadline`]) and a little
-    /// more ([`LATE`]); if no frame ran since it came due, it runs one,
+    /// more ([`LATE`]); if no frame ran since it was armed, it runs one,
     /// which steps everything to its time, ends what ended and gives the
     /// next deadline. While the window shows, frames always come first and
     /// the timer does nothing. Nothing is scheduled for what only draws (a
@@ -780,6 +1035,7 @@ impl Surface {
             return;
         }
         self.keeper.set(Some(at));
+        let stepped = self.frames.get();
         let weak = Rc::downgrade(self);
         // Whole milliseconds, rounded up: never before the deadline.
         let ms = ((at + LATE - now).max(0.0) * 1000.0).ceil() as u64;
@@ -792,9 +1048,17 @@ impl Surface {
                 return;
             }
             surface.keeper.set(None);
-            // A frame ran since it came due: frames come and step it (the
-            // frame clock may time a frame a little before it runs).
-            if surface.last_run.get() < at {
+            // No frame ran since the timer was armed: run one. Asked of the
+            // frames, not of a clock or of the deadline's value: a slow frame
+            // is timed before a deadline it runs after, the frame clock may
+            // time a frame ahead of the monotonic clock (a callback added
+            // after it is due at its time without having run), and the
+            // graph's deadlines for what it cannot time move on with `now`
+            // (an animation not started yet, a spring checked every 0.1 s).
+            // A frame that ran meanwhile without reaching the deadline leaves
+            // it due: the timer is armed again at once, and runs the frame
+            // on its next turn of the loop, ahead of the paint.
+            if surface.frames.get() == stepped {
                 surface.frame(surface.now());
             }
             surface.keep_deadline();
@@ -805,7 +1069,7 @@ impl Surface {
     /// one a deadline ran without it.
     fn frame(self: &Rc<Self>, now: f64) {
         self.last_frame.set(now);
-        self.last_run.set(monotonic());
+        self.frames.set(self.frames.get().wrapping_add(1));
         if self.anim.borrow().animating() {
             // Frame clock frames and deadline runs both step here, so it
             // keeps the plain tick, without the first frame's stall
@@ -883,6 +1147,26 @@ mod tests {
     use super::*;
     use crate::gtk_test;
 
+    /// A development session `nsh test --attach` drives keeps the model its
+    /// steps see, but the app runs as it does for its user: only a test
+    /// session (`nsh test --target linux`) takes the pointer over.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn an_attached_model_is_not_a_test() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            assert!(!surface.testing());
+            let model = Arc::new(nsh_testing::agent::Model::default());
+            surface.set_test_model(Some(model.clone()), false);
+            assert!(surface.test_model.borrow().is_some());
+            assert!(!surface.testing());
+            surface.set_test_model(Some(model), true);
+            assert!(surface.testing());
+            surface.set_test_model(None, true);
+            assert!(!surface.testing());
+        });
+    }
+
     /// Without frames (the root is in no window, as in a hidden one), a
     /// frame callback still runs by its deadline, and one that only draws
     /// is not run again.
@@ -907,6 +1191,172 @@ mod tests {
             let until = Instant::now() + Duration::from_millis(200);
             gtk_test::wait_until(|| Instant::now() >= until);
             assert_eq!(calls.borrow().len(), 2, "drawing only, without frames");
+        });
+    }
+
+    /// A slow frame is timed before a deadline it runs after (the frame
+    /// clock's time lags the monotonic clock): the deadline is still the
+    /// keeper's to run. Waiting for a frame instead re-armed its timer at
+    /// once, at the default priority, for good: nothing below it ran again,
+    /// neither the frame clock's paint nor what the engine sent.
+    #[test]
+    fn a_deadline_a_late_frame_did_not_reach_is_kept() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let calls = Rc::new(Cell::new(0));
+            let seen = calls.clone();
+            surface.add_frame_callback(move |_, now| {
+                seen.set(seen.get() + 1);
+                if seen.get() == 1 {
+                    Next::At(now + 0.1)
+                } else {
+                    Next::Done
+                }
+            });
+            // A frame timed half a second ago, as a slow frame's is: the
+            // callback comes due 0.1 s after that, already past.
+            surface.frame(monotonic() - 0.5);
+            assert_eq!(calls.get(), 1);
+            surface.keep_deadline();
+            let below = Rc::new(Cell::new(false));
+            let ran = below.clone();
+            glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
+                ran.set(true);
+                glib::ControlFlow::Break
+            });
+            assert!(
+                gtk_test::wait_until(|| calls.get() == 2),
+                "the deadline the late frame did not reach ran"
+            );
+            assert!(
+                gtk_test::wait_until(|| below.get()),
+                "what runs below the default priority ran"
+            );
+        });
+    }
+
+    /// The frame clock may time a frame ahead of the monotonic clock: a
+    /// callback added after such a frame is due at its time without having
+    /// run, and while no frame comes (a window not shown) the keeper still
+    /// runs it.
+    #[test]
+    fn a_callback_added_after_a_frame_timed_ahead_is_kept() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let ahead = monotonic() + 0.5;
+            surface.frame(ahead);
+            let called = Rc::new(Cell::new(false));
+            let seen = called.clone();
+            surface.add_frame_callback(move |_, _| {
+                seen.set(true);
+                Next::Done
+            });
+            assert_eq!(surface.last_frame.get(), ahead);
+            assert_eq!(
+                surface.keeper.get(),
+                Some(ahead),
+                "due at the last frame's time"
+            );
+            assert!(
+                gtk_test::wait_until(|| called.get()),
+                "the callback due at the last frame's time ran"
+            );
+        });
+    }
+
+    /// A frame ran since the keeper's timer was armed and stepped what was
+    /// due: the keeper does not run it again.
+    #[test]
+    fn a_frame_run_since_the_keeper_was_armed_is_not_run_again() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let calls = Rc::new(Cell::new(0));
+            let seen = calls.clone();
+            // Due at once (the keeper's timer is armed), then drawing only.
+            surface.add_frame_callback(move |_, _| {
+                seen.set(seen.get() + 1);
+                Next::Frame
+            });
+            surface.frame(monotonic());
+            assert_eq!(calls.get(), 1);
+            let until = Instant::now() + Duration::from_millis(300);
+            gtk_test::wait_until(|| Instant::now() >= until);
+            assert_eq!(calls.get(), 1, "the frame that ran was not run again");
+        });
+    }
+
+    /// An animation not started yet is due "now" whatever `now` is (the
+    /// graph's deadline moves on with time): without frames, the keeper
+    /// starts it and runs it to its end.
+    #[test]
+    fn a_timing_animation_starts_and_ends_without_frames() {
+        use nsh_core::animation::{AnimationOp, Driver, Easing};
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            {
+                let mut anim = surface.anim.borrow_mut();
+                anim.apply(&MountItem::Animation(AnimationOp::CreateValue {
+                    node: 1,
+                    value: 0.0,
+                }));
+                anim.apply(&MountItem::Animation(AnimationOp::Start {
+                    node: 1,
+                    animation: 7,
+                    driver: Driver::Timing {
+                        to: 1.0,
+                        duration_ms: 100.0,
+                        easing: Easing::Linear,
+                        delay_ms: 0.0,
+                        frame_rate: None,
+                    },
+                }));
+            }
+            assert!(surface.anim.borrow().animating());
+            surface.ensure_ticking();
+            assert!(
+                gtk_test::wait_until(|| !surface.anim.borrow().animating()),
+                "the animation ended without frames"
+            );
+            assert_eq!(surface.anim.borrow().value(1), 1.0);
+        });
+    }
+
+    /// A running spring is checked every 0.1 s after `now` (its deadline
+    /// moves on with time): without frames, the keeper runs it until it
+    /// settles.
+    #[test]
+    fn a_started_spring_settles_without_frames() {
+        use nsh_core::animation::{AnimationOp, Driver};
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            {
+                let mut anim = surface.anim.borrow_mut();
+                anim.apply(&MountItem::Animation(AnimationOp::CreateValue {
+                    node: 1,
+                    value: 0.0,
+                }));
+                anim.apply(&MountItem::Animation(AnimationOp::Start {
+                    node: 1,
+                    animation: 7,
+                    driver: Driver::Spring {
+                        to: 1.0,
+                        stiffness: 200.0,
+                        damping: 20.0,
+                        mass: 1.0,
+                        velocity: None,
+                        frame_rate: None,
+                    },
+                }));
+            }
+            // Started by a frame: from here its deadline is "checked again".
+            surface.frame(monotonic());
+            assert!(surface.anim.borrow().animating());
+            surface.ensure_ticking();
+            assert!(
+                gtk_test::wait_until(|| !surface.anim.borrow().animating()),
+                "the spring settled without frames"
+            );
+            assert_eq!(surface.anim.borrow().value(1), 1.0);
         });
     }
 
@@ -940,5 +1390,647 @@ mod tests {
             painting.remove();
             assert!(asked, "the request waited for the paints to end");
         });
+    }
+
+    #[test]
+    fn focus_command_in_same_batch_as_replacement_focuses_the_new_view() {
+        use gtk::prelude::{GtkWindowExt, WidgetExt};
+        use nsh_core::{Command, MountBatch, MountItem, ViewKind, ViewProps};
+
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let window = gtk_test::show(&surface);
+            let focusable_props = |id| {
+                let props = ViewProps {
+                    focusable: Some(true),
+                    ..Default::default()
+                };
+                MountItem::ViewProps {
+                    id,
+                    props: Box::new(props),
+                }
+            };
+
+            // Mount and focus the initial view (id 2).
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    focusable_props(2),
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::Focus,
+                    },
+                ],
+            });
+            let first = gtk_test::view(&surface, 2);
+            assert!(first.is_focus(), "initial view should hold focus");
+
+            // Replace view 2 with view 3 in a single batch where Command::Focus arrives
+            // before ViewProps/Delete, matching ElementRef::focus() during a swap.
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 3,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::Focus,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 3,
+                        before: None,
+                    },
+                    focusable_props(3),
+                    MountItem::Delete { id: 2 },
+                ],
+            });
+            let replacement = gtk_test::view(&surface, 3);
+            assert!(
+                replacement.is_focus(),
+                "replacement view should hold focus after same-batch swap, window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+        });
+    }
+
+    #[test]
+    fn focus_then_select_all_on_existing_views_preserves_order() {
+        use gtk::prelude::{GtkWindowExt, WidgetExt};
+        use nsh_core::{
+            AttributedText, Command, MountBatch, MountItem, TextLayout, ViewKind, ViewProps,
+        };
+
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let window = gtk_test::show(&surface);
+            let a_props = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
+            let b_props = ViewProps {
+                selectable_view: true,
+                ..Default::default()
+            };
+
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Create {
+                        id: 3,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Create {
+                        id: 4,
+                        kind: ViewKind::Text,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 3,
+                        before: None,
+                    },
+                    MountItem::Insert {
+                        parent: 3,
+                        child: 4,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 2,
+                        props: Box::new(a_props),
+                    },
+                    MountItem::ViewProps {
+                        id: 3,
+                        props: Box::new(b_props),
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
+                    },
+                    MountItem::Frame {
+                        id: 3,
+                        frame: gtk_test::frame(0.0, 50.0, 200.0, 40.0),
+                    },
+                    MountItem::Frame {
+                        id: 4,
+                        frame: gtk_test::frame(0.0, 0.0, 200.0, 40.0),
+                    },
+                    MountItem::Text {
+                        id: 4,
+                        text: Arc::new(AttributedText {
+                            text: "Selectable text".into(),
+                            ..Default::default()
+                        }),
+                        layout: TextLayout(Arc::new(())),
+                        content: gtk_test::frame(0.0, 0.0, 200.0, 40.0),
+                    },
+                ],
+            });
+
+            // On existing targets, Focus(A) followed by SelectAll(B) must preserve command order
+            // so B (not A) ends up focused.
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::SelectAll,
+                    },
+                ],
+            });
+            let a = gtk_test::view(&surface, 2);
+            let b = gtk_test::view(&surface, 3);
+            assert!(
+                !a.is_focus(),
+                "Focus(A) before SelectAll(B) must not steal focus back to A"
+            );
+            assert!(
+                b.is_focus(),
+                "SelectAll(B) after Focus(A) should hold focus on B, window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+
+            // Adding an unrelated Remove/Delete(C) in the same batch must not reorder
+            // Focus(A) behind SelectAll(B).
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::ClearSelection,
+                    },
+                    MountItem::Create {
+                        id: 5,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 5,
+                        before: None,
+                    },
+                ],
+            });
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::SelectAll,
+                    },
+                    MountItem::Remove { id: 5 },
+                    MountItem::Delete { id: 5 },
+                ],
+            });
+            assert!(
+                !a.is_focus(),
+                "Focus(A); SelectAll(B); Delete(C) must not steal focus back to A"
+            );
+            assert!(
+                b.is_focus(),
+                "Focus(A); SelectAll(B); Delete(C) should hold focus on B, window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+
+            // A genuinely deferred Focus must not steal focus back from the
+            // selectable area containing the text targeted by SelectAll.
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::ClearSelection,
+                    },
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::Focus,
+                    },
+                ],
+            });
+            assert!(a.is_focus());
+            let props = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 6,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Command {
+                        id: 6,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 4,
+                        command: Command::SelectAll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 6,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 6,
+                        props: Box::new(props),
+                    },
+                ],
+            });
+            assert!(crate::selectable_view::has_selection(&surface, &b));
+            assert!(b.is_focus(), "the text selection keeps physical focus");
+        });
+    }
+
+    #[test]
+    fn focus_command_keeps_inline_insert_text_before_read_only_and_unrelated_delete() {
+        use nsh_core::{Command, InputConfig, MountBatch, MountItem, ROOT_ID, ViewKind, ViewProps};
+
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let window = gtk_test::show(&surface);
+            let a_props = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 2,
+                        props: Box::new(a_props),
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
+                    },
+                    MountItem::Create {
+                        id: 3,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 3,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 3,
+                        frame: gtk_test::frame(0.0, 50.0, 200.0, 40.0),
+                    },
+                    MountItem::Input {
+                        id: 3,
+                        config: Box::new(InputConfig::default()),
+                    },
+                    MountItem::Create {
+                        id: 4,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 4,
+                        before: None,
+                    },
+                ],
+            });
+
+            // Focusing A while inserting text into B, making B read-only, and deleting
+            // unrelated C in the same batch must run InsertText(B) inline before B becomes
+            // read-only rather than deferring the edit past the config change.
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::InsertText("kept".into()),
+                    },
+                    MountItem::Input {
+                        id: 3,
+                        config: Box::new(InputConfig {
+                            editable: false,
+                            ..Default::default()
+                        }),
+                    },
+                    MountItem::Remove { id: 4 },
+                    MountItem::Delete { id: 4 },
+                ],
+            });
+
+            let a = gtk_test::view(&surface, 2);
+            let b = gtk_test::view(&surface, 3);
+            let mut child = b.first_child();
+            let mut text = None;
+            while let Some(w) = child {
+                if let Ok(editable) = w.clone().downcast::<gtk::Editable>() {
+                    text = Some(editable.text().to_string());
+                    break;
+                }
+                child = w.next_sibling();
+            }
+            assert_eq!(
+                text.as_deref(),
+                Some("kept"),
+                "InsertText(B) must run inline before B becomes read-only"
+            );
+            assert!(
+                a.is_focus(),
+                "Focus(A) should hold focus after unrelated Delete(C), window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+        });
+    }
+
+    #[test]
+    fn focus_a_then_focus_b_then_view_props_a_keeps_focus_on_b() {
+        use nsh_core::{Command, MountBatch, MountItem, ROOT_ID, ViewKind, ViewProps};
+
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let window = gtk_test::show(&surface);
+            let focusable = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 2,
+                        props: Box::new(focusable.clone()),
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
+                    },
+                    MountItem::Create {
+                        id: 3,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 3,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 3,
+                        props: Box::new(focusable.clone()),
+                    },
+                    MountItem::Frame {
+                        id: 3,
+                        frame: gtk_test::frame(0.0, 50.0, 100.0, 40.0),
+                    },
+                ],
+            });
+
+            // 1. Ready target A (GTK is_focusable() is still false until focused) followed by
+            //    Focus(B) and ViewProps(A, still focusable): A must focus inline before B and
+            //    must not be deferred past Focus(B) to steal focus back.
+            let a = gtk_test::view(&surface, 2);
+            let b = gtk_test::view(&surface, 3);
+            assert!(
+                !a.is_focusable() && crate::key_focus::is_stop(&a),
+                "mounted stop A starts with GTK is_focusable() == false"
+            );
+            let focus_log: Rc<RefCell<Vec<NodeId>>> = Rc::new(RefCell::new(Vec::new()));
+            let log_ref = focus_log.clone();
+            window.connect_focus_widget_notify(move |win| {
+                if let Some(widget) = GtkWindowExt::focus(win)
+                    && let Ok(view) = widget.downcast::<crate::view::NshView>()
+                {
+                    log_ref.borrow_mut().push(view.id());
+                }
+            });
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::Focus,
+                    },
+                    MountItem::ViewProps {
+                        id: 2,
+                        props: Box::new(focusable.clone()),
+                    },
+                ],
+            });
+            assert_eq!(
+                *focus_log.borrow(),
+                vec![2, 3],
+                "ready A must focus inline before B"
+            );
+            assert!(
+                !a.is_focus() && b.is_focus(),
+                "Focus(A); Focus(B); ViewProps(A) must keep focus on B, window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+
+            // 2. Genuinely deferred Focus(C) superseded by Focus(B) before C is mounted:
+            //    newer focus intent on B must not be overridden when C finishes mounting.
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 4,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Command {
+                        id: 4,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::Focus,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 4,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 4,
+                        props: Box::new(focusable.clone()),
+                    },
+                    MountItem::Frame {
+                        id: 4,
+                        frame: gtk_test::frame(0.0, 100.0, 100.0, 40.0),
+                    },
+                ],
+            });
+            let c = gtk_test::view(&surface, 4);
+            assert!(
+                !c.is_focus() && b.is_focus(),
+                "deferred Focus(C) superseded by Focus(B) must keep focus on B, window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+
+            // 3. Deferred Focus(D) must survive an unrelated Blur(B) and a no-op SelectAll(B)
+            //    on non-input B, then focus D once D finishes mounting.
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 5,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Command {
+                        id: 5,
+                        command: Command::Focus,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::Blur,
+                    },
+                    MountItem::Command {
+                        id: 3,
+                        command: Command::SelectAll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 5,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id: 5,
+                        props: Box::new(focusable),
+                    },
+                    MountItem::Frame {
+                        id: 5,
+                        frame: gtk_test::frame(0.0, 150.0, 100.0, 40.0),
+                    },
+                ],
+            });
+            let d = gtk_test::view(&surface, 5);
+            assert!(
+                d.is_focus() && !b.is_focus(),
+                "deferred Focus(D) must survive unrelated Blur(B) and no-op SelectAll(B), window focus={:?}",
+                GtkWindowExt::focus(&window)
+            );
+
+            let props = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
+            let pending_button = |id, command| MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Command {
+                        id,
+                        command: Command::Focus,
+                    },
+                    command,
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id,
+                        props: Box::new(props.clone()),
+                    },
+                ],
+            };
+            let command = |id, command| MountItem::Command { id, command };
+
+            // Dismissing the keyboard only blurs an editor. It must not
+            // swallow an already-requested focus on a newly mounted button.
+            surface.apply(&pending_button(6, command(ROOT_ID, Command::Blur)));
+            assert!(gtk_test::view(&surface, 6).is_focus());
+
+            surface.apply(&MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 7,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 7,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 7,
+                        frame: gtk_test::frame(100.0, 0.0, 100.0, 30.0),
+                    },
+                    MountItem::Input {
+                        id: 7,
+                        config: Box::default(),
+                    },
+                ],
+            });
+            let field = gtk_test::view(&surface, 7);
+            let editor = crate::text_input::editor(&field).expect("the input has a native editor");
+            assert!(gtk_test::wait_until(|| editor.is_mapped()));
+            surface.apply(&pending_button(8, command(7, Command::AccessibilityFocus)));
+            assert!(
+                GtkWindowExt::focus(&window).is_some_and(|w| w.is_ancestor(&field)),
+                "accessibility focus on an editor takes physical focus"
+            );
+        });
+    }
+
+    #[test]
+    fn answer_budget_gives_idle_windows_more_headroom_than_animating_ones() {
+        // 144 Hz (6_944 us): animating stays at 40% (2_777 us); idle gets 75% (~5_208 us).
+        assert_eq!(
+            answer_budget_for(6_944, true),
+            Duration::from_micros(6_944 * 2 / 5)
+        );
+        assert_eq!(
+            answer_budget_for(6_944, false),
+            Duration::from_micros(6_944 * 3 / 4)
+        );
+        // 60 Hz (16_667 us): animating caps at 3 ms; idle caps at 6 ms.
+        assert_eq!(answer_budget_for(16_667, true), Duration::from_millis(3));
+        assert_eq!(answer_budget_for(16_667, false), Duration::from_millis(6));
+        // 240 Hz (4_167 us): animating stays at 40%; idle floors at 4 ms.
+        assert_eq!(
+            answer_budget_for(4_167, true),
+            Duration::from_micros(4_167 * 2 / 5)
+        );
+        assert_eq!(answer_budget_for(4_167, false), Duration::from_millis(4));
+        // Unknown refresh (0): 3 ms animating, 6 ms idle.
+        assert_eq!(answer_budget_for(0, true), Duration::from_millis(3));
+        assert_eq!(answer_budget_for(0, false), Duration::from_millis(6));
     }
 }

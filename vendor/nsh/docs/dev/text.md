@@ -13,16 +13,34 @@
   and Android synthesize it: on macOS and iOS a shear in the font's matrix, which `nsh_platform_apple::core_text`'s
   `slant_fallbacks` also sets on the upright fonts CoreText falls back to, such as CJK in the system font's italic),
   `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform`, `lineHeight`, `textAlign`,
-  `textAlignVertical` (the core moves the content box down). `adjustsFontSizeToFit` shrinks the fonts (down to
+  `textIndent` (CSS's `text-indent`: the first line of every paragraph starts in from the leading edge, by points or
+  `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down), and `fontSmoothing`.
+  `fontSmoothing` defaults to `auto`, using platform rendering. On the web, an unset value follows CSS inheritance.
+  Choose `antialiased` for grayscale antialiasing, or set `auto` explicitly to reset an inherited value.
+  The setting affects drawing only and stays out of
+  `layout_eq`. macOS turns off the context's font smoothing while drawing an `antialiased` run's glyphs. The web
+  encoder writes the run's `-webkit-font-smoothing` CSS, which affects rendering in browsers on macOS. Web inputs
+  also inherit the setting.
+  Native macOS inputs use AppKit's font rendering. `adjustsFontSizeToFit` shrinks the fonts (down to
   `minimumFontScale`, at least 0.1) until the text fits its box and lines (`Paragraph::fit`, a binary search in the core).
   On iOS and macOS, a positive fixed-height box keeps its first line even when that line is taller than the box
   (Dynamic Type on iOS; on both, a box a fraction of a point shorter than the line's measured height).
   CoreText positions it from the same top edge as an unconstrained line; the view's drawing bounds clip the
   excess. Empty and zero-height boxes stay empty.
+  On both, the box a text measures holds its cut last line as drawn: the end of the text that `ellipsis-start` and
+  `ellipsis-middle` keep (and an ellipsis, which takes the font of the text's end) grows that line when it is set in a
+  larger font or holds a taller attachment, below the line above, as on a line not cut; a fixed `lineHeight` holds a
+  larger font there as on any line. A box too short for the text keeps such a line below the line above too.
   `onTextLayout` reports the final lines (`TextEngine::lines`: range, box, ascender, descender, cap / x height); Rust
   components can subscribe with `Text::on_text_layout` (`TextGeometry`) to query `lines`, `hit_test`, `caret_rect` and
   `range_rects` directly on the engine's final layout in source UTF-16 offsets (skipping synthetic span-padding
   spacers).
+  An end ellipsis never follows whitespace on any engine: the cut line shows its text up to the last word or character
+  that fits. CoreText (macOS, iOS), DirectWrite (Windows) and the web engine's own cut already end there, and tests hold
+  them to it. Pango (Linux) and `StaticLayout` (Android) end a line wherever their measurement lands, after a space too,
+  so the Linux engine drops the whitespace glyphs before the ellipsis from the recorded runs and moves the ellipsis up
+  (the line moving on by its alignment's share of the room freed), and Android lays the line out again with an ellipsis
+  width that ends it at the word. A cut after a hyphen (`14-…`) stays as each engine draws it.
   The last line of a paragraph includes the whitespace hanging past its end in its width, unless an ellipsis
   replaces it: a caret after typed spaces (`RichEditor` puts one at the line's width) stands past them on every
   engine. A line broken inside a paragraph keeps its width within the box; a caret after its break-space stands
@@ -40,6 +58,26 @@
   Span updates of metadata only (a test id, a link's `href`) remount the text metadata with its cached final layout
   (`LaidText`), retaining fitted font sizes. They preserve prepared state and measurement caches and raise no
   `onTextLayout`.
+- **Paragraph indents**: `textIndent` is resolved with the text's other paragraph options (`TextOptions::indent`,
+  `em` at the node whose font size it is set with) and reaches the engines through `TextEngine::prepare_with`, with a
+  default that calls `prepare_aligned`: `AttributedText` stays what it was, so engines outside this repository compile
+  and lay out as before. Each engine starts the first line of every paragraph (the text's first line, and each line
+  after a newline) in from the paragraph's leading edge, and the line breaks with the width that leaves: CoreText's
+  `FirstLineHeadIndent` on macOS and iOS (whose suggested frame size counts it in), Pango's `pango_layout_set_indent`
+  (which ignores it for centered alignment, as Pango documents), Android's `LeadingMarginSpan.Standard` over each
+  paragraph's first line (an ordinary paragraph span, so `StaticLayout` breaks the first line at the remaining width
+  and `getLineWidth` counts the margin), and the line breakers the web and GPUI own (`wrap::Line::indent` and GPUI's
+  `Broken`/`Row`, whose `measure` adds the indent to the first line's width and whose `layout` places its runs,
+  backgrounds and attachments from it). DirectWrite has no first-line indent, so the Windows engine lays the text out
+  with a zero-height inline object (a U+FFFC margin) at the start of each non-empty paragraph: DirectWrite breaks,
+  justifies, orders and aligns around it, and the engine maps the offset it added back to the original text for
+  `measure`, `lines`, paragraph cuts, hit tests and selection, so nothing reports a synthetic character. The terminal
+  engine (`Cells`) has no fractional position: it starts a paragraph's first row the nearest whole Cell in and has no
+  margin to hang into, and the headless engine, whose model is one line, adds the indent to a paragraph's first line
+  in its size only. A value that is not positive is no indent on every engine: CSS's negative `text-indent` hangs the
+  first line into the margin, which the engines cannot do the same way (Windows has no inline object width to give it,
+  Android's `LeadingMarginSpan` has no negative margin, Pango's negative indent hangs the lines after the first, and a
+  terminal has no margin), so `TextOptions` drops it.
 - A text laid out gives Taffy its first line's baseline, below its top through its padding and border
   (`TextEngine::first_baseline`: every built-in engine, CoreText on macOS and iOS, Android, Pango, DirectWrite, GPUI,
   the web, Cells and the headless one; `measure_leaf`, cached per width in `TextContext::baseline`), so a flex row
@@ -50,6 +88,11 @@
   aligned by baseline is asked (`layout_tree::Aligned`, from its `align-self` or its container's `align-items`), and
   only when it is laid out, not measured (Taffy's baseline pass lays its items out); a text measured by an estimate has
   none.
+- CoreText (macOS and iOS) measures a text by typesetting it in a box as wide as the constraint and reading CoreText's
+  suggested size from that frame's lines (`Prepared::frame_size`). Laying it out in a box that frame holds (as wide,
+  or for flush-left text any width from its widest line to the one measured, and tall enough) takes those lines
+  instead of typesetting them again (`Measured::fits`), so a measure and the layout after it, `first_baseline`'s
+  too, break the lines once. A text cut by `numberOfLines` is measured by CoreText alone and typeset again.
 - A text engine whose lines take all that fits and whose `measure` reports the widest line's width says so
   (`TextEngine::breaks_lines_greedily`: macOS, Linux). The core then reuses a measurement for every maximum width from
   that width to the one measured (`measure_text`, `SameLines`), and measures a growing width a little ahead to cover
@@ -70,6 +113,8 @@
   (non-editable: no keyboard, `inputView` is empty) and a `UITextInteraction` (`NonEditable`) attached only while the text
   is selectable gives UIKit's long press, loupe, handles, highlight (the view's tint, which `selectionColor` sets) and edit
   menu (Copy, Select All, and the system's Look Up / Translate / Share); positions are UTF-16 offsets on the CTLines.
+  The interaction plays no haptic for a custom `UITextInput`, so the view plays the selectable view's medium impact when
+  UIKit sets a selection where there was none (the long press, a double tap), prepared as the finger lands.
   Resigning first responder (a tap elsewhere, another input focusing) ends the selection. Android (`TextBox`): a long press
   selects the word (`BreakIterator`) and the rest of the gesture extends it; handles are the theme's
   `textSelectHandleLeft/Right` in popup windows (so they escape clipping and take their own touches), the highlight is
@@ -108,12 +153,15 @@
   own selection takes the clicks). Positions are (text index, UTF-16 offset),
   never inside a surrogate pair. A point outside every text is hit-tested in reading order: when it sits below a text
   in a closer, horizontally disjoint column than any text whose row contains it, it stays in that column (clamping to
-  the vertically nearer text above or below in the column); otherwise the horizontally nearest text on its row, above
+  the vertically nearer text above or below in the column, but never a text below the end of the point's row, as
+  the next row of a table whose wrapped cell makes this one taller); otherwise the horizontally nearest text on its row, above
   every text the first text's start, and between rows or below a column the vertically nearer edge in the point's
   column (falling back to document order when no column has width). Words are runs of letters, digits and `_`, runs
   of spaces, or single other characters (each CJK ideograph, kana, emoji or punctuation mark); a triple click selects
   a whole text. Desktops select as their single texts do (drag, double click words, triple click paragraphs, drags go
-  on by them, Shift+click extends; Ctrl / Cmd+A, Ctrl / Cmd+C, Escape; a press elsewhere clears), touch screens with a
+  on by them, Shift+click extends; Ctrl / Cmd+A, Ctrl / Cmd+C, Escape; a press elsewhere clears; keys extend the
+  selection's focus with `SelectionModel::extend` by a `Movement` (a character cluster, a word, a line at a kept x, a
+  line's or paragraph's edge, the document's) and the backend reveals `focus_caret`: macOS so far), touch screens with a
   long press (a word) and then the platform's handles and edit menu (Copy, Select All). Texts with `userSelect: "none"`
   stay out; an area inside another is part of the outer one (only the outermost area keeps a model); texts outside
   areas select alone, as above. Views without the flag change nothing (no extra mount items). iOS
@@ -133,6 +181,16 @@
   (`selectable_view.rs`, `SelectableView.java`): the shared Rust model runs on the UI thread over JNI, hit-testing
   through a Java callback; a long press selects a word (the long press haptic), then handles (the text handles' tick
   as an end moves) and a floating `ActionMode` (Copy, Select all, Share).
+- **Ends in list items**: `onSelectionChange`'s `anchor` and `focus` name the list item each end of a selectable
+  view's selection is in (`{ key, offset }`). Backends report each end as its text's node and the offset in it
+  (`SelectionModel::ends`, `selection::end_fields`) and keep the rows of the ends rendered (`KeptRows`). The engine
+  has the core name them (`Core::name_selection_ends`, `core/selection_ends.rs`): from the innermost list cell around
+  the text out, the runtime says what it calls each row (`selection::ListItemKey`, `nsh-js` `list::row_key`, the same
+  naming as `onViewableItemsChange`). The first row it names gives the key, and the offset is in the copy of that
+  row's item; a row it cannot name leaves the end out; rows of lists it does not hold (a Rust component's) go by the
+  innermost one's index. The core lists a cell's texts with `selection::list_texts`, which macOS and the headless
+  backend also use for an area; the other backends still walk their views themselves. An end outside a list item
+  leaves its field out. The web does not report them yet.
 - **Selection menu**: `selectionMenu` on a selectable view (Rust `Element::selection_menu`, the host prop
   `Prop::SelectionMenu`, `ViewProps::selection_menu`) takes `nsh/desktop`'s `MenuItem`s, each running its `onSelect`;
   they go after the system's items, which always stay. The core keeps plain items and separators
@@ -210,7 +268,13 @@
   baseline, so a line grows where an attachment reaches past the font, as Android's `ImageSpan` grows it. With a fixed
   `lineHeight` a line holding an attachment is at least as tall as its text's lines (the font with the line height
   spread around it, CSS's strut) and grows only where the attachment reaches past that box, on every engine: the
-  line height is never a cap that cuts an attachment to the line. CSS's
+  line height is never a cap that cuts an attachment to the line. The strut is the root `<Text>`'s, carried on
+  `AttributedText` as the hidden `paragraph_strut` `ResolvedTextStyle` (only its font size, weight, family, italic,
+  font variant and resolved line height count): a smaller nested span never lowers the paragraph or moves its baseline.
+  The core always sets it; a directly constructed text without one keeps the engines' historic first-span fallback
+  (`AttributedText::paragraph_strut_or_first`). Windows, Linux and GPUI put that box into every custom line;
+  CoreText uses it for the paragraph height and returns smaller-span-only lines to the strut baseline; Android gives
+  a line with no larger run or attachment the strut's box (`TextLayouts.Strut`). CSS's
   `top` / `bottom` (the line box's) and `sub` / `super` / lengths are not offered: the engines size placeholders
   before lines exist. The headless engine's natural font is 1.2 em (ascent 1.2 em, descent 0, x height 0.5 em), with explicit `lineHeight` spread around that ascent by half-leading. After the final layout the core places its native view, a child of the text view (Android's
   `TextBox` is a ViewGroup for this), on the placeholder (`TextEngine::attachments`); attachments cut off by the line limit or

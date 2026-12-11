@@ -71,7 +71,7 @@ fn NewDramaGridSurface(
                 _ => "new.scroll:2",
             };
             crate::view_memory::remember_scroll(
-                virtual_list(
+                list(
                     move || items.with(Vec::len),
                     move |at| {
                         let item = computed(move || {

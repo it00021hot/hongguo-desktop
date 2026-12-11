@@ -35,7 +35,7 @@ pub(crate) fn copy_button(
 }
 
 pub(crate) async fn copy_feedback(value: String) -> SharedString {
-    tr(match set_clipboard(value).await {
+    tr(match set_clipboard_text(value).await {
         ClipboardWrite::Written | ClipboardWrite::Requested => "common.copied",
         ClipboardWrite::Failed => "common.copyFailed",
     })

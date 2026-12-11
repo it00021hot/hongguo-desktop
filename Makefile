@@ -1,5 +1,7 @@
 .PHONY: help dev nsh nsh-check nsh-package native-sdk build lint lint-macos fmt assets clean
 
+NSH ?= ./target/nsh-cli/debug/nsh$(if $(filter Windows_NT,$(OS)),.exe)
+
 ifneq ($(OS),Windows_NT)
 ifeq ($(shell uname -s),Darwin)
 export VVDEC_BUSY_WAIT_TIME_MIN ?= 0
@@ -15,11 +17,11 @@ help:
 
 dev: nsh
 nsh:
-	nsh run crates/hongguo-nsh
+	$(NSH) run crates/hongguo-nsh
 nsh-check:
-	nsh check crates/hongguo-nsh
+	$(NSH) check crates/hongguo-nsh
 nsh-package:
-	nsh package crates/hongguo-nsh --target $(TARGET) $(ARGS)
+	$(NSH) package crates/hongguo-nsh --target $(TARGET) $(ARGS)
 native-sdk:
 	cargo build-tool setup
 build: native-sdk

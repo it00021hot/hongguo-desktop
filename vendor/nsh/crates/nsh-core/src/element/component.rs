@@ -172,9 +172,25 @@ fn specs_of<A: Api>(types: &mut TsTypes) -> Vec<MethodSpec> {
             params: m
                 .params
                 .iter()
-                .map(|(n, ts, optional)| (*n, ts(types), *optional))
+                .map(|(n, ts, optional)| {
+                    (
+                        *n,
+                        if super::DECLARATIONS {
+                            ts(types)
+                        } else {
+                            String::new()
+                        },
+                        *optional,
+                    )
+                })
                 .collect(),
-            returns: m.returns.map(|ts| ts(types)),
+            returns: m.returns.map(|ts| {
+                if super::DECLARATIONS {
+                    ts(types)
+                } else {
+                    String::new()
+                }
+            }),
             call: m.call,
         })
         .collect()
@@ -405,7 +421,9 @@ pub struct ComponentSpec {
 
 /// The props JS sets on a component's host as on a view (TSX's
 /// `ComponentHostProps` but `ref`): the app's classes and styles, its test
-/// id, its tooltip, layout, file drop, mouse and context menu events.
+/// id, its accessibility, its tooltip, whether it is a stop of Tab, layout,
+/// file drop, mouse and context menu events, the actions assistive
+/// technologies perform, and the platform-only props (`android={{ ripple }}`).
 pub const HOST_PROPS: &[&str] = &[
     "class",
     "classList",
@@ -417,7 +435,23 @@ pub const HOST_PROPS: &[&str] = &[
     "focusVisibleStyle",
     "disabledStyle",
     "testID",
+    "accessible",
+    "accessibilityLabel",
+    "accessibilityHint",
+    "accessibilityDescription",
+    "role",
+    "accessibilityState",
+    "accessibilityValue",
+    "accessibilityElementsHidden",
+    "importantForAccessibility",
+    "accessibilityLiveRegion",
+    "accessibilityActions",
+    "accessibilityLevel",
+    "accessibilityActiveDescendant",
+    "accessibilityControls",
+    "accessibilityDescribedBy",
     "tooltip",
+    "focusable",
     "onLayout",
     "onFileDragEnter",
     "onFileDragLeave",
@@ -427,6 +461,13 @@ pub const HOST_PROPS: &[&str] = &[
     "onMouseLeave",
     "onMouseUp",
     "onContextMenu",
+    "onAccessibilityAction",
+    "ios",
+    "android",
+    "macos",
+    "windows",
+    "desktop",
+    "web",
 ];
 
 /// What makes a component's props', events' and methods' specs.
@@ -558,8 +599,9 @@ pub(crate) trait AnyInstance {
     fn failure_owner(&self) -> super::Owner;
     /// Made by JS (where no owner is): its view will be made under
     /// `parent`, the owner of the nearest component above it in the tree,
-    /// so it sees that one's context.
-    fn adopt(&mut self, parent: super::Owner);
+    /// so it sees that one's context, and goes with `keeper`, that
+    /// component's view.
+    fn adopt(&mut self, parent: super::Owner, keeper: super::Owner);
     /// It is the component of `host`, made where `parent` owns.
     fn place(&mut self, host: crate::NodeId, parent: super::Owner);
 }
@@ -782,7 +824,7 @@ impl Root {
     }
 
     /// The status bar's default (`nsh.json` `"statusBar"`), under what
-    /// pages and dialogs set (`Screen::status_bar`, `Modal::status_bar`).
+    /// pages and dialogs set (`Screen::status_bar`, `Dialog::status_bar`).
     pub fn status_bar(mut self, setting: crate::StatusBarSetting) -> Self {
         self.status_bar = Some(setting);
         self
@@ -1045,6 +1087,8 @@ pub struct Registry {
     /// The stand-ins its modules give headless runs, by name
     /// ([`Registry::fake`]).
     fakes: Arc<Vec<(&'static str, Arc<dyn crate::fake::Fake>)>>,
+    /// GPU views' renderers by name ([`Registry::gpu_renderer_source`]).
+    gpu_renderers: Arc<Vec<(&'static str, crate::gpu::GpuSource)>>,
 }
 
 /// A function each engine serving a set runs once ([`Registry::setup`]).
@@ -1260,6 +1304,14 @@ impl Registry {
                 );
                 fakes.push((name, fake.clone()));
             }
+            let renderers = Arc::make_mut(&mut out.gpu_renderers);
+            for (name, source) in set.gpu_renderers.iter() {
+                assert!(
+                    renderers.iter().all(|(n, _)| n != name),
+                    "two GPU renderers are named `{name}`, by two UI sets"
+                );
+                renderers.push((name, source.clone()));
+            }
             let types = Arc::make_mut(&mut out.types);
             for (name, ty) in set.types.iter() {
                 if let Some(old) = types.insert(name, ty.clone()) {
@@ -1331,6 +1383,20 @@ impl Registry {
         out
     }
 
+    /// What the set and its submodules register that their description
+    /// leaves out (the names of their fakes and GPU renderers, how many
+    /// setups they have, whether they have tokens and scroll bars): with
+    /// it, two ways of making a set compare in full (`describe_split`).
+    pub(crate) fn undescribed(&self) -> String {
+        let sets = self.sets().into_iter().map(|set| {
+            let fakes: Vec<_> = set.fakes.iter().map(|(name, _)| *name).collect();
+            let renderers: Vec<_> = set.gpu_renderers.iter().map(|(name, _)| *name).collect();
+            let sources = (set.tokens.is_some(), set.scrollbars.is_some());
+            (fakes, renderers, set.setups.len(), sources)
+        });
+        format!("{:?}", Vec::from_iter(sets))
+    }
+
     /// Exports `values` `nsh-js` makes for the set (`NavStack`, `NavPage`),
     /// declared by hand rather than generated from a spec.
     pub fn native_values(&mut self, values: &[&'static str]) -> &mut Self {
@@ -1393,6 +1459,30 @@ impl Registry {
     pub fn setup(&mut self, f: impl Fn() + Send + Sync + 'static) -> &mut Self {
         Arc::make_mut(&mut self.setups).push(Arc::new(f));
         self
+    }
+
+    /// Registers `source` as the renderer of GPU views named `name`
+    /// (`gpuView("gallery/scene", …)` in TSX, `gpu_view().renderer_named`
+    /// in Rust); a later registration of a name replaces an earlier one.
+    /// An app's crate calls `nsh-gpu`'s `gpu_renderer`, which makes the
+    /// source, from its `#[native_module]` function ([`crate::gpu`]).
+    pub fn gpu_renderer_source(
+        &mut self,
+        name: &'static str,
+        source: crate::gpu::GpuSource,
+    ) -> &mut Self {
+        let renderers = Arc::make_mut(&mut self.gpu_renderers);
+        renderers.retain(|(n, _)| *n != name);
+        renderers.push((name, source));
+        self
+    }
+
+    /// The renderer registered as `name` ([`Self::gpu_renderer_source`]).
+    pub fn registered_gpu_renderer(&self, name: &str) -> Option<&crate::gpu::GpuSource> {
+        self.gpu_renderers
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, s)| s)
     }
 
     /// Gives headless runs `fake` in place of what a module of the set asks
@@ -1552,6 +1642,9 @@ impl Registry {
     /// component or a function of its name, or exported flat, by that
     /// component or function, or its functions).
     pub fn undocumented(&self) -> Vec<String> {
+        if !super::DECLARATIONS {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let specs = self.specs();
         for c in &specs {
@@ -1670,6 +1763,9 @@ fn of_set(set: Option<&str>) -> String {
 /// declares them, building on the module (`BackHandlerModule & ...`), as
 /// it declares the re-exports and native values it makes.
 pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
+    if !super::DECLARATIONS {
+        return String::new();
+    }
     let specs = registry.specs();
     let modules = registry.module_specs();
     let classes = registry.class_specs();

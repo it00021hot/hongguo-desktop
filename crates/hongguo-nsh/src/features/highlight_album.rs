@@ -13,7 +13,7 @@ pub(super) fn page(
     nav: Navigation,
     id: String,
     entry: AlbumEntry,
-) -> Screen {
+) -> NavPage {
     let owner = stored(Route::AlbumPlayer(id.clone(), entry.clone()));
     let album_id = stored(id);
     let entry = stored(entry);

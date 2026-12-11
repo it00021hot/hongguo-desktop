@@ -32,6 +32,59 @@ impl NativeComponent for Square {
     }
 }
 
+/// A native component that only shows a picture under the app's own
+/// controls: it leaves the pointer to nsh.
+struct Screen;
+
+impl NativeComponent for Screen {
+    fn render(&mut self, _: &mut Window, _: &mut GpuiApp) -> Option<AnyElement> {
+        Some(div().size_full().into_any_element())
+    }
+
+    fn takes_pointer(&self) -> bool {
+        false
+    }
+
+    fn set_prop(
+        &mut self,
+        _: &str,
+        _: Option<&serde_json::Value>,
+        _: &mut Window,
+        _: &mut GpuiApp,
+    ) {
+    }
+}
+
+/// A view laid over each component that records its presses: over a
+/// `Square` (which takes the pointer), then over a `Screen` (which does not).
+const OVERLAYS_ON_COMPONENTS: &str = r#"
+import { mount, nativeComponent, signal, View } from "nsh";
+import { Input } from "nsh/base";
+
+const Square = nativeComponent<{}, {}>("test.square", { props: [], events: [] });
+const Screen = nativeComponent<{}, {}>("test.screen", { props: [], events: [] });
+const cover = { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 } as const;
+
+function App() {
+  const text = signal("none");
+  const pressed = (name: string) => text.set(`${text()} ${name}`);
+  return (
+    <View style={{ flex: 1 }}>
+      <View style={{ height: 40 }}>
+        <Square style={{ flex: 1 }} />
+        <View focusable={false} onPress={() => pressed("square")} style={cover} />
+      </View>
+      <View style={{ height: 40 }}>
+        <Screen style={{ flex: 1 }} />
+        <View focusable={false} onPress={() => pressed("screen")} style={cover} />
+      </View>
+      <Input autoFocus value={text()} onChange={({ value }) => text.set(value)} style={{ height: 30 }} />
+    </View>
+  );
+}
+mount(App);
+"#;
+
 /// A component and, after it, a focused field.
 const FIELD_AFTER_COMPONENT: &str = r#"
 import { mount, signal, View } from "nsh";
@@ -259,9 +312,10 @@ mount(() => <View style={{ height: platform.idiom === "desktop" ? 96 : 0, flexSh
     }
 
     let (done, settled) = std::sync::mpsc::channel();
-    let window = cx.update(|cx| {
-        crate::open_app_window(crate::AppSource::Bundle(bundle), inline_options(), cx).unwrap()
+    let opening = cx.update(|cx| {
+        crate::open_app_window(crate::AppSource::Bundle(bundle), inline_options(), cx)
     });
+    let window = cx.foreground_executor().block_test(opening).unwrap();
     window
         .update(cx, |view, _, _| acknowledge_mount(view, done))
         .unwrap();
@@ -293,22 +347,27 @@ fn windows(cx: &mut TestAppContext) {
     plain_js_root_respects_inline_opt_in(cx);
     crate::surface::tests::committed_content_height_reaches_host_observers(cx);
     keys_reach_the_fields_of_a_surface_showing_a_native_component(cx);
+    views_over_a_component_that_leaves_the_pointer_take_presses(cx);
     a_captured_key_release_is_kept_from_the_window(cx);
     compositions_are_reported_and_hold_values_until_they_end(cx);
     menu_shortcuts_leave_a_focused_field_the_keys_it_uses(cx);
     presses_carry_where_the_pointer_was(cx);
     a_click_that_focuses_a_field_selecting_on_focus_selects_its_text(cx);
     files_dropped_from_outside_reach_the_view_under_them(cx);
+    files_dropped_after_a_key_press_still_reach_the_view_under_them(cx);
     presses_carry_the_modifier_keys_and_click_count(cx);
     mouse_events_carry_the_position_button_and_modifiers(cx);
+    the_cursor_follows_the_view_under_the_mouse(cx);
     a_view_removed_under_the_mouse_hears_no_leave(cx);
     an_embedded_surface_takes_the_keyboard_when_its_app_focuses_a_field(cx);
     text_typed_ahead_of_enter_or_a_binding_lands_in_the_next_field(cx);
     a_popovers_field_follows_its_trigger_in_the_tab_order(cx);
+    tab_wraps_around_inside_an_open_dialog(cx);
     the_app_s_shortcuts_reach_it_while_a_native_component_has_the_keyboard(cx);
     js_and_rust_view_shortcuts_fire_together_in_either_order(cx);
     each_view_s_functions_read_the_context_its_options_gave_its_engine(cx);
     quit_and_close_requests_go_to_the_handler_instead_of_acting(cx);
+    the_quit_shortcut_asks_the_app_without_quitting(cx);
     an_auto_hidden_menu_bar_shows_on_alt_alone_and_while_a_menu_is_open(cx);
     asset_uris_resolve_in_the_first_directory_that_has_the_file(cx);
     the_host_s_theme_overrides_win_over_the_app_s_tokens_they_name(cx);
@@ -352,6 +411,28 @@ fn keys_reach_the_fields_of_a_surface_showing_a_native_component(cx: &mut TestAp
     wait_for(&view, cx, "bc");
     cx.simulate_keystrokes("right shift-right backspace");
     wait_for(&view, cx, "b");
+}
+
+fn views_over_a_component_that_leaves_the_pointer_take_presses(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", OVERLAYS_ON_COMPONENTS, &[]).unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    view.update(cx, |view, _| {
+        view.register_component("test.square", Rc::new(|_| Box::new(Square)));
+        view.register_component("test.screen", Rc::new(|_| Box::new(Screen)));
+        view.load(App::Js(Bundle::source(code)));
+    });
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    wait_for(&view, cx, "none");
+    let (x, y) = view.read_with(cx, |view, _| view.surface().origin.get());
+    // The square keeps its box: the view over it hears nothing. The
+    // screen leaves its box to nsh: the view over it is pressed.
+    for top in [20.0, 60.0] {
+        cx.simulate_click(
+            gpui::point(gpui::px(x + 20.0), gpui::px(y + top)),
+            gpui::Modifiers::default(),
+        );
+    }
+    wait_for(&view, cx, "none screen");
 }
 
 mod captured_keys {
@@ -673,6 +754,54 @@ fn a_popovers_field_follows_its_trigger_in_the_tab_order(cx: &mut TestAppContext
     on_trigger(&view, cx);
     tab(&view, cx, true);
     wait_for(&view, cx, "before");
+}
+
+/// A field behind an open dialog with two fields in it (#4020).
+const DIALOG_FIELDS: &str = r#"
+import { mount, View } from "nsh";
+import { Dialog, Input } from "nsh/base";
+
+function App() {
+  return (
+    <View style={{ flex: 1, padding: 8, gap: 8 }}>
+      <Input value="behind" style={{ height: 30 }} />
+      <Dialog open accessibilityLabel="Probe" style={{ padding: 8, gap: 8 }}>
+        <Input value="first" style={{ width: 100, height: 30 }} />
+        <Input value="second" style={{ width: 100, height: 30 }} />
+      </Dialog>
+    </View>
+  );
+}
+mount(App);
+"#;
+
+fn tab_wraps_around_inside_an_open_dialog(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", DIALOG_FIELDS, &[]).unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    view.update(cx, |view, _| view.load(App::Js(Bundle::source(code))));
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    let tab = |view: &Entity<AppView>, cx: &mut VisualTestContext, shift: bool| {
+        view.update(cx, |view, _| {
+            let modifiers = crate::input::Modifiers {
+                shift,
+                ..crate::input::Modifiers::default()
+            };
+            let surface = view.surface().clone();
+            assert!(
+                crate::input::key(&surface, down(crate::keys::VK_TAB, modifiers)),
+                "Tab left the dialog"
+            );
+        });
+    };
+    // The dialog focuses its first field; past either end Tab wraps
+    // around to the other, never to the field behind it.
+    wait_for(&view, cx, "first");
+    tab(&view, cx, false);
+    wait_for(&view, cx, "second");
+    tab(&view, cx, false);
+    wait_for(&view, cx, "first");
+    tab(&view, cx, true);
+    wait_for(&view, cx, "second");
 }
 
 struct KeyLog {
@@ -1226,6 +1355,61 @@ fn a_click_that_focuses_a_field_selecting_on_focus_selects_its_text(cx: &mut Tes
     wait_for(&view, cx, "xyz");
 }
 
+/// A key press turns GPUI's input modality to keyboard, under which no hitbox
+/// counts as hovered, and a file drag's events do not turn it back: the drop
+/// must still reach the view under the pointer (#3459).
+fn files_dropped_after_a_key_press_still_reach_the_view_under_them(cx: &mut TestAppContext) {
+    let source = r#"
+import { mount, signal, View } from "nsh";
+import { Input } from "nsh/base";
+const log = signal<string[]>([]);
+const add = (entry: string) => log.set([...log(), entry]);
+mount(() => <View style={{ flex: 1 }}>
+  <View
+    onFileDragEnter={() => add("enter")}
+    onFileDragLeave={() => add("leave")}
+    onFileDrop={(e) => add("drop " + e.uris.join(";"))}
+    style={{ height: 100 }}
+  />
+  <Input autoFocus readonly value={log().join(", ") || "none"} style={{ height: 30 }} />
+</View>);
+"#;
+    let code = nsh_bundler::compile_module("App.tsx", source, &[]).unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    view.update(cx, |view, _| view.load(App::Js(Bundle::source(code))));
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    wait_for(&view, cx, "none");
+    let origin = view.read_with(cx, |view, _| view.surface().origin.get());
+    let at = gpui::point(gpui::px(origin.0 + 10.0), gpui::px(origin.1 + 50.0));
+    // The pointer rests over the destination, then a key is pressed.
+    cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+    cx.simulate_keystrokes("right");
+    let send = |cx: &mut VisualTestContext, event: gpui::FileDropEvent| {
+        cx.update(|window, cx| {
+            window.dispatch_event(gpui::PlatformInput::FileDrop(event), cx);
+        });
+        cx.run_until_parked();
+    };
+    let paths = gpui::ExternalPaths(
+        vec![std::path::PathBuf::from(crate::file_drop::test_path(
+            "k.txt",
+        ))]
+        .into(),
+    );
+    send(
+        cx,
+        gpui::FileDropEvent::Entered {
+            position: at,
+            paths,
+        },
+    );
+    send(cx, gpui::FileDropEvent::Pending { position: at });
+    wait_for(&view, cx, "enter");
+    send(cx, gpui::FileDropEvent::Submit { position: at });
+    let dropped = crate::file_drop::test_url("k.txt");
+    wait_for(&view, cx, &format!("enter, drop {dropped}, leave"));
+}
+
 fn files_dropped_from_outside_reach_the_view_under_them(cx: &mut TestAppContext) {
     let source = r#"
 import { mount, signal, View } from "nsh";
@@ -1373,6 +1557,33 @@ fn presses_carry_where_the_pointer_was(cx: &mut TestAppContext) {
     wait_for(&view, cx, "at 10 12 in 18 20");
 }
 
+/// Runs the window until the engine has run everything sent to it so far
+/// and the window has applied the batches that made.
+#[track_caller]
+fn flush_engine(view: &Entity<AppView>, cx: &mut VisualTestContext) {
+    let (done, flushed) = std::sync::mpsc::channel();
+    view.read_with(cx, |view, _| {
+        view.surface().control(|control| {
+            control.flush(move |_| {
+                let _ = done.send(());
+            });
+        });
+    });
+    let start = Instant::now();
+    loop {
+        cx.run_until_parked();
+        if flushed.try_recv().is_ok() {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the engine never flushed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cx.run_until_parked();
+}
+
 /// Runs the window until the focused field's text satisfies `done`, and
 /// returns it.
 #[track_caller]
@@ -1404,6 +1615,35 @@ impl gpui::Render for Framed {
         use gpui::ParentElement as _;
         div().size_full().child(self.0.clone())
     }
+}
+
+fn the_quit_shortcut_asks_the_app_without_quitting(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+import { mount, signal } from "nsh";
+import { Input } from "nsh/base";
+import { Application } from "nsh/desktop";
+
+function App() {
+    const status = signal("waiting");
+    Application.on("quitRequest", () => status.set("quit requested"));
+    return <Input autoFocus value={status()} style={{ height: 30 }} />;
+}
+mount(App);
+"#,
+        &[],
+    )
+    .unwrap();
+    let (view, cx) = owned_view(cx, inline_options(), code, |_| {});
+    wait_for(&view, cx, "waiting");
+    flush_engine(&view, cx);
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-q"
+    } else {
+        "ctrl-q"
+    });
+    wait_for(&view, cx, "quit requested");
 }
 
 /// Opens a window whose root holds an [`AppView`] that owns the window,
@@ -2035,6 +2275,85 @@ fn mouse_events_carry_the_position_button_and_modifiers(cx: &mut TestAppContext)
     );
 }
 
+/// A row of 40 × 20 boxes from the window's corner, one per CSS cursor
+/// keyword (#4535), over a focused field that shows `ready`.
+const CURSORS: &str = r#"
+import { mount, View } from "nsh";
+import { Input } from "nsh/base";
+
+const cursors = [
+  "default", "pointer", "text", "crosshair", "not-allowed", "col-resize", "row-resize",
+  "n-resize", "e-resize", "s-resize", "w-resize", "ns-resize", "ew-resize",
+  "ne-resize", "nw-resize", "se-resize", "sw-resize", "nesw-resize", "nwse-resize",
+];
+
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <View style={{ flexDirection: "row", height: 20 }}>
+        {cursors.map((c) => <View style={{ width: 40, height: 20, cursor: c as any }} />)}
+      </View>
+      <Input autoFocus value="ready" style={{ height: 30 }} />
+    </View>
+  );
+}
+mount(App);
+"#;
+
+/// The cursor GPUI shows where the mouse is: each box's own, as GPUI's
+/// cursor styles (the shapes the platforms draw for them), and the arrow
+/// past the boxes.
+fn the_cursor_follows_the_view_under_the_mouse(cx: &mut TestAppContext) {
+    use gpui::CursorStyle as S;
+    let code = nsh_bundler::compile_module("App.tsx", CURSORS, &[]).unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    view.update(cx, |view, _| view.load(App::Js(Bundle::source(code))));
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    wait_for(&view, cx, "ready");
+    let id = cx.update(|window, _| window.window_handle().window_id().as_u64());
+    let mut cursor_at = |x: f32, y: f32| -> Option<S> {
+        cx.simulate_mouse_move(
+            gpui::point(gpui::px(x), gpui::px(y)),
+            None,
+            Default::default(),
+        );
+        cx.run_until_parked();
+        let state = std::ops::DerefMut::deref_mut(cx).update(|cx: &mut GpuiApp| cx.debug_state());
+        let window = state["windows"]
+            .as_array()
+            .and_then(|w| w.iter().find(|w| w["id"].as_u64() == Some(id)))
+            .expect("the window's state");
+        serde_json::from_value(window["cursor_style"].clone()).unwrap()
+    };
+    let expected = [
+        S::Arrow,
+        S::PointingHand,
+        S::IBeam,
+        S::Crosshair,
+        S::OperationNotAllowed,
+        S::ResizeColumn,
+        S::ResizeRow,
+        S::ResizeUp,
+        S::ResizeRight,
+        S::ResizeDown,
+        S::ResizeLeft,
+        S::ResizeUpDown,
+        S::ResizeLeftRight,
+        // GPUI has no single-arrow diagonal cursors.
+        S::ResizeUpRightDownLeft,
+        S::ResizeUpLeftDownRight,
+        S::ResizeUpLeftDownRight,
+        S::ResizeUpRightDownLeft,
+        S::ResizeUpRightDownLeft,
+        S::ResizeUpLeftDownRight,
+    ];
+    let shown: Vec<_> = (0..expected.len())
+        .map(|i| cursor_at(i as f32 * 40.0 + 20.0, 10.0))
+        .collect();
+    assert_eq!(shown, expected.map(Some));
+    assert_eq!(cursor_at(900.0, 10.0), Some(S::Arrow));
+}
+
 /// Pad A at (10, 10), 100 × 40, replaced by pad B in the same place when
 /// the mouse enters it, over a focused field that logs the pads' enters
 /// and leaves. Each pad's handlers hold its view through its ref: a cycle,
@@ -2286,6 +2605,9 @@ fn a_command_without_a_search_field_takes_the_keyboard_on_focus(cx: &mut TestApp
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    // The command binds its keys once the engine hears of the focus: they
+    // reach the window's keymap in a later batch.
+    flush_engine(&view, cx);
     // Its keys reach it: Down moves to the next item, Return chooses it.
     cx.simulate_keystrokes("down");
     cx.run_until_parked();

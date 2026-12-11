@@ -12,8 +12,9 @@
 //! view has a frame to render or collect ([`ShaderView::wants_frame`]: its
 //! uniforms or size changed, or it reads `nsh.time`); each tick renders at
 //! the screen's scale and a frame that comes back becomes the sublayer's
-//! contents. A view outside any window renders nothing until it is back in
-//! one.
+//! contents. A view out of sight ([`crate::sight::shown`]: outside any
+//! window, hidden, or clipped away by an ancestor, as a row scrolled out of
+//! its list) renders nothing until it shows again.
 //!
 //! Effects and transitions ([`ShaderRole`]) draw their children through
 //! the shader: the children are in a view of their own
@@ -44,7 +45,7 @@ use std::{cell::OnceCell, sync::Arc, time::Instant};
 use nsh_core::{
     NodeId, ViewStyle,
     animation::AnimationValue,
-    geometry::{Points, px, size},
+    geometry::{Points, size},
     shader::{ShaderInput, ShaderLayer, ShaderRole},
 };
 use nsh_engine::shader::{Frame, PixelFormat, Renderer, ShaderView};
@@ -56,10 +57,7 @@ use objc2_quartz_core::{CADisplayLink, CALayer, CAShapeLayer, kCAGravityResize};
 use objc2_ui_kit::UIView;
 use rustc_hash::FxHashMap;
 
-use crate::{
-    decor::{corner_mask, quiet, rounded, set_corners},
-    target::EventTarget,
-};
+use crate::{decor::quiet, target::EventTarget};
 
 /// Whether the children `view`'s shader draws are hidden at `now`: an
 /// effect's always, a transition's while it runs; never where the
@@ -71,9 +69,9 @@ fn hides(view: &mut ShaderView, renderer: &OnceCell<Option<Renderer>>, now: Inst
 
 /// Over the fills, gradients and inset shadows `decor` and `visual` put
 /// behind the children (from -1024), under the borders drawn there
-/// (-1023) and the children themselves: the shader paints the box as a
-/// background image would.
-const SHADER_Z: CGFloat = -1024.0 + 0.75;
+/// (-1023) and the children themselves: the shader (or a GPU view's
+/// renderer, [`crate::gpu`]) paints the box as a background image would.
+pub(crate) const SHADER_Z: CGFloat = -1024.0 + 0.75;
 
 /// Above every child: the frames of an effect show instead of them.
 const OVER: CGFloat = 1.0e6;
@@ -243,15 +241,12 @@ impl Shaders {
         }
         let role = layer.role;
         let state = self.views.entry(id).or_insert_with(|| {
-            let shown = CALayer::new();
-            shown.setZPosition(if role == ShaderRole::Fill {
+            let z = if role == ShaderRole::Fill {
                 SHADER_Z
             } else {
                 OVER
-            });
-            // SAFETY: an immutable Core Animation constant.
-            shown.setContentsGravity(unsafe { kCAGravityResize });
-            host.layer().addSublayer(&shown);
+            };
+            let shown = frames_layer(host, z);
             ShaderState {
                 host: host.retain(),
                 layer: shown,
@@ -269,13 +264,15 @@ impl Shaders {
         });
         let inputs = layer.shader.inputs();
         let before = std::mem::replace(&mut state.children, children);
-        state.stale = role != ShaderRole::Fill;
-        state.backdrop_stale = inputs.contains(ShaderInput::Backdrop);
         state.view.set_layer(Some(layer));
-        state.layout(style, scale);
+        let active = !matches!(role, ShaderRole::Transition | ShaderRole::ScreenTransition)
+            || state.view.has_transition();
+        state.stale = active && role != ShaderRole::Fill;
+        state.backdrop_stale = active && inputs.contains(ShaderInput::Backdrop);
+        let unmasked = state.layout(style, scale);
         // An effect always shows its frames, a transition while it runs (a
         // new layer mid-run too); without a device, the children.
-        let changed = state.update_masked(&self.renderer, Instant::now());
+        let changed = state.update_masked(&self.renderer, Instant::now()) || unmasked;
         let children = state.children.clone();
         // What it drew before shows again, unless another shader hides it.
         if let Some(before) = before.filter(|b| children.as_deref() != Some(&**b)) {
@@ -305,11 +302,15 @@ impl Shaders {
         for s in self.views.values_mut() {
             // Only a shader that reads them pictures its children (the
             // whole root, for a screen's) or its backdrop again.
-            let reads = s.reads_children() || s.reads(ShaderInput::Backdrop);
-            if !reads || *s.host == *view {
+            let reads_children = s.reads_children();
+            if !(reads_children || s.reads(ShaderInput::Backdrop)) || *s.host == *view {
                 continue;
             }
-            let inside = is_screen(s.role) || view.isDescendantOfView(&s.host);
+            // A children's picture already due needs no look at where the
+            // view is: this runs for every animated view each frame, and
+            // after the first marks it, the walk up would change nothing.
+            let inside = reads_children
+                && (s.stale || is_screen(s.role) || view.isDescendantOfView(&s.host));
             s.mark(inside);
             marked = true;
         }
@@ -336,6 +337,16 @@ impl Shaders {
         let Some(s) = self.views.get_mut(&id) else {
             return;
         };
+        let bounds = s.host.bounds().size;
+        let unmasked = s.sync_size(bounds, s.scale);
+        if bounds.width <= 0.0 || bounds.height <= 0.0 || s.view.is_collapsed() {
+            s.view.finish_transition();
+            let children = unmasked.then(|| s.children.clone()).flatten();
+            if let Some(children) = children {
+                self.sync_mask(&children);
+            }
+            return;
+        }
         // The running transition's frame (copied on the GPU), or the
         // children.
         let from_frame = s.masked && s.view.set_input_from_frame(renderer, ShaderInput::From);
@@ -349,7 +360,9 @@ impl Shaders {
         }
         let now = Instant::now();
         s.view.start_transition(duration, now);
-        s.stale = true;
+        if s.view.has_transition() {
+            s.mark(true);
+        }
         let changed = s
             .update_masked(&self.renderer, now)
             .then(|| s.children.clone())
@@ -452,12 +465,43 @@ impl Shaders {
     }
 
     /// Shader view `id` was resized or restyled: the layer follows its
-    /// box and a frame of the new size is rendered.
+    /// box and a frame of the new size is rendered, or retired synchronously
+    /// when collapsed to zero area.
     pub(crate) fn layout(&mut self, id: NodeId, style: &ViewStyle, scale: CGFloat) {
-        if let Some(state) = self.views.get_mut(&id) {
-            state.layout(style, scale);
-            self.wake();
+        let unmasked = {
+            let Some(state) = self.views.get_mut(&id) else {
+                return;
+            };
+            state
+                .layout(style, scale)
+                .then(|| state.children.clone())
+                .flatten()
+        };
+        if let Some(children) = unmasked {
+            self.sync_mask(&children);
         }
+        self.wake();
+    }
+
+    /// Root view `root` changed bounds: screen shaders hosted on it follow
+    /// synchronously so zero-area collapse retires frames and transitions
+    /// without waiting for a display-link tick.
+    pub(crate) fn root_layout(&mut self, root: &UIView, scale: CGFloat) {
+        let mut unmasked = Vec::new();
+        for state in self.views.values_mut() {
+            if !is_screen(state.role) || *state.host != *root {
+                continue;
+            }
+            if state.layout_box(scale)
+                && let Some(children) = &state.children
+            {
+                unmasked.push(children.clone());
+            }
+        }
+        for children in unmasked {
+            self.sync_mask(&children);
+        }
+        self.wake();
     }
 
     /// The screen's scale changed: every shader renders again at `scale`.
@@ -512,7 +556,7 @@ impl Shaders {
 
     /// A tick of the display link: renders what is due, shows the frames
     /// that came back, and pauses the link once nothing is left to do.
-    pub(crate) fn frame(&mut self) {
+    pub(crate) fn frame(&mut self, control: &nsh_engine::EngineControl) {
         let Some(Some(renderer)) = self.renderer.get() else {
             self.set_running(false);
             return;
@@ -520,18 +564,27 @@ impl Shaders {
         let now = Instant::now();
         let mut wants = false;
         let mut masks = Vec::new();
-        for state in self.views.values_mut() {
+        for (&id, state) in &mut self.views {
             if !state.due() {
                 continue;
             }
-            // Out of every window: rendered once it is back in one, which
-            // wakes the link ([`Shaders::revisit`]); its pictures stay due.
-            if state.host.window().is_none() {
+            // Out of sight (out of every window, hidden, or clipped away by
+            // an ancestor): defer rendering and taking pictures until visible.
+            // Collapsed views already retired their frames synchronously in layout.
+            if !crate::sight::shown(&state.host) {
                 wants |= state.view.wants_frame();
                 continue;
             }
             state.take_pictures(renderer, now);
-            if state.view.render(renderer, now) {
+            let shown = state
+                .view
+                .render_with_refusal(renderer, now, &mut |revision| {
+                    control.shader_pipeline_refused(id, revision);
+                });
+            if let Some(revision) = state.view.take_first_frame() {
+                control.shader_first_frame(id, revision);
+            }
+            if shown {
                 state.show();
             }
             // A transition that ended: its children show as they are
@@ -613,6 +666,13 @@ impl ShaderState {
     /// Marks its pictures due: the children's if `inside`, the backdrop's
     /// if it reads it.
     fn mark(&mut self, inside: bool) {
+        if matches!(
+            self.role,
+            ShaderRole::Transition | ShaderRole::ScreenTransition
+        ) && !self.view.has_transition()
+        {
+            return;
+        }
         self.stale |= inside && self.reads_children();
         self.backdrop_stale |= self.reads(ShaderInput::Backdrop);
     }
@@ -683,62 +743,72 @@ impl ShaderState {
     }
 
     /// Frames the layer over the host's bounds, clips it to the rounded
-    /// box of `style`, and tells the shader its size at `scale`.
-    fn layout(&mut self, style: &ViewStyle, scale: CGFloat) {
-        let bounds = self.host.bounds().size;
-        let (w, h) = (bounds.width as f32, bounds.height as f32);
-        self.scale = scale;
+    /// box of `style`, and tells the shader its size at `scale`. Returns
+    /// `true` when a collapsed transition unmasked its children.
+    fn layout(&mut self, style: &ViewStyle, scale: CGFloat) -> bool {
         if self.role != ShaderRole::Fill {
-            // Over the box, `overflow` points beyond it.
-            let o = self.view.overflow().0 as CGFloat;
-            quiet(|| {
-                self.layer.setFrame(CGRect::new(
-                    CGPoint::new(-o, -o),
-                    CGSize::new(bounds.width + 2.0 * o, bounds.height + 2.0 * o),
-                ));
-                self.layer.setContentsScale(scale);
-            });
-            self.view.set_size(size(Points(w), Points(h)), scale as f32);
-            return;
+            return self.layout_box(scale);
         }
-        let local = CGRect::new(CGPoint::ZERO, bounds);
-        let raw = style.radii();
+        let bounds = self.host.bounds().size;
+        self.scale = scale;
+        crate::decor::clip_to_box(&self.layer, &mut self.mask, bounds, style, scale);
+        self.sync_size(bounds, scale)
+    }
+
+    /// Frames a non-fill shader layer over the host's bounds and updates its
+    /// size. Returns `true` when a collapsed transition unmasked its children.
+    fn layout_box(&mut self, scale: CGFloat) -> bool {
+        let bounds = self.host.bounds().size;
+        self.scale = scale;
+        // Over the box, `overflow` points beyond it.
+        let o = self.view.overflow().0 as CGFloat;
         quiet(|| {
-            self.layer.setFrame(local);
+            self.layer.setFrame(CGRect::new(
+                CGPoint::new(-o, -o),
+                CGSize::new(bounds.width + 2.0 * o, bounds.height + 2.0 * o),
+            ));
             self.layer.setContentsScale(scale);
-            match raw.shared() {
-                // One radius: the layer's own corners clip it.
-                Some(r) => {
-                    let half = w.min(h).max(0.0) / 2.0;
-                    let r = if w > 0.0 && h > 0.0 {
-                        r.0.min(half)
-                    } else {
-                        r.0
-                    };
-                    set_corners(&self.layer, r as CGFloat, corner_mask(&raw), raw.continuous);
-                    self.layer.setMasksToBounds(true);
-                    // SAFETY: clearing the mask.
-                    unsafe { self.layer.setMask(None) };
-                    self.mask = None;
-                }
-                // Different radii: a shape of them.
-                None => {
-                    set_corners(&self.layer, 0.0, corner_mask(&raw), raw.continuous);
-                    self.layer.setMasksToBounds(false);
-                    let mask = self.mask.get_or_insert_with(CAShapeLayer::new).clone();
-                    mask.setFrame(local);
-                    mask.setPath(Some(&rounded(local, raw.fit(size(px(w), px(h))))));
-                    // SAFETY: a mask layer owned by this state.
-                    unsafe { self.layer.setMask(Some(&mask)) };
+        });
+        self.sync_size(bounds, scale)
+    }
+
+    fn sync_size(&mut self, bounds: CGSize, scale: CGFloat) -> bool {
+        let (w, h) = (bounds.width as f32, bounds.height as f32);
+        match self
+            .view
+            .update_size(size(Points(w), Points(h)), scale as f32)
+        {
+            nsh_engine::shader::SizeChange::Unchanged => false,
+            nsh_engine::shader::SizeChange::Collapsed => {
+                self.stale = false;
+                self.backdrop_stale = false;
+                // SAFETY: clearing the contents.
+                quiet(|| unsafe { self.layer.setContents(None) });
+                if self.masked && !self.view.replaces_children(Instant::now()) {
+                    self.masked = false;
+                    true
+                } else {
+                    false
                 }
             }
-        });
-        self.view.set_size(size(Points(w), Points(h)), scale as f32);
+            nsh_engine::shader::SizeChange::Resized => {
+                self.mark(true);
+                false
+            }
+        }
     }
 
     /// Shows the last frame collected.
     fn show(&self) {
-        display_frame(&self.layer, &self.view);
+        // A frame can complete after the transition has revealed its children.
+        if self.view.has_transition()
+            || !matches!(
+                self.role,
+                ShaderRole::Transition | ShaderRole::ScreenTransition
+            )
+        {
+            display_frame(&self.layer, &self.view);
+        }
     }
 }
 
@@ -749,24 +819,45 @@ fn surface_view() -> ShaderView {
     view
 }
 
-/// Shows `view`'s last frame in `layer`: its IOSurface, which the render
-/// server shows as it is and matches from sRGB to the display on the GPU;
+/// A layer showing frames on `host`, at `z` among its sublayers, its
+/// contents stretched over its frame ([`show_surface`], [`show_pixels`]).
+pub(crate) fn frames_layer(host: &UIView, z: CGFloat) -> Retained<CALayer> {
+    let layer = CALayer::new();
+    layer.setZPosition(z);
+    // SAFETY: an immutable Core Animation constant.
+    layer.setContentsGravity(unsafe { kCAGravityResize });
+    host.layer().addSublayer(&layer);
+    layer
+}
+
+/// Shows `view`'s last frame in `layer`: its IOSurface ([`show_surface`]);
 /// else (no Metal device, or one that makes no IOSurface textures) the
-/// pixels read back, as a CGImage, whose colours Core Animation matches on
-/// the main thread.
+/// pixels read back ([`show_pixels`]).
 fn display_frame(layer: &CALayer, view: &ShaderView) {
     match view.surface() {
-        Some(surface) => quiet(|| {
-            // SAFETY: an IOSurfaceRef is an Objective-C object (`IOSurface`,
-            // toll-free bridged), a valid `contents` object.
-            unsafe {
-                layer.setContents(Some(
-                    &*(surface as *const objc2_io_surface::IOSurfaceRef as *const AnyObject),
-                ))
-            }
-        }),
-        None => set_image(layer, rgba_image(view.frame()).as_deref()),
+        Some(surface) => show_surface(layer, surface),
+        None => show_pixels(layer, view.frame()),
     }
+}
+
+/// Shows a frame's IOSurface in `layer`, which the render server shows as
+/// it is and matches from sRGB to the display on the GPU.
+pub(crate) fn show_surface(layer: &CALayer, surface: &objc2_io_surface::IOSurfaceRef) {
+    quiet(|| {
+        // SAFETY: an IOSurfaceRef is an Objective-C object (`IOSurface`,
+        // toll-free bridged), a valid `contents` object.
+        unsafe {
+            layer.setContents(Some(
+                &*(surface as *const objc2_io_surface::IOSurfaceRef as *const AnyObject),
+            ))
+        }
+    });
+}
+
+/// Shows a frame read back in `layer`, as a CGImage, whose colours Core
+/// Animation matches on the main thread (an empty frame clears it).
+pub(crate) fn show_pixels(layer: &CALayer, frame: &Frame) {
+    set_image(layer, rgba_image(frame).as_deref());
 }
 
 /// A CGImage of the frame's premultiplied sRGB RGBA pixels (`None` for an
@@ -1066,15 +1157,9 @@ impl NavOverlay {
                 render(&host.layer(), (rect.origin.x, rect.origin.y), pw, ph, scale)
             })
         });
-        let layer = CALayer::new();
-        // SAFETY: an immutable Core Animation constant.
-        layer.setContentsGravity(unsafe { kCAGravityResize });
-        layer.setZPosition(OVER);
+        let layer = frames_layer(host, OVER);
         let image = rows_image(pw, ph, before.chunks(pw * 4));
-        quiet(|| {
-            layer.setFrame(rect);
-            host.layer().addSublayer(&layer);
-        });
+        quiet(|| layer.setFrame(rect));
         // Until the first frame comes back: what showed.
         set_image(&layer, image.as_deref());
         let mut view = surface_view();

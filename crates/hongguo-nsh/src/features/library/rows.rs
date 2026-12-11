@@ -39,7 +39,7 @@ pub(super) fn build(
         rows.kind == Kind::Follows && !rows.has_more.get() && !rows.items.with(Vec::is_empty)
     };
     crate::view_memory::remember_scroll(
-        virtual_list(
+        list(
             move || rows.items.with(Vec::len),
             move |at| {
                 let item = computed(move || rows.items.with(|items| {

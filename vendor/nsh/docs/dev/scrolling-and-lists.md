@@ -1,5 +1,11 @@
 # Scrolling and lists
 
+- **Android sheet detents**: a vertical `ScrollBox` inside a bottom `Sheet` with movable detents keeps the drag.
+  Its native pre-scroll gives upward motion to the panel until its largest detent, and downward motion to the
+  panel only after the content reaches the top. The pre-scroll reports both the consumed distance and the
+  scroll view's window offset as the panel moves. The panel's existing pan end settles it; scroll momentum stays
+  in the scroll view.
+
 - **A resize keeps what a scroll view shows** (`core/resize_anchor.rs`): as a browser's scroll anchoring, in the layout
   after a change of the viewport a plain vertical scroll view past its start scrolls by as much as the first view it
   shows moved, with a `ScrollBy` in the same batch, clamped to its content. Text above the viewport wrapping onto more
@@ -8,7 +14,8 @@
 - **Content extent** (`scroll_extent` in `core/mod.rs`): a scroll view's content size is its content's own extent along
   its axis, below the viewport too. A platform adds its own insets around the viewport (iOS's bars under a large
   title), so a floor there would leave it a range to scroll over content that fits. The cross axis keeps the
-  viewport's length, which the content spans.
+  viewport's length, which the content spans, except in a zoomable view with `centerContent`: there the content's own
+  extent on both axes is what every platform centers (an image narrower than the viewport).
 - **Scrolling**: `pagingEnabled`, `snapToInterval` / `snapToOffsets` / `snapToAlignment`, `disableIntervalMomentum`,
   `decelerationRate`, `scrollable`, `bounces`, `contentInset`, `scrollbarInset`, `contentOffset`, `keyboardShouldPersistTaps`
   (`never` / `handled` / `always`), `onScroll` (+ `scrollEventThrottle`; at most once per engine turn), `onScrollDragStart` /
@@ -21,8 +28,9 @@
   `contentInset`), since the bridge cannot tell it from an unset one. Snapping is decided
   by `ScrollBehavior::snap_target` (core) on iOS and its Java port on Android, from the release offset, the projected glide and
   the velocity. Lists scrolled past their start keep the visible rows in place when items are inserted above them
-  (`splice`), as a browser's scroll anchoring does, anchored on the first row that starts in the viewport (a row the
-  viewport's start cuts through counts as above it, `ListState::reading_anchor`); at their start the rows that arrive
+  (`splice`) or rows above them are measured (`measured`), as a browser's scroll anchoring does, anchored on the first row
+  that starts in the viewport (a row the viewport's start cuts through counts as above it, `ListState::reading_anchor`; for measurements only while it was never
+  measured, since a row on screen is measured when it first shows); at their start the rows that arrive
   show, unless the list loads pages at its start (`onLoadMoreAtStart`: the page it prepends keeps the rows in place there too). Keyed changes
   (`keyExtractor`, or item identity; Rust's `.keys`) are matched row by row (`nsh_core::list_diff`, the core's
   `ListState::reorder`): a row that stays keeps its cell, its content and its measured size wherever it moves, and so
@@ -84,7 +92,11 @@
 - **List** props: `each`, `estimatedItemSize`, `numColumns` (both may change while the list shows: the first visible item keeps its place, `ListState::visible_anchor`; a change of columns remembers it in `columns_anchor`, so resizing back and forth does not drift), `inverted` (chat: item 0 at the bottom, starts at the end and keeps its
   distance from the end as content changes; with `onLoadMoreAtStart`, only while at it, the visible rows when scrolled away), `maintainVisibleContentPosition` (`autoscrollToBottomThreshold`: a list
   that is not inverted follows its end while within that distance of it, `ListState::anchor_end`; scrolled up, growth
-  below the viewport moves nothing; Rust components: `ListLayout::follow_end`, on their own lists and the lists they place), `alignment` (`bottom`, GPUI's `ListAlignment::Bottom`: rows in reading order, opens at the end with no scroll command to pin, follows it within `follow_end` or a point's rounding, `ListState::anchor_end`; it waits for an appended last row's measurement the window will reach, so one scroll lands on its real size; short content lies at the bottom, `ListState::leading`), `stickyHeaderIndices` (one column, not inverted) + `stickyHeaderOffset` (where they stick: the core subtracts a number from the sticky ranges, so platforms pin as they do without one; an animated node rides along in `StickyCell::offset`, `ListState::sticky_node`, and the platforms add its value as they pin), `header` /
+  below the viewport moves nothing; Rust components: `ListLayout::follow_end`, on their own lists and the lists they place; with
+  `animated` (`ListLayout::follow_end_animated`), a step of the end of a quarter viewport or more at once is left to an
+  animated scroll to the end, pinned like `scrollToEnd({ animated: true })` so `follow_pin` retargets it as the content
+  goes on growing and the user's drag ends it; smaller steps, and every step while that scroll is in flight, are not
+  `anchor_end`'s, `ListState::take_animated_end`), `alignment` (`bottom`, GPUI's `ListAlignment::Bottom`: rows in reading order, opens at the end with no scroll command to pin, follows it within `follow_end` or a point's rounding, `ListState::anchor_end`; it waits for an appended last row's measurement the window will reach, so one scroll lands on its real size; short content lies at the bottom, `ListState::leading`), `stickyHeaderIndices` (one column, not inverted) + `stickyHeaderOffset` (where they stick: the core subtracts a number from the sticky ranges, so platforms pin as they do without one; an animated node rides along in `StickyCell::offset`, `ListState::sticky_node`, and the platforms add its value as they pin), `header` /
   `footer` / `empty` / `separator` (a component, called once and untracked, or an element; a signal or memo, as `<If>` and `<Each>` are, is the slot's insert's to track: `slot` in `nsh-js` `list.rs`, `web/browser/list.js`), `contentStyle`
   (padding and gaps, numbers; `alignItems`: `stretch` (default), `flex-start`, `center` or `flex-end` on the cross axis) /
   `contentClass` (`p-*`, `gap-*`, `items-start` / `items-center` / `items-end` / `items-stretch`), `initialScrollAtEnd` (opens at the end before the first frame, keeps it while rows measure, and takes precedence over `initialScrollIndex`; short content stays at the top), `initialScrollIndex`, `onLoadMore` + `loadMoreThreshold`,
@@ -115,6 +127,10 @@
   distance from the end (the bottom) only while it is at its start, where item 0 shows (a chat's new message);
   scrolled away from it, a splice or a measurement before the viewport keeps the visible rows in place as on other
   lists (`ListState::loads_at_start`, `keeps_visible_rows`; `measured` returns what cancels `anchor_end`'s scroll).
+  There a measured row that changes size again and ends below the viewport's top (the newest one cut by the bottom,
+  a reply streaming into it, or one whole in view) keeps its top, as rows read from their top: the rows above it stay
+  and those below it move, as in a list that is not inverted; a row measured for the first time (scrolled in at the
+  top) and one the top cuts through grow upwards, keeping the rows under them.
 - **Spare list cells** (recycled cells without an item) keep their last row. The core hides them (`Core::set_spare`:
   `visibility: hidden` and `accessibilityElementsHidden`) when they lie in the render window, were never placed or
   the items changed, and shows them as it places them; the few the window leaves behind while scrolling stay shown.
@@ -183,5 +199,5 @@
   cells whose item moved); the rest of the overscan is bound by the engine over the following turns and frames
   within a budget. Cells assigned but not bound yet are moved out of sight like unassigned ones. Rust components'
   lists bind in the core, unpaced.
-- **Rust components**: the same props are `Scrollable`'s methods (`scroll()`, `virtual_list(..)`) and
-  `VirtualList`'s (header, footer, empty view, separators, sticky rows, viewability); `docs/dev/components.md`.
+- **Rust components**: the same props are `Scrollable`'s methods (`scroll()`, `list(..)`) and
+  `List`'s (header, footer, empty view, separators, sticky rows, viewability); `docs/dev/components.md`.

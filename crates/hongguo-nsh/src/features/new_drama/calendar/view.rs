@@ -130,7 +130,7 @@ pub(super) fn presentation(state: State, events: Events) -> View {
                 |style| style.hidden(),
             )
             .child(
-                virtual_list(
+                list(
                     move || feed.with(|result| result.map_or(0, |result| result.page.items.len())),
                     move |at| {
                         let item = computed(move || {

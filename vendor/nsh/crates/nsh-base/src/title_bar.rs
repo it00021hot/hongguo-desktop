@@ -6,16 +6,45 @@
 //! only steps aside on the pane at the window's edge.
 
 use nsh_core::{
-    element::desktop::current_window,
+    element::{LayoutCurve, LayoutTransition, desktop::current_window},
     geometry::{Edges, Points},
     prelude::*,
 };
+
+/// How the bar's content moves aside when the controls come into a bar
+/// that keeps its height (macOS's traffic lights in full screen, shown
+/// while the pointer is at the top of the screen), and back when they go:
+/// as long as the system takes to bring them in.
+const MAKE_ROOM: LayoutTransition = LayoutTransition::new(LayoutCurve::EaseOut, 180.0);
 
 /// The props of [`TitleBar`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct TitleBarProps {
     /// What the bar holds (a title, a sidebar toggle, the app's buttons).
     pub children: Prop<Children>,
+}
+
+/// Something that moves bars without changing their frame in their
+/// parent (a split's panel resized, a dock opened or closed) happened:
+/// every [`TitleBar`] measures where it is again.
+#[derive(Clone, Copy, Default)]
+struct BarsMoved(u32);
+
+/// Tells every [`TitleBar`] that it may have moved inside its window
+/// while its own frame in its parent stayed the same: a container whose
+/// children move with it (a resizable panel) calls it when it is laid
+/// out again.
+pub(crate) fn bars_may_have_moved() {
+    if let Some(moved) = try_global::<BarsMoved>() {
+        moved.update(|m| m.0 = m.0.wrapping_add(1));
+    }
+}
+
+/// Whether a bar `top` points below the top of the window's content and
+/// `height` tall reaches the window controls, which take the window's
+/// title bar area: `area.top` from the top.
+fn meets_controls(area: Edges<Points>, top: Points, height: Points) -> bool {
+    top.0 < area.top.0 && top.0 + height.0 > 0.0
 }
 
 /// The insets that keep a bar's content clear of the window controls:
@@ -45,30 +74,81 @@ pub fn title_bar_insets(
 /// at least and lays its children out in a row; it adds padding at the
 /// left and right edges only where it overlaps the system's window
 /// controls, in the current window (`<Window>`), including after entering
-/// or leaving full screen (where there are none). Colors, borders, gaps and
-/// any further padding are the app's `class` and `style`.
+/// or leaving full screen. Controls that come and go in a bar that keeps
+/// its height (macOS's traffic lights in full screen) move its content
+/// aside and back, animated. Colors, borders, gaps and any further padding
+/// are the app's `class` and `style`.
 #[component]
 pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let me = element_ref();
-    // Where the bar is across the window: left edge and width.
-    let place = signal((Points::ZERO, Points::ZERO));
+    // Where the bar is in the window: left edge, width, top and height.
+    let place = signal((Points::ZERO, Points::ZERO, Points::ZERO, Points::ZERO));
     let window = current_window();
-    let area = computed(move || window.title_bar());
+    let area = {
+        let window = window.clone();
+        computed(move || window.title_bar())
+    };
+    // The width of the window the bar is in: its own content, not the
+    // surface's (which follows the app's primary window).
+    let content_width = computed(move || {
+        window
+            .state()
+            .map(|state| state.content_bounds.size.width)
+            .unwrap_or_else(|| nsh_core::prelude::window().width)
+    });
     let measure = move || {
         spawn(async move {
             if let Some(m) = me.measure().await {
-                place.set((m.page.x, m.frame.size.width));
+                place.set((m.page.x, m.frame.size.width, m.page.y, m.frame.size.height));
             }
         });
     };
     // A change of the window's width or of its controls moves the bar.
+    // A platform may report the window's new state (Windows: maximize,
+    // restore) before the surface's new size is laid out, so the bar is
+    // measured again when the laid out size changes and once more on the
+    // next frame: a bar in a fixed-width pane keeps its frame in its
+    // parent, so no `on_layout` of its own corrects a stale place.
     effect(move || {
-        let _ = (nsh_core::prelude::window(), area.get());
+        let _ = (
+            content_width.get(),
+            area.get(),
+            nsh_core::prelude::window().width,
+        );
+        untracked(measure);
+        spawn(async move {
+            next_frame().await;
+            measure();
+        });
+    });
+    // A container around it moved it without changing its frame in its
+    // parent (a split resized, a dock opened or closed).
+    let moved = global::<BarsMoved>();
+    effect(move || {
+        moved.with(|m| m.0);
         untracked(measure);
     });
+    // The controls coming into or out of a bar of the same height move
+    // its content: in the commit that moves it.
+    let last = stored(untracked(|| area.get()));
+    effect(move || {
+        let now = area.get();
+        untracked(|| {
+            let before = last.replace(now);
+            if before != now && before.top == now.top && !reduce_motion() {
+                me.animate_layout(MAKE_ROOM);
+            }
+        });
+    });
     let insets = computed(move || {
-        let (left, width) = place.get();
-        title_bar_insets(area.get(), left, width, nsh_core::prelude::window().width)
+        let (left, width, top, height) = place.get();
+        let area = area.get();
+        // A bar below the controls (the lower group of a split) keeps
+        // clear of nothing, wherever it is across the window.
+        if !meets_controls(area, top, height) {
+            return (Points::ZERO, Points::ZERO);
+        }
+        title_bar_insets(area, left, width, content_width.get())
     });
     view()
         .element_ref(&me)
@@ -129,5 +209,19 @@ mod tests {
             title_bar_insets(Edges::default(), Points(0.0), w, w),
             (Points(0.0), Points(0.0))
         );
+    }
+
+    #[test]
+    fn only_a_bar_that_reaches_the_title_bar_area_meets_the_controls() {
+        let a = area(0.0, 138.0);
+        // At the top of the window.
+        assert!(meets_controls(a, Points(0.0), Points(36.0)));
+        // Starting inside the area.
+        assert!(meets_controls(a, Points(20.0), Points(36.0)));
+        // The lower group of a split: below the controls.
+        assert!(!meets_controls(a, Points(28.0), Points(36.0)));
+        assert!(!meets_controls(a, Points(400.0), Points(36.0)));
+        // No title bar area: no controls to meet.
+        assert!(!meets_controls(Edges::default(), Points(0.0), Points(36.0)));
     }
 }

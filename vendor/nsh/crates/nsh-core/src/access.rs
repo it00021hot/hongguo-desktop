@@ -23,8 +23,12 @@
 //! }
 //! ```
 //!
-//! `share` lets the app show the system's share sheet (`Share` of `nsh`,
-//! [`crate::share`]): what it shares leaves the app where the user sends
+//! `mediaLibrary` lets image, video and sound sources name Android
+//! MediaStore items (`content://media/…`), which the system grants by the
+//! app's own media permission (`READ_MEDIA_*`) item by item; other
+//! `content://` providers stay refused, as they can be other apps' files.
+//! `share` lets the app show the system's share sheet (`Share` of
+//! `nsh-extra`, which checks it): what it shares leaves the app where the user sends
 //! it, and the files it shares are also checked against `fs.read`.
 //! `openUrl` lets the app open URLs outside it (`openUrl` of `nsh/device`,
 //! [`crate::open_url`]: the browser, the mail or phone app, other apps'
@@ -285,8 +289,9 @@ pub struct ProcessGrants {
     pub env: Vec<String>,
 }
 
-/// Filesystem roots an app may read or write. `${dataDir}` is resolved by
-/// the host to this app's own data directory, never to a JS supplied root.
+/// Filesystem roots an app may read or write. `${dataDir}` and `${cacheDir}`
+/// are resolved by the host to this app's own data and cache directories,
+/// never to a JS supplied root.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct FileGrants {
@@ -304,6 +309,9 @@ pub struct TrustedPaths {
     pub plugin_dir: Option<PathBuf>,
     /// The native user's home directory, when known.
     pub home_dir: Option<PathBuf>,
+    /// This app's cache directory ([`crate::cache_dir`]), when it keeps
+    /// one. `None` (the web, disk caching off) grants nothing.
+    pub cache_dir: Option<PathBuf>,
 }
 impl TrustedPaths {
     /// Expand one manifest root against host anchors. Relative roots are
@@ -314,6 +322,7 @@ impl TrustedPaths {
             ("${dataDir}", Some(data_dir)),
             ("${pluginDir}", self.plugin_dir.as_deref()),
             ("${homeDir}", self.home_dir.as_deref()),
+            ("${cacheDir}", self.cache_dir.as_deref()),
         ] {
             if let Some(tail) = root.strip_prefix(placeholder) {
                 let anchor = anchor
@@ -339,6 +348,52 @@ impl TrustedPaths {
             within(anchor, &path, root)
         }
     }
+}
+
+/// `roots` as the platform reads them: on Windows, whose paths start at a
+/// drive, `"/"` is every local drive (`C:\`, `D:\`, ...; not network
+/// ones), so one manifest grants the whole file system everywhere (#4851).
+/// Each other root is itself.
+pub(crate) fn fs_roots(roots: &[String]) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+    roots.iter().flat_map(|root| {
+        let drives = if cfg!(windows) && root == "/" {
+            local_drives()
+        } else {
+            Vec::new()
+        };
+        let own = drives
+            .is_empty()
+            .then_some(std::borrow::Cow::Borrowed(root.as_str()));
+        own.into_iter()
+            .chain(drives.into_iter().map(std::borrow::Cow::Owned))
+    })
+}
+
+/// The roots of this machine's local drives (`C:\`, ...): fixed,
+/// removable and optical ones, never a mapped network share.
+#[cfg(windows)]
+fn local_drives() -> Vec<String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    // DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_CDROM; never DRIVE_REMOTE (4),
+    // DRIVE_RAMDISK is 6.
+    const LOCAL: [u32; 4] = [2, 3, 5, 6];
+    // SAFETY: no arguments; a bit mask of the drive letters in use.
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| format!("{}:\\", (b'A' + i) as char))
+        .filter(|root| {
+            let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+            // SAFETY: a NUL-terminated root path.
+            let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+            LOCAL.contains(&kind)
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn local_drives() -> Vec<String> {
+    Vec::new()
 }
 
 /// `path` without `.` and `..`, resolved by its text.
@@ -454,12 +509,9 @@ impl MediaFiles {
             }
             let data = data_dir.map(Path::to_path_buf).unwrap_or_default();
             let roots = |grants: &Capabilities| {
-                grants
-                    .fs
-                    .read
-                    .iter()
+                fs_roots(&grants.fs.read)
                     .filter_map(|root| {
-                        let expanded = lexical(&paths.resolve_root(root, &data).ok()?);
+                        let expanded = lexical(&paths.resolve_root(&root, &data).ok()?);
                         let canonical = resolved(&expanded).ok()?;
                         Some((expanded, canonical))
                     })
@@ -569,6 +621,12 @@ thread_local! {
     static RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How many local media paths this thread has resolved on the disk.
+#[cfg(test)]
+pub(crate) fn resolves() -> usize {
+    RESOLVES.with(std::cell::Cell::get)
+}
+
 /// Virtual browser paths use Unix roots. `Path::is_absolute` on
 /// wasm32-unknown-unknown always returns false because it has no OS prefix.
 pub(crate) fn absolute(path: &Path) -> bool {
@@ -657,7 +715,7 @@ pub struct Capabilities {
     /// The app may show the system's picker (`nsh/picker`): the files the
     /// user picks in it reach the app.
     pub picker: bool,
-    /// The app may show the system's share sheet (`Share` of `nsh`): the
+    /// The app may show the system's share sheet (`Share` of `nsh-extra`): the
     /// text, links and files it shares leave the app where the user sends
     /// them.
     pub share: bool,
@@ -670,6 +728,10 @@ pub struct Capabilities {
     pub notifications: bool,
     /// The app may play sound (`Sound` and `AudioPlayer` of `nsh`).
     pub audio: bool,
+    /// Media sources may name Android MediaStore items
+    /// (`content://media/…`), which the system gates by the app's media
+    /// permission (`mediaLibrary`).
+    pub media_library: bool,
     /// The app may act on the application as a whole: the main window, the
     /// application menu, the tray, global shortcuts, quitting, restarting
     /// and launching at login (`nsh/desktop`), and the app's page in the
@@ -704,7 +766,8 @@ pub struct WindowsGrant {
     /// How many windows it may have open at once, its first window included;
     /// `None`: any number.
     pub max: Option<u32>,
-    /// Overlays and click-through windows (`pointerEvents: "none"`).
+    /// Overlays and click-through windows (`pointerEvents: "none"` or
+    /// `"box-none"`).
     pub overlay: bool,
 }
 
@@ -786,10 +849,20 @@ pub(crate) fn media_grant_advice(uri: &str, base: Option<&str>) -> String {
     if media_capability(uri, base) == "fs" {
         return LOCAL_FILE_ADVICE.to_owned();
     }
+    if is_media_store(uri) {
+        return MEDIA_STORE_ADVICE.to_owned();
+    }
+    if let Some(scheme) = scheme_of(uri)
+        && !["http", "https", "ws", "wss"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+    {
+        return OTHER_SCHEME_ADVICE.to_owned();
+    }
     let unambiguous = !uri.contains('\\') && !uri.bytes().any(|b| b.is_ascii_control());
     if scheme_of(uri).is_none() && uri.starts_with("//") && unambiguous {
         let resolved = base
-            .and_then(|base| url::Url::parse(base).ok())
+            .and_then(|base| crate::url_host::ParsedUrl::parse(base).ok())
             .and_then(|base| base.join(uri).ok());
         return match resolved {
             Some(url) => grant_advice(url.as_str(), "network"),
@@ -821,6 +894,13 @@ const ASSET_ADVICE: &str = "bundled files are named by a path inside the app's f
 /// [`media_grant_advice`] for a local file.
 const LOCAL_FILE_ADVICE: &str =
     "a local file is read under capabilities.fs.read in nsh.json: add a root that holds it";
+
+/// [`media_grant_advice`] for an Android MediaStore item.
+const MEDIA_STORE_ADVICE: &str = "a MediaStore item (content://media/…) is granted by \"mediaLibrary\": true in capabilities in nsh.json";
+
+/// [`media_grant_advice`] for a scheme no grant loads (`content:` of other
+/// providers, custom schemes): a host grant would not change it.
+const OTHER_SCHEME_ADVICE: &str = "media loads http(s) URLs, local files, asset:, data:, blob: and content://media/ items only: no grant loads this scheme";
 
 /// [`media_grant_advice`] for a protocol-relative source without a base.
 const NO_SCHEME_ADVICE: &str =
@@ -924,7 +1004,7 @@ fn path_as_sent(path: &str) -> Option<String> {
     if dots {
         return None;
     }
-    let url = url::Url::parse(&format!("http://h{path}")).ok()?;
+    let url = crate::url_host::ParsedUrl::parse(&format!("http://h{path}")).ok()?;
     Some(url.path().to_owned())
 }
 
@@ -999,9 +1079,21 @@ fn scheme_of(uri: &str) -> Option<&str> {
 
 /// Whether an app without capabilities loads media source `uri`: as before
 /// its sources were read as WHATWG's parser reads them, anything without
-/// `://`, and URLs `allows_http` grants.
+/// `://`, Android MediaStore items, and URLs `allows_http` grants.
 fn media_as_written(uri: &str, allows_http: impl Fn(&str) -> bool) -> bool {
-    !uri.contains("://") || is_own_media(uri) || local_file(uri).is_some() || allows_http(uri)
+    !uri.contains("://")
+        || is_own_media(uri)
+        || local_file(uri).is_some()
+        || is_media_store(uri)
+        || allows_http(uri)
+}
+
+/// Whether `uri` is an Android MediaStore item (`content://media/…`). The
+/// OS gates it with the app's own media permission (`READ_MEDIA_*`), and
+/// `MediaPlayer` opens it through the provider (#4075). Other providers'
+/// `content://` URIs stay refused: they can be another app's files.
+pub(crate) fn is_media_store(uri: &str) -> bool {
+    starts_with_ignoring_case(uri, "content://media/")
 }
 
 /// `serialized`, or `written` when the two are the same.
@@ -1155,6 +1247,62 @@ impl std::fmt::Display for WebOrigin {
     }
 }
 
+/// The hosts one web view may show and navigate to, narrower than the
+/// app's grant: its `allowNavigation`, the same host patterns as
+/// `webview.hosts` (`*`, `*.example.com`, a host name). It only takes
+/// away: an `http` or `https` URL must match one of them as well as be
+/// granted by the app's capabilities, and an empty list refuses every web
+/// page. URLs of other schemes (`about:blank`, the app's own `file://`
+/// page and URL schemes) are left to the app's rules. The check runs where
+/// the platform decides a navigation, before its request is made.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WebHosts(Vec<HostPattern>);
+
+impl WebHosts {
+    /// Reads `patterns`, failing on the first that is not a host pattern.
+    pub fn parse<S: AsRef<str>>(patterns: &[S]) -> Result<Self, String> {
+        patterns
+            .iter()
+            .map(|p| HostPattern::new(p.as_ref()))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Self)
+    }
+
+    /// Whether `url` stays within these hosts: true for a URL that is not
+    /// `http` or `https`.
+    pub fn allows(&self, url: &str) -> bool {
+        let url = blob_origin(url).unwrap_or(url);
+        let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase());
+        if !matches!(scheme.as_deref(), Some("http" | "https")) {
+            return true;
+        }
+        match read_url(url) {
+            Ok(parts) => self.0.iter().any(|h| h.matches(&parts.host)),
+            Err(Unread::Ambiguous(_)) => self.0.iter().any(HostPattern::is_any),
+            Err(Unread::NotUrl) => false,
+        }
+    }
+
+    /// The patterns, as written (lower case).
+    pub fn patterns(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(HostPattern::as_str)
+    }
+}
+
+/// The patterns one per line, which [`WebHosts::parse`] reads back after
+/// splitting the lines.
+impl std::fmt::Display for WebHosts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, p) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str("\n")?;
+            }
+            f.write_str(p.as_str())?;
+        }
+        Ok(())
+    }
+}
+
 /// The port a URL of `scheme` uses when it writes none (0: none).
 fn default_port(scheme: &str) -> u16 {
     match scheme {
@@ -1195,6 +1343,7 @@ impl Capabilities {
             speech: true,
             notifications: true,
             audio: true,
+            media_library: true,
             application: true,
             home_dir: true,
             open_url: Some(OpenUrlGrant::default()),
@@ -1251,7 +1400,7 @@ impl Capabilities {
     /// `dropped`: lenient, recording what unknown keys dropped; `None`:
     /// strict.
     fn parse(value: &Value, mut dropped: Option<&mut Vec<String>>) -> Result<Self, String> {
-        const KNOWN: [&str; 16] = [
+        const KNOWN: [&str; 17] = [
             "windows",
             "network",
             "webview",
@@ -1262,6 +1411,7 @@ impl Capabilities {
             "speech",
             "notifications",
             "audio",
+            "mediaLibrary",
             "application",
             "homeDir",
             "openUrl",
@@ -1424,6 +1574,11 @@ impl Capabilities {
             caps.audio = audio
                 .as_bool()
                 .ok_or("capabilities.audio must be a boolean")?;
+        }
+        if let Some(media_library) = obj.get("mediaLibrary") {
+            caps.media_library = media_library
+                .as_bool()
+                .ok_or("capabilities.mediaLibrary must be a boolean")?;
         }
         if let Some(application) = obj.get("application") {
             caps.application = application
@@ -1693,6 +1848,9 @@ impl Capabilities {
         if self.audio {
             obj.insert("audio".into(), true.into());
         }
+        if self.media_library {
+            obj.insert("mediaLibrary".into(), true.into());
+        }
         if self.application {
             obj.insert("application".into(), true.into());
         }
@@ -1783,7 +1941,10 @@ fn valid_command(command: &str) -> bool {
             || absolute(Path::new(command))
             // A bare name has no drive (`C:git` is relative to the host's
             // directory on drive C).
-            || (!command.contains(['/', '\\', ':']) && command != "." && command != ".."))
+            || (!command.contains(['/', '\\', ':']) && command != "." && command != "..")
+            // A bundled file of the app's, run where the host put it
+            // (`process.run` of an `asset:/…` program resolves it there).
+            || command.starts_with("asset:/"))
 }
 
 fn validate_path_pattern(path: &str) -> Result<(), String> {
@@ -1802,7 +1963,7 @@ fn validate_path_pattern(path: &str) -> Result<(), String> {
     }) {
         return Err("use ${homeDir} for the native home directory".into());
     }
-    let placeholder = ["${dataDir}", "${pluginDir}", "${homeDir}"]
+    let placeholder = ["${dataDir}", "${pluginDir}", "${homeDir}", "${cacheDir}"]
         .into_iter()
         .find(|prefix| path.starts_with(prefix));
     let tail = placeholder.and_then(|prefix| path.strip_prefix(prefix));
@@ -2213,9 +2374,9 @@ impl Access {
         let resolved = resolved_path(&requested).map_err(FileRefusal::Invalid)?;
         let allowed = self.each(|c| {
             let roots = if write { &c.fs.write } else { &c.fs.read };
-            roots.iter().any(|root| {
+            fs_roots(roots).any(|root| {
                 paths
-                    .resolve_root(root, data_dir)
+                    .resolve_root(&root, data_dir)
                     .and_then(|r| resolved_path(&r))
                     .is_ok_and(|root| resolved.starts_with(root))
             })
@@ -2273,9 +2434,8 @@ impl Access {
         }
         match read_url(url) {
             // A URL WHATWG's parser cannot read is none the loaders load.
-            Ok(parts) => {
-                url::Url::parse(url).is_ok_and(|whatwg| self.allows_parts(method, parts, &whatwg))
-            }
+            Ok(parts) => crate::url_host::ParsedUrl::parse(url)
+                .is_ok_and(|whatwg| self.allows_parts(method, parts, &whatwg)),
             // Whatever host a parser reads, a grant of every host covers it.
             Err(Unread::Ambiguous(scheme)) => {
                 self.each(|c| c.allows_http_anywhere(method, &scheme))
@@ -2288,7 +2448,7 @@ impl Access {
     /// a rule's paths are matched against the path a server is sent, dot
     /// segments, percent-encoded ones too, resolved as that parser resolves
     /// them.
-    fn allows_parsed(&self, method: &str, url: &str, whatwg: &url::Url) -> bool {
+    fn allows_parsed(&self, method: &str, url: &str, whatwg: &crate::url_host::ParsedUrl) -> bool {
         match read_url(url) {
             Ok(parts) => self.allows_parts(method, parts, whatwg),
             Err(Unread::Ambiguous(scheme)) => {
@@ -2300,7 +2460,12 @@ impl Access {
 
     /// Whether the rules grant `parts` with the path WHATWG's parse of the
     /// URL, `whatwg`, sends.
-    fn allows_parts(&self, method: &str, parts: UrlParts<'_>, whatwg: &url::Url) -> bool {
+    fn allows_parts(
+        &self,
+        method: &str,
+        parts: UrlParts<'_>,
+        whatwg: &crate::url_host::ParsedUrl,
+    ) -> bool {
         let parts = UrlParts {
             path: whatwg.path(),
             ..parts
@@ -2315,7 +2480,7 @@ impl Access {
         if url.starts_with("asset:") {
             return Some(Cow::Borrowed(url));
         }
-        let whatwg = url::Url::parse(url).ok()?;
+        let whatwg = crate::url_host::ParsedUrl::parse(url).ok()?;
         self.allows_parsed(method, whatwg.as_str(), &whatwg)
             .then(|| written_or(url, whatwg.into()))
     }
@@ -2362,6 +2527,9 @@ impl Access {
             return media_as_written(uri, |url| self.allows_http("GET", url))
                 .then_some(Cow::Borrowed(uri));
         }
+        if is_media_store(uri) {
+            return self.each(|c| c.media_library).then_some(Cow::Borrowed(uri));
+        }
         let file_url = starts_with_ignoring_case(uri, "file:");
         if (base.is_none() || file_url)
             && let Some(path) = local_file(uri)
@@ -2389,7 +2557,7 @@ impl Access {
             return (base.is_some() || uri.trim().is_empty()).then_some(Cow::Borrowed(uri));
         }
         // Only a source without a scheme takes the base's.
-        let base = || base.and_then(|b| url::Url::parse(b).ok());
+        let base = || base.and_then(|b| crate::url_host::ParsedUrl::parse(b).ok());
         // Spaces and C0 controls around it, which WHATWG's parser drops,
         // are dropped here too, and the loader gets the serialization, never
         // the source as written. What other parsers read another way (a
@@ -2410,7 +2578,7 @@ impl Access {
                 .then_some(Cow::Borrowed(uri));
         }
         let parsed = match scheme {
-            Some(_) => url::Url::parse(trimmed),
+            Some(_) => crate::url_host::ParsedUrl::parse(trimmed),
             None => base()?.join(trimmed),
         }
         .ok()?;
@@ -2466,6 +2634,18 @@ impl Access {
     pub fn allows_webview_with(&self, url: &str, origin: Option<&WebOrigin>) -> bool {
         self.allows_webview(url)
             || origin.is_some_and(|o| self.allows_runtime_origin() && o.contains(url))
+    }
+
+    /// [`Self::allows_webview_with`], narrowed by the web view's own
+    /// `allowNavigation` (`hosts`, none: not narrowed). What a web view's
+    /// backend checks each top-level navigation with.
+    pub fn allows_webview_in(
+        &self,
+        url: &str,
+        origin: Option<&WebOrigin>,
+        hosts: Option<&WebHosts>,
+    ) -> bool {
+        hosts.is_none_or(|h| h.allows(url)) && self.allows_webview_with(url, origin)
     }
 
     /// Whether a web view's `allowOrigin` may add an origin to the hosts
@@ -2576,7 +2756,7 @@ impl Access {
     }
 
     /// Whether the app may show the system's share sheet (`Share` of
-    /// `nsh`).
+    /// `nsh-extra`, which checks it).
     pub fn allows_share(&self) -> bool {
         self.each(|c| c.share)
     }
@@ -2645,7 +2825,7 @@ impl Access {
 /// URL the next hop requests. A base that is no URL leaves the location as
 /// written, which no check grants.
 pub fn resolve_reference(base: &str, location: &str) -> String {
-    match url::Url::parse(base).and_then(|base| base.join(location)) {
+    match crate::url_host::ParsedUrl::parse(base).and_then(|base| base.join(location)) {
         Ok(url) => url.into(),
         Err(_) => location.to_owned(),
     }
@@ -2655,17 +2835,44 @@ pub fn resolve_reference(base: &str, location: &str) -> String {
 /// a scheme's default port included), as WHATWG's parser reads them. A URL
 /// it cannot read, or one with an opaque origin, shares none.
 pub fn is_same_origin(a: &str, b: &str) -> bool {
-    match (url::Url::parse(a), url::Url::parse(b)) {
-        (Ok(a), Ok(b)) => {
-            let origin = a.origin();
-            origin.is_tuple() && origin == b.origin()
-        }
+    match (
+        crate::url_host::ParsedUrl::parse(a),
+        crate::url_host::ParsedUrl::parse(b),
+    ) {
+        (Ok(a), Ok(b)) => a.same_origin(&b),
         _ => false,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn slash_is_every_local_drive_on_windows() {
+        use std::path::Path;
+
+        use super::{TrustedPaths, inside};
+        let roots = vec!["/".to_owned(), "${homeDir}/docs".to_owned()];
+        let got: Vec<String> = super::fs_roots(&roots).map(|r| r.into_owned()).collect();
+        if cfg!(windows) {
+            assert!(got.iter().any(|r| r == "C:\\"), "{got:?}");
+            assert!(!got.iter().any(|r| r == "/"), "{got:?}");
+            let paths = TrustedPaths::default();
+            let read = |file: &str| {
+                got.iter().any(|root| {
+                    paths
+                        .resolve_root(root, Path::new("C:\\data"))
+                        .is_ok_and(|r| inside(Path::new(file), &r).is_some())
+                })
+            };
+            assert!(read("C:\\Windows\\win.ini"));
+            assert!(read("c:\\users\\a\\f.txt"));
+            assert!(!read("\\\\srv\\share\\f"));
+        } else {
+            assert_eq!(got, roots);
+        }
+        assert_eq!(got.last().map(String::as_str), Some("${homeDir}/docs"));
+    }
+
     #[test]
     fn verbatim_windows_paths_compare_in_their_plain_form() {
         use super::without_verbatim_prefix as plain;
@@ -2714,6 +2921,7 @@ mod tests {
         let paths = super::TrustedPaths {
             plugin_dir: Some(app.clone()),
             home_dir: None,
+            cache_dir: None,
         };
         let root = paths.resolve_root("${pluginDir}/a//b/", &app).unwrap();
         assert_eq!(root, app.join("a").join("b"));
@@ -2749,6 +2957,12 @@ mod tests {
             all.check_window(WindowKind::Normal, &click_through, 0)
                 .is_err()
         );
+        // Through where nothing in it takes the pointer: the same grant.
+        let box_none = WindowAttributes {
+            pointer_events: Some(WindowPointerEvents::BoxNone),
+            ..Default::default()
+        };
+        assert!(all.check_window(WindowKind::Popup, &box_none, 0).is_err());
         // Declared without `windows`: none.
         let declared = |json: &str| Access {
             declared: caps(json),
@@ -2774,6 +2988,11 @@ mod tests {
         assert!(
             overlay
                 .check_window(WindowKind::Overlay, &click_through, 0)
+                .is_ok()
+        );
+        assert!(
+            overlay
+                .check_window(WindowKind::Popup, &box_none, 0)
                 .is_ok()
         );
         // `set()` keeps what is granted and leaves out the rest.
@@ -2888,14 +3107,20 @@ mod tests {
         let anchors = TrustedPaths {
             plugin_dir: Some(root.clone()),
             home_dir: Some(root.join("native-home")),
+            cache_dir: Some(root.join("native-cache")),
         };
         let access = Access {
             declared: caps(
-                r#"{"fs":{"read":["assets","${homeDir}/settings","${pluginDir}/content"]}}"#,
+                r#"{"fs":{"read":["assets","${homeDir}/settings","${pluginDir}/content","${cacheDir}/thumbs"]}}"#,
             ),
             granted: None,
         };
-        for path in ["assets/file", "native-home/settings/file", "content/file"] {
+        for path in [
+            "assets/file",
+            "native-home/settings/file",
+            "content/file",
+            "native-cache/thumbs/file",
+        ] {
             assert!(
                 access
                     .authorize_file_with_paths(&root.join(path), &root, &anchors, false)
@@ -2915,6 +3140,12 @@ mod tests {
         assert!(
             TrustedPaths::default()
                 .resolve_root("${homeDir}/settings", &root)
+                .is_err()
+        );
+        // No cache directory (the web, disk caching off): nothing granted.
+        assert!(
+            TrustedPaths::default()
+                .resolve_root("${cacheDir}/thumbs", &root)
                 .is_err()
         );
         assert!(
@@ -3361,6 +3592,39 @@ mod tests {
         ] {
             assert!(WebOrigin::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn allow_navigation_only_narrows_a_web_view() {
+        let access = Access {
+            declared: caps(r#"{ "webview": { "hosts": ["*"] } }"#),
+            granted: None,
+        };
+        let hosts = WebHosts::parse(&["127.0.0.1", "*.localhost"]).unwrap();
+        let ok = |url: &str| access.allows_webview_in(url, None, Some(&hosts));
+        assert!(ok("http://127.0.0.1:8001/"));
+        assert!(ok("http://app.localhost:3000/a"));
+        assert!(ok("blob:http://127.0.0.1:8001/1234"));
+        assert!(!ok("http://127.0.0.1.evil.test:8002/leaked"));
+        assert!(!ok("https://example.com/"));
+        assert!(!ok("http://localhost/"));
+        // Other schemes stay with the app's own rules.
+        assert!(ok("about:blank"));
+        // It never widens what the app grants.
+        let narrow = Access {
+            declared: caps(r#"{ "webview": { "hosts": ["example.com"] } }"#),
+            granted: None,
+        };
+        assert!(!narrow.allows_webview_in("http://127.0.0.1/", None, Some(&hosts)));
+        assert!(narrow.allows_webview_in("https://example.com/", None, None));
+        // An empty list refuses every web page.
+        let none = WebHosts::default();
+        assert!(!access.allows_webview_in("https://example.com/", None, Some(&none)));
+        // Bad patterns do not read; the written form reads back.
+        assert!(WebHosts::parse(&["http://127.0.0.1"]).is_err());
+        let text = hosts.to_string();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(WebHosts::parse(&lines).unwrap(), hosts);
     }
 
     #[test]
@@ -4628,6 +4892,63 @@ mod tests {
             Access::default().media_url("//bank.example/x.png", None, None),
             Some(std::borrow::Cow::Borrowed("//bank.example/x.png"))
         ));
+    }
+
+    #[test]
+    fn media_library_grants_media_store_items_only() {
+        let item = "content://media/external/video/media/1";
+        let access = |declared: serde_json::Value, granted: Option<serde_json::Value>| Access {
+            declared: Capabilities::from_json(&declared).unwrap(),
+            granted: granted.map(|g| Capabilities::from_json(&g).unwrap()),
+        };
+        let library = serde_json::json!({ "mediaLibrary": true, "network": { "hosts": ["*"] } });
+        let granted = access(library.clone(), None);
+        assert_eq!(granted.media_url(item, None, None).as_deref(), Some(item));
+        assert!(granted.allows_media("CONTENT://media/external/images/media/7"));
+        assert!(!granted.allows_media("content://com.other.app.files/secret"));
+        assert!(!granted.allows_media("content://media.evil/x"));
+        // The embedder must grant it too.
+        let denied = access(
+            library,
+            Some(serde_json::json!({ "network": { "hosts": ["*"] } })),
+        );
+        assert_eq!(denied.media_url(item, None, None), None);
+        // Serialized only when granted, and read back.
+        let caps = Capabilities::from_json(&serde_json::json!({ "mediaLibrary": true })).unwrap();
+        assert!(caps.media_library);
+        assert_eq!(caps.to_json()["mediaLibrary"], serde_json::json!(true));
+        assert!(
+            Capabilities::default()
+                .to_json()
+                .get("mediaLibrary")
+                .is_none()
+        );
+        assert!(Capabilities::from_json(&serde_json::json!({ "mediaLibrary": "yes" })).is_err());
+        assert_eq!(media_grant_advice(item, None), MEDIA_STORE_ADVICE);
+        assert_eq!(
+            media_grant_advice("content://com.other.app.files/secret", None),
+            OTHER_SCHEME_ADVICE
+        );
+    }
+
+    #[test]
+    fn an_app_without_capabilities_plays_media_store_items_only() {
+        let item = "content://media/external/video/media/1";
+        assert_eq!(
+            Access::default().media_url(item, None, None).as_deref(),
+            Some(item)
+        );
+        assert_eq!(
+            Access::default().media_url("content://com.other.app.files/secret", None, None),
+            None
+        );
+        let caps =
+            Capabilities::from_json(&serde_json::json!({ "network": { "hosts": ["*"] } })).unwrap();
+        let restricted = Access {
+            declared: caps,
+            granted: None,
+        };
+        assert_eq!(restricted.media_url(item, None, None), None);
     }
 
     #[test]

@@ -9,7 +9,7 @@ pub(crate) fn body(
 ) -> View {
     let items = Rc::new(items.get_untracked());
     let nodes = Rc::new(items.iter().map(|_| element_ref()).collect::<Vec<_>>());
-    let list = element_ref();
+    let list_ref = element_ref();
     let cursor = signal(
         items
             .iter()
@@ -21,7 +21,7 @@ pub(crate) fn body(
         move |at: Option<usize>| {
             cursor.set(at);
             if let Some(at) = at {
-                list.scroll_to_index(at as u32, percentage(0.5), px(0.0), false);
+                list_ref.scroll_to_index(at as u32, percentage(0.5), px(0.0), false);
                 if let Some(node) = nodes.get(at) {
                     node.focus();
                 }
@@ -66,6 +66,16 @@ pub(crate) fn body(
     for key in ["tab", "shift+tab"] {
         on_key(key, move |_| close());
     }
+    if is_desktop() {
+        on_key_with(
+            "escape",
+            KeyOptions {
+                for_focus: true,
+                ..Default::default()
+            },
+            move |_| close(),
+        );
+    }
     let initialized = stored(false);
     let initial_focus = focus.clone();
     let count = items.len();
@@ -75,7 +85,7 @@ pub(crate) fn body(
         .collect::<Vec<_>>();
     let row_height = if is_desktop() { 32.0 } else { 48.0 };
     view().child(
-        virtual_list(
+        list(
             move || count,
             move |position| {
                 let items = items.clone();
@@ -127,7 +137,7 @@ pub(crate) fn body(
             },
         )
         .keys(move || keys.clone())
-        .element_ref(&list)
+        .element_ref(&list_ref)
         .role(nsh_core::AccessibilityRole::Listbox)
         .estimated_item_size(px(row_height))
         .h(move || px((count as f32 * row_height).min(window().height.0 * 0.6)))

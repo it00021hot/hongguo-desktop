@@ -134,7 +134,8 @@ export interface ImageProps extends CommonProps<ImageStyle>, ImageHostProps {
 }
 
 /** `<Shader>`: a view whose box a WGSL shader draws, under its children. */
-export interface ShaderProps extends CommonProps, ViewHostProps, ShaderHostProps {
+export interface ShaderProps
+  extends CommonProps, ViewHostProps, ShaderHostProps, ShaderFillHostProps {
   /** The WGSL defining `fn shade(uv: vec2f) -> vec4f`. */
   source: string;
   style?: StyleProp<ViewStyle>;
@@ -200,10 +201,10 @@ export interface OverlayProps extends CommonProps, OverlayHostProps {
 
 /** What JS sets on a Rust component's host itself: the app's classes
  * (appended to the component's own), its inline and state styles, its test id, its
- * tooltip, layout events, desktop file drops on it, the mouse over it, a context menu
- * asked for over it and the ref
- * (`ref.command(name, args)`). */
-export type ComponentHostProps = { [K in "class" | "classList" | "style" | "activeStyle" | "hoverStyle" | "focusStyle" | "focusWithinStyle" | "focusVisibleStyle" | "disabledStyle" | "testID" | "tooltip" | "onLayout" | "onFileDragEnter" | "onFileDragLeave" | "onFileDrop" | "onMouseEnter" | "onMouseMove" | "onMouseLeave" | "onMouseUp" | "onContextMenu" | "ref"]?: ViewProps[K] };
+ * accessibility, its tooltip, whether it is a stop of Tab, layout events, desktop file drops on it, the mouse over it, a context menu
+ * asked for over it, the actions assistive technologies perform, the platform-only props
+ * (`android={{ ripple }}`) and the ref (`ref.command(name, args)`). */
+export type ComponentHostProps = { [K in "class" | "classList" | "style" | "activeStyle" | "hoverStyle" | "focusStyle" | "focusWithinStyle" | "focusVisibleStyle" | "disabledStyle" | "testID" | "accessible" | "accessibilityLabel" | "accessibilityHint" | "accessibilityDescription" | "role" | "accessibilityState" | "accessibilityValue" | "accessibilityElementsHidden" | "importantForAccessibility" | "accessibilityLiveRegion" | "accessibilityActions" | "accessibilityLevel" | "accessibilityActiveDescendant" | "accessibilityControls" | "accessibilityDescribedBy" | "tooltip" | "focusable" | "onLayout" | "onFileDragEnter" | "onFileDragLeave" | "onFileDrop" | "onMouseEnter" | "onMouseMove" | "onMouseLeave" | "onMouseUp" | "onContextMenu" | "onAccessibilityAction" | "ios" | "android" | "macos" | "windows" | "desktop" | "web" | "ref"]?: ViewProps[K] };
 
 /** An operating system (`platform.os`). */
 export type OS = "ios" | "android" | "macos" | "windows" | "linux" | "web";
@@ -284,6 +285,7 @@ pub(crate) const REFS: &[(&str, Option<&str>, &str, &[&str])] = &[
             "focus",
             "blur",
             "clearSelection",
+            "selectAll",
             "measure",
             "reveal",
             "animateLayout",
@@ -293,7 +295,7 @@ pub(crate) const REFS: &[(&str, Option<&str>, &str, &[&str])] = &[
         "InputRef",
         Some("ViewRef"),
         "An `<Input>`'s ref.",
-        &["setSelection", "insertText"],
+        &["setSelection", "insertText", "commitComposition"],
     ),
     (
         "ScrollRef",
@@ -783,6 +785,9 @@ const TS_GLOBALS: &[&str] = &[
 /// `nsh/jsx-runtime.d.ts` (where TypeScript finds the JSX namespace:
 /// `jsxImportSource: "nsh"`) and `nsh/globals.d.ts`.
 pub fn type_definitions(ui_sets: &[SetDescription]) -> Vec<(String, String)> {
+    if !nsh_core::element::DECLARATIONS {
+        return Vec::new();
+    }
     let files = bodies(ui_sets);
     // Who declares each name.
     let mut owner: BTreeMap<String, &str> = BTreeMap::new();
@@ -1181,7 +1186,7 @@ declare const text: "export default ignored";
             "host props redeclared: {redeclared:?}"
         );
         assert!(all.contains(
-            "export interface DataTableProps<T = any> extends Omit<ComponentHostProps, \"ref\" | \"onContextMenu\">"
+            "export interface DataTableProps<T = any> extends Omit<ComponentHostProps, \"ref\" | \"accessibilityLabel\" | \"onContextMenu\">"
         ));
     }
 

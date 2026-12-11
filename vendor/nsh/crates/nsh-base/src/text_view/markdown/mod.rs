@@ -34,6 +34,7 @@ use markdown::{
     mdast::{self, AlignKind, AttributeContent, AttributeValue, Node},
 };
 
+pub use self::incremental::MarkdownStream;
 use self::{container::Segment, offsets::Inserted};
 pub(crate) use self::{
     incremental::{Incremental, Parsed, SharedBlock},
@@ -46,7 +47,7 @@ use super::{
         Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, Inline,
         ListItem, Table, TableCell, inline_text,
     },
-    extension::{ParseContext, ReadChildren},
+    extension::{ConversionId, ParseContext, ReadChildren},
     html,
 };
 use crate::mdast_tree::{Mdast, plain_text};
@@ -63,6 +64,12 @@ pub(crate) fn parse(parser: &Parser, source: &str) -> Document {
 
 /// Markdown `source` read in one parse.
 pub(crate) fn parse_whole(parser: &Parser, source: &str) -> Document {
+    parse_whole_in(parser, source, ConversionId::next())
+}
+
+/// [`parse_whole`] as part of conversion `conversion` (what plugins are
+/// told).
+fn parse_whole_in(parser: &Parser, source: &str, conversion: ConversionId) -> Document {
     let source = if source.contains('\r') {
         Cow::Owned(source.replace("\r\n", "\n").replace('\r', "\n"))
     } else {
@@ -100,7 +107,7 @@ pub(crate) fn parse_whole(parser: &Parser, source: &str) -> Document {
         }
     }
 
-    let mut converter = Converter::new(parser, &trees);
+    let mut converter = Converter::new(parser, &trees, conversion);
     let mut blocks = Vec::new();
     let mut next = 0;
     converter.segments(&segments, &trees, &mut next, &mut blocks);
@@ -184,25 +191,47 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
         // Pairs of `$` that are prose: their opening `$` escaped, the text
         // is read again, as a whole (emphasis may span the pair); a
         // closing `$` may pair with a later one, so again until none is.
-        for _ in 0..16 {
-            let mut opens = Vec::new();
-            prose_math(&root, &source, &mut opens);
-            if opens.is_empty() {
-                break;
+        // Defer escape validation until no prose `$` remains: intermediate
+        // rounds can temporarily place an escaped `$` inside a still-open
+        // prose math span, whereas at fixpoint any escape still outside
+        // escapable text (inline code, autolink, or real math) is a literal
+        // `\` and must be dropped.
+        let mut opens = Vec::new();
+        prose_math(&root, &source, &mut opens);
+        if !opens.is_empty() {
+            let base = source.into_owned();
+            let mut escaped_dollars = Vec::new();
+            let mut current = String::new();
+            let mut settled = false;
+            for _ in 0..32 {
+                if opens.is_empty() {
+                    if !retain_escapable_dollars(&root, &current, &mut escaped_dollars) {
+                        settled = true;
+                        break;
+                    }
+                } else {
+                    let added: Vec<usize> = opens
+                        .iter()
+                        .map(|&open| to_base_offset(&escaped_dollars, open))
+                        .collect();
+                    escaped_dollars.extend(added);
+                    escaped_dollars.sort_unstable();
+                }
+                current = with_escaped_dollars(&base, &escaped_dollars);
+                root = Mdast(parse_tree(parser, &current, first));
+                opens.clear();
+                prose_math(&root, &current, &mut opens);
             }
-            opens.sort_unstable();
-            opens.dedup();
-            let mut escaped = String::with_capacity(source.len() + opens.len());
-            let mut at = 0;
-            for &open in &opens {
-                escaped.push_str(&source[at..open]);
-                escaped.push('\\');
-                at = open;
+            // Out of rounds: leftover prose may read as math, but never
+            // leave a literal `\` inside inline code, autolinks, or math.
+            while !settled && retain_escapable_dollars(&root, &current, &mut escaped_dollars) {
+                current = with_escaped_dollars(&base, &escaped_dollars);
+                root = Mdast(parse_tree(parser, &current, first));
             }
-            escaped.push_str(&source[at..]);
-            inserted.insert(&opens, 1);
-            root = Mdast(parse_tree(parser, &escaped, first));
-            source = Cow::Owned(escaped);
+            if !escaped_dollars.is_empty() {
+                inserted.insert(&escaped_dollars, 1);
+            }
+            source = Cow::Owned(current);
         }
     }
     if !inserted.is_empty() {
@@ -247,11 +276,16 @@ thread_local! {
     /// The longest text one `markdown-rs` parse read on this thread: a long
     /// text read in parts is never parsed whole.
     static LONGEST_PARSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many bytes `markdown-rs` parses read on this thread, in all.
+    static PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn parse_tree(parser: &Parser, text: &str, first: bool) -> Node {
     #[cfg(test)]
-    LONGEST_PARSE.with(|longest| longest.set(longest.get().max(text.len())));
+    {
+        LONGEST_PARSE.with(|longest| longest.set(longest.get().max(text.len())));
+        PARSED_BYTES.with(|bytes| bytes.set(bytes.get() + text.len()));
+    }
     let mdx = parser.options.mdx;
     match markdown::to_mdast(text, &options(parser, first, mdx)) {
         Ok(root) => root,
@@ -299,6 +333,8 @@ fn plugins_keep_constructs(parser: &Parser) -> bool {
 fn own_options(parser: &Parser, frontmatter: bool, mdx: bool) -> ParseOptions {
     let opts = &parser.options;
     let mut options = ParseOptions::gfm();
+    // Single tildes occur in estimates and ranges, sometimes in the same paragraph.
+    options.gfm_strikethrough_single_tilde = false;
     let c = &mut options.constructs;
     c.math_text = opts.math;
     c.math_flow = opts.math;
@@ -332,12 +368,7 @@ fn prose_math_at(node: &Node, source: &str, opens: &mut Vec<usize>, depth: usize
     }
     if let Node::InlineMath(math) = node
         && let Some(position) = &math.position
-        && is_prose(
-            source,
-            &math.value,
-            position.start.offset,
-            position.end.offset,
-        )
+        && is_prose(source, position.start.offset, position.end.offset)
     {
         opens.push(position.start.offset);
         return;
@@ -347,21 +378,98 @@ fn prose_math_at(node: &Node, source: &str, opens: &mut Vec<usize>, depth: usize
     }
 }
 
-fn is_prose(source: &str, tex: &str, start: usize, end: usize) -> bool {
+fn is_prose(source: &str, start: usize, end: usize) -> bool {
     let Some(literal) = source.get(start..end) else {
         return false;
     };
     if literal.starts_with("$$") {
         return false;
     }
-    tex.starts_with(char::is_whitespace)
-        || tex.ends_with(char::is_whitespace)
+    // Check raw source rather than `math.value`, which has surrounding spaces
+    // stripped by `markdown-rs` (so `$ 5 and $` would otherwise look non-prose).
+    let Some(raw) = literal.strip_prefix('$').and_then(|s| s.strip_suffix('$')) else {
+        return false;
+    };
+    raw.starts_with(char::is_whitespace)
+        || raw.ends_with(char::is_whitespace)
         || source[end..].starts_with(|c: char| c.is_ascii_digit())
+}
+
+fn with_escaped_dollars(base: &str, escaped_dollars: &[usize]) -> String {
+    let mut out = String::with_capacity(base.len() + escaped_dollars.len());
+    let mut at = 0;
+    for &open in escaped_dollars {
+        out.push_str(&base[at..open]);
+        out.push('\\');
+        at = open;
+    }
+    out.push_str(&base[at..]);
+    out
+}
+
+fn to_base_offset(escaped_dollars: &[usize], offset: usize) -> usize {
+    let mut lo = 0;
+    let mut hi = escaped_dollars.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if escaped_dollars[mid] + mid < offset {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    offset - lo
+}
+
+/// Drops any speculative `\` escape whose `\$` pair does not land inside a
+/// `Node::Text` that decodes Markdown backslash escapes (excluding autolinks).
+/// Returns `true` if any escape was dropped.
+fn retain_escapable_dollars(root: &Node, source: &str, escaped_dollars: &mut Vec<usize>) -> bool {
+    if escaped_dollars.is_empty() {
+        return false;
+    }
+    let mut ranges = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            Node::Text(_) => {
+                if let Some(pos) = node.position() {
+                    ranges.push(pos.start.offset..pos.end.offset);
+                }
+            }
+            // Autolinks (`<https://…>` and GFM autolink literals) keep
+            // backslashes literally inside their `Text` child.
+            Node::Link(_)
+                if node
+                    .position()
+                    .and_then(|p| source.get(p.start.offset..p.end.offset))
+                    .is_none_or(|raw| !raw.starts_with('[')) => {}
+            _ => {
+                if let Some(children) = node.children() {
+                    stack.extend(children.iter().rev());
+                }
+            }
+        }
+    }
+    ranges.sort_unstable_by_key(|r| r.start);
+    let prev_len = escaped_dollars.len();
+    let mut idx = 0;
+    escaped_dollars.retain(|&base_off| {
+        // `markdown-rs` starts a leading escaped `Text` node at `$`, not `\`,
+        // so check the `$` byte itself.
+        let dollar_off = base_off + idx + 1;
+        idx += 1;
+        let pos = ranges.partition_point(|r| r.end <= dollar_off);
+        ranges.get(pos).is_some_and(|r| r.contains(&dollar_off))
+    });
+    escaped_dollars.len() != prev_len
 }
 
 /// Reads the trees into the document.
 struct Converter<'a> {
     parser: &'a Parser,
+    /// The conversion it reads for (`ParseContext::conversion_id`).
+    conversion: ConversionId,
     /// The source of the tree being read.
     source: &'a str,
     /// Link and image definitions by identifier.
@@ -375,12 +483,27 @@ struct Converter<'a> {
     slugger: Slugger,
     /// How deep the reading is.
     depth: usize,
+    /// Whether single line breaks in the current block are kept as
+    /// `Inline::Break` (off inside headings so anchors stay stable).
+    preserve_line_breaks: bool,
+    /// What the anchors and the footnote numbers of the blocks read depend
+    /// on, recorded when set (`incremental::Edit`).
+    trace: Option<Trace<'a>>,
+}
+
+/// The texts of the headings read (what their anchors are made of) and the
+/// identifiers of the footnotes referred to, each in order.
+#[derive(Default)]
+struct Trace<'a> {
+    headings: Vec<String>,
+    notes: Vec<&'a str>,
 }
 
 impl<'a> Converter<'a> {
-    fn new(parser: &'a Parser, trees: &'a [Tree<'a>]) -> Self {
+    fn new(parser: &'a Parser, trees: &'a [Tree<'a>], conversion: ConversionId) -> Self {
         let mut converter = Self {
             parser,
+            conversion,
             source: "",
             definitions: HashMap::new(),
             footnote_definitions: HashMap::new(),
@@ -388,6 +511,8 @@ impl<'a> Converter<'a> {
             footnote_index: HashMap::new(),
             slugger: Slugger::default(),
             depth: 0,
+            preserve_line_breaks: parser.options.preserve_line_breaks,
+            trace: None,
         };
         for tree in trees {
             converter.collect(tree.source, &tree.root);
@@ -488,10 +613,11 @@ impl<'a> Converter<'a> {
         if parser.plugins.is_empty() {
             return None;
         }
-        let source = self.source;
+        let (source, conversion) = (self.source, self.conversion);
         let mut cx = ParseContext {
             source,
             reader: self,
+            conversion,
         };
         parser.plugins.0.iter().find_map(|p| p.block(node, &mut cx))
     }
@@ -501,10 +627,11 @@ impl<'a> Converter<'a> {
         if parser.plugins.is_empty() {
             return None;
         }
-        let source = self.source;
+        let (source, conversion) = (self.source, self.conversion);
         let mut cx = ParseContext {
             source,
             reader: self,
+            conversion,
         };
         parser
             .plugins
@@ -523,6 +650,7 @@ impl<'a> Converter<'a> {
             if !text.trim().is_empty() {
                 out.push(Block::Paragraph {
                     content: vec![Inline::Text { text }],
+                    align: ColumnAlign::None,
                 });
             }
             return;
@@ -538,6 +666,8 @@ impl<'a> Converter<'a> {
             if let Some(block) = self.offer_block(&nodes[i]) {
                 out.push(block);
             } else if let Some(close) = self.html_element(nodes, i, out) {
+                i = close;
+            } else if let Some(close) = self.aligned_element(nodes, i, out) {
                 i = close;
             } else {
                 self.convert_block(&nodes[i], out);
@@ -556,16 +686,23 @@ impl<'a> Converter<'a> {
             Node::Paragraph(p) => {
                 let content = self.content(&p.children);
                 if !is_blank(&content) {
-                    out.push(Block::Paragraph { content });
+                    out.push(Block::paragraph(content));
                 }
             }
             Node::Heading(h) => {
+                let preserve = std::mem::replace(&mut self.preserve_line_breaks, false);
                 let content = self.content(&h.children);
-                let slug = self.slugger.slug(&inlines_text(&content));
+                self.preserve_line_breaks = preserve;
+                let text = inlines_text(&content);
+                let slug = self.slugger.slug(&text);
+                if let Some(trace) = &mut self.trace {
+                    trace.headings.push(text);
+                }
                 out.push(Block::Heading {
                     level: h.depth.clamp(1, 6),
                     content,
                     anchor: (!slug.is_empty()).then_some(slug),
+                    align: ColumnAlign::None,
                 });
             }
             Node::Blockquote(quote) => {
@@ -633,6 +770,7 @@ impl<'a> Converter<'a> {
                     } else {
                         out.push(Block::Paragraph {
                             content: literal_lines(&h.value),
+                            align: ColumnAlign::None,
                         });
                     }
                 } else if self.parser.options.html {
@@ -640,6 +778,7 @@ impl<'a> Converter<'a> {
                 } else {
                     out.push(Block::Paragraph {
                         content: literal_lines(&h.value),
+                        align: ColumnAlign::None,
                     });
                 }
             }
@@ -677,7 +816,7 @@ impl<'a> Converter<'a> {
             other => {
                 let content = self.content(std::slice::from_ref(other));
                 if !is_blank(&content) {
-                    out.push(Block::Paragraph { content });
+                    out.push(Block::paragraph(content));
                 }
             }
         }
@@ -762,7 +901,7 @@ impl<'a> Converter<'a> {
         let Node::Html(open) = &nodes[at] else {
             return None;
         };
-        let name = unclosed_element(&open.value).filter(|name| self.is_element(name))?;
+        let name = unclosed_element(&open.value).filter(|name| is_element(self.parser, name))?;
         let close = matching_close(nodes, at, name)?;
         let Node::Html(close_node) = &nodes[close] else {
             return None;
@@ -786,6 +925,46 @@ impl<'a> Converter<'a> {
             node.text = blocks_text(&node.children);
         }
         out.extend(element);
+        Some(close)
+    }
+
+    /// An aligned HTML block whose opening and closing tags are blocks of
+    /// their own with Markdown between them (a README's `<div
+    /// align="center">`, a blank line, Markdown, `</div>`): the Markdown's
+    /// paragraphs and headings take its alignment, as a browser's
+    /// inherited `text-align`. Returns the index of its closing tag.
+    fn aligned_element(
+        &mut self,
+        nodes: &[Node],
+        at: usize,
+        out: &mut Vec<Block>,
+    ) -> Option<usize> {
+        if !self.parser.options.html {
+            return None;
+        }
+        let Node::Html(open) = &nodes[at] else {
+            return None;
+        };
+        let name = unclosed_element(&open.value).filter(|name| html::is_element(name))?;
+        let align = html::opening_align(self.parser, &open.value);
+        if align.is_none() {
+            return None;
+        }
+        let close = matching_close(nodes, at, name)?;
+        let Node::Html(close_node) = &nodes[close] else {
+            return None;
+        };
+        // What the opening tag's block holds after the tag, aligned by it.
+        out.extend(html::blocks(
+            self.parser,
+            &format!("{}\n</{name}>", open.value),
+        ));
+        let mut inner = Vec::new();
+        self.blocks_into(&nodes[at + 1..close], &mut inner);
+        Block::align_all(&mut inner, align);
+        out.extend(inner);
+        // What follows the closing tag in its block.
+        out.extend(html::blocks(self.parser, &close_node.value));
         Some(close)
     }
 
@@ -839,7 +1018,7 @@ impl<'a> Converter<'a> {
         if !self.parser.options.html {
             return None;
         }
-        let name = unclosed_element(&open.value).filter(|name| self.is_element(name))?;
+        let name = unclosed_element(&open.value).filter(|name| is_element(self.parser, name))?;
         let close = matching_close(nodes, at, name)?;
         let start = nodes[at].position()?.start.offset;
         let end = nodes[close].position()?.end.offset;
@@ -891,10 +1070,18 @@ impl<'a> Converter<'a> {
         Some(element)
     }
 
+    fn push_inline_text(&self, out: &mut Vec<Inline>, text: &str) {
+        if self.preserve_line_breaks {
+            extend(out, literal_lines(text));
+        } else {
+            push_text(out, &text.replace('\n', " "));
+        }
+    }
+
     fn convert_inline(&mut self, node: &Node, out: &mut Vec<Inline>) {
         match node {
-            // A soft line break is a space: the paragraph flows.
-            Node::Text(text) => push_text(out, &text.value.replace('\n', " ")),
+            // A soft line break is a space unless `preserve_line_breaks` is set.
+            Node::Text(text) => self.push_inline_text(out, &text.value),
             Node::Emphasis(e) => out.push(Inline::Emphasis {
                 content: self.inlines(&e.children),
             }),
@@ -949,6 +1136,9 @@ impl<'a> Converter<'a> {
                 else {
                     return self.literal(node, out);
                 };
+                if let Some(trace) = &mut self.trace {
+                    trace.notes.push(id);
+                }
                 let index = match self.footnote_index.get(id) {
                     Some(&index) => index,
                     None => {
@@ -970,7 +1160,7 @@ impl<'a> Converter<'a> {
                 if self.parser.options.html && self.is_tag(&h.value) {
                     extend(out, html::inlines(self.parser, &h.value));
                 } else {
-                    push_text(out, &h.value.replace('\n', " "));
+                    self.push_inline_text(out, &h.value);
                 }
             }
             Node::MdxJsxTextElement(el) => {
@@ -998,19 +1188,8 @@ impl<'a> Converter<'a> {
         }
     }
 
-    /// Whether `name` is an element of HTML or of a `tag` extension: a tag
-    /// of another name (`<US tech>`, `</Foo>`) is text.
-    fn is_element(&self, name: &str) -> bool {
-        html::is_element(name)
-            || self.parser.extensions.iter().any(|ext| {
-                ext.tag
-                    .as_deref()
-                    .is_some_and(|tag| tag.eq_ignore_ascii_case(name))
-            })
-    }
-
     /// Whether HTML `html` is markup: it starts with a tag of an element
-    /// ([`Self::is_element`]), a comment, a declaration or an instruction.
+    /// ([`is_element`]), a comment, a declaration or an instruction.
     fn is_tag(&self, html: &str) -> bool {
         let inner = html.trim_start().strip_prefix('<').unwrap_or_default();
         let name = inner.strip_prefix('/').unwrap_or(inner);
@@ -1018,17 +1197,20 @@ impl<'a> Converter<'a> {
             .bytes()
             .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
             .count();
-        len == 0 || self.is_element(&name[..len])
+        len == 0 || is_element(self.parser, &name[..len])
     }
 
     /// Node `node` as the text it was written as.
     fn literal(&mut self, node: &Node, out: &mut Vec<Inline>) {
-        let text = node
+        if let Some(s) = node
             .position()
             .and_then(|p| self.source.get(p.start.offset..p.end.offset))
-            .map(|s| s.replace('\n', " "))
-            .unwrap_or_else(|| plain_text(std::slice::from_ref(node)));
-        push_text(out, &text);
+        {
+            self.push_inline_text(out, s);
+        } else {
+            let text = plain_text(std::slice::from_ref(node));
+            self.push_inline_text(out, &text);
+        }
     }
 
     /// The custom node of a JSX element `name`: named by the extension
@@ -1054,6 +1236,17 @@ impl<'a> Converter<'a> {
         }
         node
     }
+}
+
+/// Whether `name` is an element of HTML or of one of `parser`'s `tag`
+/// extensions: a tag of another name (`<US tech>`, `</Foo>`) is text.
+fn is_element(parser: &Parser, name: &str) -> bool {
+    html::is_element(name)
+        || parser.extensions.iter().any(|ext| {
+            ext.tag
+                .as_deref()
+                .is_some_and(|tag| tag.eq_ignore_ascii_case(name))
+        })
 }
 
 impl ReadChildren for Converter<'_> {

@@ -21,6 +21,7 @@ function readAppInfo(json) {
 
 export function createEnvironment(reactive, invoke, dom) {
   const initial = { window: { width: 0, height: 0 }, safeArea: { top: 0, right: 0, bottom: 0, left: 0 },
+    reservedRegions: [],
     titleBar: { height: 0, left: 0, right: 0 }, keyboard: { height: 0, duration: 0.25 },
     colorScheme: "light", fontScale: 1, pixelRatio: 1, locale: "en-US", reduceMotion: false, screenReader: false, host: false,
     lifecycle: "active", shaders: true, wakeCount: 0,
@@ -30,13 +31,16 @@ export function createEnvironment(reactive, invoke, dom) {
       measurementSystem: "us", temperatureUnit: "fahrenheit" } };
   const fields = Object.fromEntries(Object.entries(initial).map(([name, value]) => [name, reactive.signal(value)]));
   const tokens = reactive.signal(0);
+  // What the user last gave the page input with, as the engine reports it
+  // (`setInputModality`): none before any.
+  const inputModality = reactive.signal(null);
   const insets = reactive.context(() => fields.safeArea());
   const platform = { name: "web", os: "web", version: "0.0", idiom: "desktop", desktop: true, catalyst: false,
     select(spec) {
       if (!spec || typeof spec !== "object") return undefined;
-      const keys = this.name !== this.os ? [this.name, this.os] : [this.os];
-      keys.push(this.desktop ? "desktop" : "mobile");
-      if (this.os !== "web") keys.push("native");
+      const keys = platform.name !== platform.os ? [platform.name, platform.os] : [platform.os];
+      keys.push(platform.desktop ? "desktop" : "mobile");
+      if (platform.os !== "web") keys.push("native");
       keys.push("default");
       for (const key of keys) {
         const value = spec[key];
@@ -60,6 +64,8 @@ export function createEnvironment(reactive, invoke, dom) {
     horizontalSizeClass: () => fields.horizontalSizeClass(),
     verticalSizeClass: () => fields.verticalSizeClass(),
     windowSize: () => fields.window(), colorScheme: () => fields.colorScheme(), setColorScheme,
+    // What the engine reports; a page has none to report (an empty list).
+    reservedRegions: () => fields.reservedRegions(),
     fontScale: () => fields.fontScale(), pixelRatio: () => fields.pixelRatio(), locale: () => fields.locale(),
     localeSettings: () => fields.localeSettings(), lifecycle: () => fields.lifecycle(), platform,
     shadersAvailable: () => fields.shaders(),
@@ -72,6 +78,7 @@ export function createEnvironment(reactive, invoke, dom) {
     // so no stats either.
     fpsEnabled: () => false,
     perfStats: () => null,
+    inputModality: () => inputModality(),
   };
   const accessibility = { reduceMotion: () => fields.reduceMotion(), screenReaderEnabled: () => fields.screenReader() };
   // nsh-js's `appInfo` (`env.rs`): what the build wrote, handed over by
@@ -99,13 +106,14 @@ export function createEnvironment(reactive, invoke, dom) {
           const previous = reactive.untracked(signal);
           // A part is written when it changed: a value, or an object's
           // member (the locale settings' languages: one of them, or their
-          // number).
-          if (!same(value, previous, 2)) signal.set(value);
+          // number; a reserved region's bounds, down to its origin).
+          if (!same(value, previous, 4)) signal.set(value);
         }
       });
       dom.rootProp("layoutDirectionRtl", next.rtl);
     },
     changedTokens() { tokens.update(value => value + 1); },
+    setInputModality(modality) { if (reactive.untracked(inputModality) !== modality) inputModality.set(modality); },
     // `setLocale`'s language, shown at once; the engine's next environment
     // carries it too.
     showLocale(tag) {

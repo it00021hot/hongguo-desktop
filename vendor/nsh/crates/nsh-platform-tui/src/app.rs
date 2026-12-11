@@ -652,8 +652,31 @@ impl AppView {
         #[cfg(feature = "dev")]
         let interrupt = matches!(&input, Input::Key { key, modifiers, .. }
             if key == "c" && modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.cmd);
+        // A key the app binds (`keymap.bind("ctrl+h", …)`) is the app's,
+        // even the diagnostics prefix: the prefix only takes keys no binding
+        // asks for (#4602).
         #[cfg(feature = "dev")]
-        if (self.dev.is_some() || self.diagnostics.log_path.is_some())
+        let app_binds = !self.diagnostics.engaged()
+            && match &input {
+                Input::Key {
+                    key,
+                    modifiers,
+                    release: false,
+                }
+                | Input::KeyRepeat { key, modifiers } => {
+                    crate::key_scheme::keystroke(key, *modifiers).is_some_and(|stroke| {
+                        self.keyboard.binds(
+                            &self.tree,
+                            stroke,
+                            self.options.capabilities.command_key,
+                        )
+                    })
+                }
+                _ => false,
+            };
+        #[cfg(feature = "dev")]
+        if !app_binds
+            && (self.dev.is_some() || self.diagnostics.log_path.is_some())
             && !interrupt
             && self.focused
             && (self.diagnostics.open
@@ -1117,6 +1140,7 @@ impl AppView {
                 stroke.as_ref(),
                 Phase::Up,
                 captured,
+                self.pointer.epoch.now(),
                 &control,
             );
             return if captured {
@@ -1156,6 +1180,15 @@ impl AppView {
             self.surface.wake.notify();
             return Handled::Yes;
         }
+        // A key no binding took types its character for the bindings of
+        // typed characters (a list's typeahead).
+        if self
+            .keyboard
+            .typed(&self.tree, key, stroke, modifiers, repeat, &control)
+        {
+            self.surface.wake.notify();
+            return Handled::Yes;
+        }
         // The focused view and its ancestors hear the key before the
         // terminal's defaults do; a capture of theirs takes it from them.
         if let Some(phase) = phase
@@ -1168,6 +1201,7 @@ impl AppView {
                 stroke.as_ref(),
                 phase,
                 captured,
+                self.pointer.epoch.now(),
                 &control,
             );
             if captured {
@@ -1198,7 +1232,7 @@ impl AppView {
             && let Some(action) = crate::key_scheme::terminal(stroke)
         {
             self.keyboard
-                .action(action, &mut self.tree, &self.geometry, &control, modifiers)
+                .action(action, &mut self.tree, &self.geometry, &control)
         } else {
             Handled::Ignored
         };
@@ -1230,7 +1264,9 @@ impl AppView {
 
     /// Reports a key transition to `id`, which the engine bubbles to its
     /// ancestors within its window, carrying the capture decision made for
-    /// this transition.
+    /// this transition and its `timestamp` (when it arrived, on the
+    /// touches' clock: [`crate::input::Epoch`]).
+    #[allow(clippy::too_many_arguments)]
     fn notify_key(
         id: nsh_core::NodeId,
         key: &str,
@@ -1238,10 +1274,12 @@ impl AppView {
         stroke: Option<&nsh_core::keymap::Keystroke>,
         phase: Phase,
         captured: bool,
+        timestamp: f64,
         control: &nsh_engine::EngineControl,
     ) {
         let mut event = key_event::event(key, modifiers, stroke, phase);
         event.default_prevented = captured;
+        event.timestamp = timestamp;
         control.dispatch_event(id, phase.kind(), nsh_core::EventPayload::Key(event));
     }
 
@@ -1615,6 +1653,7 @@ impl AppView {
 
     fn draw(&mut self, area: Rect, buffer: &mut Buffer) {
         let started = self.perf.as_ref().map(|_| Instant::now());
+        let drawn = area;
         // The application menu's bar is the top row; the app has the rows
         // below it (all of them while the bar hides itself).
         let reserved = self.tree.menus.reserves_row() && area.height > 1;
@@ -1807,16 +1846,28 @@ impl AppView {
             };
             self.selection.draw(scene, buffer);
             let changes = self.selection.changes(&self.tree, &self.geometry);
+            let kept = self.selection.kept_rows();
             if let Some(engine) = &self.surface.engine {
                 let control = engine.control();
-                for (id, text, start) in changes {
+                // Scrolled away, the ends' rows stay rendered: recycled,
+                // their texts would show other items.
+                if let Some(nodes) = kept {
+                    control.keep_rendered(nodes);
+                }
+                for (id, text, start, ends, dragging) in changes {
+                    let mut fields = vec![
+                        ("text", nsh_core::PayloadValue::Str(text)),
+                        ("start", nsh_core::PayloadValue::Number(f64::from(start))),
+                        ("dragging", nsh_core::PayloadValue::Bool(dragging)),
+                    ];
+                    // The core places them in list items.
+                    if let Some(ends) = ends {
+                        fields.extend(nsh_core::selection::end_fields(ends));
+                    }
                     control.dispatch_event(
                         id,
                         nsh_core::EventKind::SelectionChange,
-                        nsh_core::EventPayload::Map(vec![
-                            ("text", nsh_core::PayloadValue::Str(text)),
-                            ("start", nsh_core::PayloadValue::Number(f64::from(start))),
-                        ]),
+                        nsh_core::EventPayload::Map(fields),
                     );
                 }
             }
@@ -1843,6 +1894,10 @@ impl AppView {
             }
             for id in std::mem::take(&mut self.tree.clear_selection_requests) {
                 self.selection.clear_in(&self.tree, id);
+                self.surface.wake.notify();
+            }
+            for id in std::mem::take(&mut self.tree.select_all_requests) {
+                self.selection.select_in(&self.tree, &self.geometry, id);
                 self.surface.wake.notify();
             }
             if let Some(engine) = &self.surface.engine {
@@ -1889,6 +1944,9 @@ impl AppView {
             perf.pending.draw = drawing.elapsed();
             perf.draw(area, buffer);
         }
+        // Everything is drawn: no wide character is left cut by what was
+        // drawn over its second half (a menu's line, an overlay's frame).
+        crate::render::keep_wide_glyphs_whole(buffer, drawn);
         self.tree.images.finish(buffer);
         self.report_images();
         let painted = if self.options.capabilities.hyperlinks {

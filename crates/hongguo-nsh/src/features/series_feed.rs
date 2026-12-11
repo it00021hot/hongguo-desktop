@@ -216,7 +216,7 @@ fn rank_rows(
                     |style| style.hidden(),
                 )
                 .child(crate::view_memory::remember_scroll(
-                    virtual_list(
+                    list(
                         move || feed.with(|page| page.map_or(0, |page| page.items.len())),
                         move |at| {
                             let item = move || {

@@ -7,7 +7,7 @@
 
 use std::{
     any::{Any, TypeId},
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt,
     future::Future,
     path::PathBuf,
@@ -24,6 +24,41 @@ use crate::{
     access::{Access, TrustedPaths},
 };
 
+/// The start of a task `CallCx::start` runs.
+pub(crate) fn started_task(work: impl Future<Output = ()> + 'static) -> super::TaskStart {
+    Box::new(move || {
+        Box::pin(async move {
+            work.await;
+            Ok(Box::new(()) as Box<dyn super::ToJs>)
+        })
+    })
+}
+
+thread_local! {
+    /// The task start that just ran is a listener's ([`listener_task`]):
+    /// set as it returns, read and cleared right after by the core that
+    /// ran it ([`take_listens`]), on the same thread in the same call. The
+    /// core clears it before each start too, so a mark a start run
+    /// elsewhere left is never another task's.
+    static LISTENS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The start of a listener's task (`CallCx::listen`): as
+/// [`started_task`]'s, and it says so once it started.
+pub(crate) fn listener_task(work: impl Future<Output = ()> + 'static) -> super::TaskStart {
+    let start = started_task(work);
+    Box::new(move || {
+        let future = start();
+        LISTENS.with(|listens| listens.set(true));
+        future
+    })
+}
+
+/// Whether the task start that just ran was a listener's, clearing it.
+pub(crate) fn take_listens() -> bool {
+    LISTENS.with(|listens| listens.replace(false))
+}
+
 /// The VM a call comes from, as the host configured it: what the app may
 /// do and where its files are. A parameter `sys: System` of a module
 /// function or a class's member is not one JS passes: the call fills it
@@ -36,7 +71,14 @@ pub struct System {
     pub access: Arc<Access>,
     /// The app's own data directory (`${dataDir}`), when the host has one.
     pub data_dir: Option<PathBuf>,
-    /// The host's anchors of `${pluginDir}` and `${homeDir}`.
+    /// Where the app's bundled (`asset:/…`) files are on disk, when the
+    /// host has them in directories it can name: a packaged desktop app's
+    /// own, beside the running runner. `process.run` of an `asset:/…`
+    /// program resolves it through this; `None` on the web (the dev server
+    /// serves the files over HTTP) and on iOS and Android, where a bundled
+    /// file cannot run.
+    pub asset_base: Option<crate::image::AssetBase>,
+    /// The host's anchors of `${pluginDir}`, `${homeDir}` and `${cacheDir}`.
     pub paths: TrustedPaths,
     /// The VM's counts of limited resources.
     pub quotas: Quotas,
@@ -88,6 +130,7 @@ impl System {
         Self {
             access,
             data_dir,
+            asset_base: None,
             paths,
             quotas,
             locals: Locals::default(),
@@ -114,6 +157,25 @@ impl System {
         }
     }
 
+    /// The real path of the local file `path` names (absolute, or a
+    /// placeholder path such as `${dataDir}/report.pdf`), checked as
+    /// `fs/promises` reads it: within the roots `capabilities.fs.read`
+    /// grants (the app's declaration and the host's grant), or a file the
+    /// user pasted or dropped, its links resolved and still inside
+    /// the root that grants it. For a module that hands a file the app
+    /// names to the system or to another app (a share sheet, a print job,
+    /// an upload), so the file is checked as the app's own reads are.
+    ///
+    /// Rejects as `fs/promises` would: `ERR_ACCESS_DENIED` for a path no
+    /// grant covers or a link leading out of its root, `ENOENT` for one that
+    /// does not exist, `EISDIR` for a folder (`EINVAL` for a FIFO or device),
+    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where the app's
+    /// files are not native files (the web) or the platform has no native
+    /// filesystem.
+    pub fn readable_file(&self, path: &str) -> Result<PathBuf, JsError> {
+        crate::runtime::fs::readable_file(self, path)
+    }
+
     /// Refuses the app's connections with what `refuse` gives
     /// ([`System::refuse_connections`]).
     pub fn with_refuse_connections(mut self, refuse: Option<RefuseConnections>) -> Self {
@@ -130,7 +192,14 @@ impl System {
         self
     }
 
-    /// Uses the host virtual filesystem.
+    /// Sets where the app's bundled (`asset:/…`) files are on disk, when
+    /// the host has them in directories it can name (`process.run` of an
+    /// `asset:/…` program resolves through this).
+    pub fn with_asset_base(mut self, base: Option<crate::image::AssetBase>) -> Self {
+        self.asset_base = base;
+        self
+    }
+
     /// Sets what `nsh/updater` runs on.
     pub fn with_updater(mut self, updater: Option<Arc<dyn crate::runtime::UpdaterHost>>) -> Self {
         self.updater = updater;
@@ -247,14 +316,18 @@ impl<'a> CallCx<'a> {
     }
 
     /// Runs `work` as a task of the core, started in order with what JS
-    /// sent before this call (nothing waits for it).
+    /// sent before this call (nothing waits for it). Until it ends the app
+    /// is busy with it, as with an `async` call it has not answered.
     pub fn start(&self, work: impl Future<Output = ()> + 'static) {
-        self.host.start_task(Box::new(move || {
-            Box::pin(async move {
-                work.await;
-                Ok(Box::new(()) as Box<dyn super::ToJs>)
-            })
-        }));
+        self.host.start_task(started_task(work));
+    }
+
+    /// Runs `work` as [`CallCx::start`] does, for a listener's loop: work
+    /// that waits for events for the VM's life (`Storage.on`'s,
+    /// `UrlScheme.on`'s). The app is not busy with it: it can be idle
+    /// while it waits (`Core::async_calls_pending`).
+    pub(crate) fn listen(&self, work: impl Future<Output = ()> + 'static) {
+        self.host.start_task(listener_task(work));
     }
 
     /// Runs `f` when what owns the call in JS goes: the reactive owner it
@@ -444,7 +517,7 @@ impl<T: Ret + 'static> Later<T> {
     pub(crate) fn into_future(self) -> ModuleFuture {
         Box::pin(async move {
             let result: JsResult = match self.0.await {
-                Ok(v) => Ok(Box::new(v)),
+                Ok(v) => Ok(v.boxed()),
                 Err(e) => Err(e),
             };
             result

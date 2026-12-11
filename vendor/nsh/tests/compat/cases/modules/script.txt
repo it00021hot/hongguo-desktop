@@ -64,7 +64,10 @@ covers [nsh] Clipboard
 # mod-i18n
 tap id:case-mod-i18n
 # en-US shows English; a missing key reads as its locale and key; German
-# formats with the data nsh.json lists, French (not listed) as English.
+# formats with the data nsh.json lists, Persian in its own digits and in
+# Latin ones where the tag asks for them, French (not listed) as English;
+# a currency rounds to the digits CLDR gives it (none for the forint; the
+# space before its number is a no-break space).
 expect Shown: en-US
 expect Hello: Hello
 expect Greet: Hello, Ada!
@@ -74,6 +77,10 @@ expect Extra: en-US.extra
 expect FrenchHello: Hello
 expect Locales: en zh zh-CN
 expect German: 1.234,5
+expect Persian: ۱٬۲۳۴٫۵
+expect PersianMonth: اکتبر
+expect Forint: HUF 1,235
+expect PersianLatin: 1,234.5
 expect French: 1,234.5
 tap id:chinese
 expect Shown: zh-CN
@@ -108,21 +115,6 @@ expect Files refused: rejected RangeError
 expect Size refused: rejected RangeError
 expect Files: pending
 covers [nsh] Picker
-# mod-share
-tap id:case-mod-share
-# no share sheet there: available() resolves false and show rejects as
-# unavailable, never as shared; content it refuses rejects first, by kind.
-expect Available: false
-expect Shown: not shown
-tap id:share
-expect Shown: rejected ERR_FEATURE_UNAVAILABLE_ON_PLATFORM
-expect Empty: rejected TypeError
-expect Local URL: rejected TypeError
-expect Many: rejected RangeError
-expect File: rejected ERR_ACCESS_DENIED
-expect Blank: rejected TypeError
-expect Long URL: rejected RangeError
-covers [nsh] Share
 # mod-app-settings
 tap id:case-mod-app-settings
 # no settings page of the app's own there: AppSettings.available() resolves
@@ -192,14 +184,19 @@ expect Running package: none
 expect Shell: none build none, packages false
 expect NSH version: semver
 expect Update: null
+expect Runtime update: null
 expect Check: null
 expect Download: rejected
 expect Restart: rejected
 expect Install on quit: rejected
 expect Prompt: resolved
+expect Download update: rejected
+expect Install and restart: rejected
 covers [nsh/updater] checkForPackage
 covers [nsh/updater] checkForUpdate
 covers [nsh/updater] downloadPackage
+covers [nsh/updater] downloadUpdate
+covers [nsh/updater] installAndRestart
 covers [nsh/updater] installOnQuit
 covers [nsh/updater] promptForUpdate
 covers [nsh/updater] restartToPackage
@@ -232,6 +229,10 @@ covers [nsh/desktop] currentWindow
 covers [nsh/desktop] windows
 covers [nsh/desktop] focusedWindow
 covers [nsh/desktop] Menu
+expect Global shortcut: false
+expect Snap margin: TypeError
+covers [nsh/desktop] GlobalShortcut
+covers [nsh] setSnapToWindowMargin
 covers [nsh/desktop] Application
 # mod-device
 tap id:case-mod-device
@@ -325,18 +326,12 @@ tap id:tab-next
 expect Tab: 1
 tap id:tab-rename
 frame id:tab-bar 0 784 390 60
+# A native component's accent, from its style.
+style id:tab-bar accentColor #34c759ff
 covers [nsh/mobile] isAvailable
 covers [nsh/mobile] TabBar
-covers [nsh/mobile] SegmentedControl
-# The system's switch shows the app's value, in its style's accent.
-expect Wi-Fi: true
-style id:wifi accentColor #34c759ff
-covers [nsh/mobile] Switch
+covers [nsh/mobile] Icon
 covers [styles] accentColor
-
-# The system's date and time picker shows the app's value.
-expect When: 2026-11-17T09:30
-covers [nsh/mobile] DateTimePicker
 # mod-haptics
 tap id:case-mod-haptics
 # every call goes through; a name Haptics does not know throws.
@@ -406,4 +401,10 @@ covers [nsh] setFpsMode
 tap id:case-mod-perf-stats
 # no stats until the monitor measured a second.
 expect Fps: none
+expect Memory: none
 covers [nsh] perfStats
+# mod-input-modality
+tap id:case-mod-input-modality
+# One of its values, whichever input the script's taps report.
+expect Known: true
+covers [nsh] inputModality

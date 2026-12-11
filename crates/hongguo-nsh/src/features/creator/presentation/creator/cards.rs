@@ -39,7 +39,7 @@ pub(crate) fn creator_grid(
         .mt_3()
         .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width.0))
         .child(
-            virtual_list(
+            list(
                 move || items.with(Vec::len),
                 move |at| {
                     let item = computed(move || {
@@ -220,7 +220,7 @@ pub(crate) fn creator_skeleton_grid() -> View {
         .mt_3()
         .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width.0))
         .child(
-            virtual_list(
+            list(
                 || 10_usize,
                 |_| {
                     crate::ui::loading::skeleton()

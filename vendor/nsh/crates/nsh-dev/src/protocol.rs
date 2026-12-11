@@ -11,6 +11,14 @@
 //! (a [`TestStep`] with an id) gets one [`ClientMessage::StepDone`] with
 //! that id, from the host's test agent (`nsh_testing::agent`).
 //!
+//! `nsh test --attach` drives the app of a development session (`nsh run`,
+//! `nsh dev`) that is already running, through the same steps: it connects
+//! to [`ATTACH_PATH`] from this machine with the session's token
+//! ([`AttachRequest`], [`AttachReply`]), and the server hands each step to
+//! the host it names. A host that takes them says so in its hello
+//! (`attach`), and the server's hello tells it to keep the model of its
+//! app that steps need from the first bundle on.
+//!
 //! Every float field decodes through `float` (`deserialize_with`): the
 //! messages are internally tagged enums, which serde buffers before it
 //! decodes their fields, and a serde_json built with `arbitrary_precision`
@@ -25,6 +33,10 @@ pub const PROTOCOL_VERSION: u32 = 2;
 
 /// WebSocket endpoint path.
 pub const WS_PATH: &str = "/ws";
+
+/// The endpoint `nsh test --attach` connects to (WebSocket), on loopback
+/// only ([`AttachRequest`]).
+pub const ATTACH_PATH: &str = "/attach";
 
 /// Default dev-server port.
 pub const DEFAULT_PORT: u16 = 8790;
@@ -69,6 +81,10 @@ pub enum ClientMessage {
         /// The host takes test steps ([`ServerMessage::Step`]).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         tests: bool,
+        /// The host takes steps outside a test session too, from `nsh test
+        /// --attach` ([`ServerMessage::Hello`]'s `attach`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        attach: bool,
         /// The build the host's app runs, when it reconnects: a server of
         /// the same run sends the hot updates it missed
         /// ([`ServerMessage::Patch`]) before the latest bundle, so the app
@@ -76,7 +92,18 @@ pub enum ClientMessage {
         /// not say.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         running: Option<RunningBuild>,
+        /// The host asks the developer before it applies a build: it keeps
+        /// updates until they choose to reload, and a change to the app's
+        /// Rust code waits for its [`ClientMessage::Reload`]
+        /// ([`ServerMessage::RestartReady`]). A test session's host applies
+        /// each build as it comes.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reload_prompt: bool,
     },
+    /// The developer chose to reload a host that asked
+    /// ([`ServerMessage::RestartReady`]): the server starts the session
+    /// again with the app's Rust code built anew.
+    Reload,
     /// The outcome of the [`ServerMessage::Step`] with this id.
     StepDone {
         /// The step's id.
@@ -246,6 +273,12 @@ pub enum ClockChange {
         #[serde(deserialize_with = "float::f64")]
         unix_ms: f64,
     },
+    /// A test holds it from now on: only the test's explicit steps move it
+    /// (`clock.pause`). The app's platform decides whether it can: one that
+    /// cannot answers with an error.
+    Pause,
+    /// Lets the steps and the waits move it again (`clock.resume`).
+    Resume,
 }
 
 /// Messages from the server to dev hosts.
@@ -265,6 +298,12 @@ pub enum ServerMessage {
         /// need from the first bundle on ([`ServerMessage::Step`]).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         test: bool,
+        /// A development session `nsh test --attach` may drive: a host
+        /// that takes its steps ([`ClientMessage::Hello`]'s `attach`) keeps
+        /// the model of its app from the first bundle on, as in a test
+        /// session, and leaves the app as it runs (no test's setup).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        attach: bool,
     },
     /// What a test session's app starts with (after [`ServerMessage::Hello`],
     /// before the first bundle): the storage it finds, in place of its
@@ -303,6 +342,12 @@ pub enum ServerMessage {
     Root,
     /// A rebuild started.
     Building,
+    /// The app's Rust code changed and its hosts are built anew: a host
+    /// that asks before reloading ([`ClientMessage::Hello`]'s
+    /// `reload_prompt`) keeps the app running and offers the developer to
+    /// reload, which it says with [`ClientMessage::Reload`]; the server
+    /// then starts its session again.
+    RestartReady,
     /// The host cannot run the app: the latest bundle imports UI sets it
     /// does not serve (it was built for another app). No bundle is sent to
     /// it until one needs only what it has; the host shows `message`.
@@ -348,6 +393,9 @@ pub enum ServerMessage {
         /// data.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app_id: Option<String>,
+        /// Checked claims for URL events, also carried by development/test bundles.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        url_schemes: Vec<String>,
         /// The main window's launch-time options (`nsh.json` `"window"`,
         /// JSON): `nsh_engine::Bundle::with_main_window` reads them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -769,9 +817,9 @@ pub enum TestStep {
         selector: Option<String>,
     },
     /// The dialogs the app showed, in order (`app.dialogs`): a list of
-    /// `nsh_core::Dialog`s.
+    /// `nsh_core::AlertDialogRequest`s.
     Dialogs,
-    /// The oldest dialog not answered yet: an `nsh_core::Dialog`, or null.
+    /// The oldest dialog not answered yet: an `nsh_core::AlertDialogRequest`, or null.
     PendingDialog,
     /// Answers the oldest dialog not answered yet: presses its button
     /// `button`, or closes it without one.
@@ -1208,6 +1256,74 @@ pub enum StepOutcome {
     },
 }
 
+/// Messages from `nsh test --attach` to the dev server, at [`ATTACH_PATH`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AttachRequest {
+    /// First message after connecting; the server answers with
+    /// [`AttachReply::Hosts`], or [`AttachReply::Refused`] and closes.
+    Hello {
+        /// [`PROTOCOL_VERSION`] of the client.
+        protocol: u32,
+        /// The development session's token, which its command keeps in a
+        /// file only its user reads.
+        token: String,
+    },
+    /// Asks host `host` ([`AttachHost::id`]) to take `step`, waiting
+    /// `timeout_ms` at most; answered by an [`AttachReply::StepDone`] of
+    /// the same id.
+    Step {
+        /// The request's id, chosen by the client.
+        id: u64,
+        /// The host's connection.
+        host: u64,
+        /// What to do.
+        step: TestStep,
+        /// How long the server waits for the host's outcome.
+        timeout_ms: u64,
+    },
+}
+
+/// Messages from the dev server to `nsh test --attach`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AttachReply {
+    /// The hosts connected now, oldest first.
+    Hosts {
+        /// The hosts.
+        hosts: Vec<AttachHost>,
+    },
+    /// The outcome of the [`AttachRequest::Step`] with this id.
+    StepDone {
+        /// The request's id.
+        id: u64,
+        /// What it gave, or why it failed.
+        outcome: StepOutcome,
+    },
+    /// The server does not take this client: the token or the protocol
+    /// differs, or the session takes no attached steps.
+    Refused {
+        /// Why.
+        message: String,
+    },
+}
+
+/// A host connected to a development session ([`AttachReply::Hosts`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
+pub struct AttachHost {
+    /// Its connection, which [`AttachRequest::Step`] names.
+    pub id: u64,
+    /// Its name, as the session's terminal shows it.
+    pub device: String,
+    /// What kind of host it is (`None`: a host that does not say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<HostPlatform>,
+    /// Whether it takes steps ([`ClientMessage::Hello`]'s `attach`).
+    #[serde(default)]
+    pub steps: bool,
+}
+
 /// Format of a bundle payload.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1251,6 +1367,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_bundles_have_no_scheme_claims_and_new_claims_round_trip() {
+        let old = r#"{"type":"bundle","version":1,"format":"source"}"#;
+        let message: ServerMessage = serde_json::from_str(old).unwrap();
+        assert!(
+            matches!(message, ServerMessage::Bundle { url_schemes, .. } if url_schemes.is_empty())
+        );
+        let new = r#"{"type":"bundle","version":2,"format":"source","url_schemes":["claim-test"]}"#;
+        let message: ServerMessage = serde_json::from_str(new).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&serde_json::to_string(&message).unwrap())
+                .unwrap()["url_schemes"],
+            serde_json::json!(["claim-test"])
+        );
+    }
+
+    #[test]
+    fn reload_prompt_messages_are_additive() {
+        // A host that asks before reloading says so; an older one does not
+        // and reads as one that applies each build.
+        let hello: ClientMessage = serde_json::from_str(
+            r#"{"type":"hello","protocol":2,"bytecode_version":"x","device":"Mac","reload_prompt":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            hello,
+            ClientMessage::Hello {
+                reload_prompt: true,
+                ..
+            }
+        ));
+        let hello: ClientMessage = serde_json::from_str(
+            r#"{"type":"hello","protocol":2,"bytecode_version":"x","device":"Mac"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            hello,
+            ClientMessage::Hello {
+                reload_prompt: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::Reload).unwrap(),
+            r#"{"type":"reload"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ServerMessage::RestartReady).unwrap(),
+            r#"{"type":"restart_ready"}"#
+        );
+    }
+
+    #[test]
     fn wire_format_is_stable() {
         let msg = ServerMessage::Bundle {
             version: 3,
@@ -1258,6 +1426,7 @@ mod tests {
             source_map: true,
             capabilities: None,
             app_id: None,
+            url_schemes: Vec::new(),
             window: None,
             application: None,
             limits: None,
@@ -1293,6 +1462,52 @@ mod tests {
                 ..
             } if sets == ["app/native", "app/charts"]
         ));
+    }
+
+    #[test]
+    fn clock_pause_and_resume_travel_as_their_own_changes() {
+        for (change, wire) in [
+            (ClockChange::Pause, r#"{"change":"pause"}"#),
+            (ClockChange::Resume, r#"{"change":"resume"}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&change).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<ClockChange>(wire).unwrap(), change);
+            // As the clock step's change, where a host reads it.
+            let step = serde_json::to_value(TestStep::Clock { change }).unwrap();
+            assert_eq!(
+                step["change"],
+                serde_json::from_str::<serde_json::Value>(wire).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn attached_sessions_speak_their_own_messages() {
+        let step = AttachRequest::Step {
+            id: 2,
+            host: 5,
+            step: TestStep::Texts,
+            timeout_ms: 30_000,
+        };
+        assert_eq!(
+            serde_json::to_string(&step).unwrap(),
+            r#"{"type":"step","id":2,"host":5,"step":{"step":"texts"},"timeout_ms":30000}"#
+        );
+        let hosts: AttachReply = serde_json::from_str(
+            r#"{"type":"hosts","hosts":[{"id":1,"device":"GPUI (macOS)","platform":"gpui","steps":true}]}"#,
+        )
+        .unwrap();
+        let AttachReply::Hosts { hosts } = hosts else {
+            panic!("{hosts:?}")
+        };
+        assert_eq!(
+            (hosts[0].platform, hosts[0].steps),
+            (Some(HostPlatform::Gpui), true)
+        );
+        // Hosts and servers that do not say take and send no attached steps.
+        let hello: ServerMessage =
+            serde_json::from_str(r#"{"type":"hello","protocol":2,"session":1}"#).unwrap();
+        assert!(matches!(hello, ServerMessage::Hello { attach: false, .. }));
     }
 
     #[test]

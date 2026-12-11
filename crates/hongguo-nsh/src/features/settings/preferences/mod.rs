@@ -14,7 +14,7 @@ use crate::{events::SessionHandle, i18n::tr, navigation::Navigation, ui};
 use model::Draft;
 use nsh_core::prelude::*;
 
-pub(super) fn page(session: SessionHandle, nav: Navigation) -> Screen {
+pub(super) fn page(session: SessionHandle, nav: Navigation) -> NavPage {
     let mut initial = Draft::from(session.with(|session| session.state.settings()));
     if initial.cache_dir.is_empty() {
         initial.cache_dir = hongguo_service::settings_service::default_cache_dir();

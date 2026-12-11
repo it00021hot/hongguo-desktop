@@ -49,6 +49,8 @@ const ALWAYS: &[(&str, &str)] = &[
         "`fetch` and remote images depend on data, not imports",
     ),
     ("svg", "an image's format depends on data, not imports"),
+    // Linux's and Windows' decoder of WebP images (image-webp).
+    ("webp", "an image's format depends on data, not imports"),
 ];
 
 /// `nsh`'s exports that play sound: Linux's `sound` (GStreamer) decodes
@@ -65,6 +67,8 @@ const MEDIA_EXPORTS: &[&str] = &["Sound", "AudioPlayer", "Video"];
 pub(crate) struct RustCodeUse {
     /// It may make a web view (#2377).
     pub web_view: bool,
+    /// It may make a GPU view, which needs the `shader` feature.
+    pub gpu_view: bool,
     /// It may load a sound.
     pub sound: bool,
     /// It may load a sound, or make an audio player or a video.
@@ -92,6 +96,10 @@ pub(crate) fn choose(
     }
     for (feature, need) in BY_GATE {
         let hit = need.iter().find(|g| gates.iter().any(|x| x == *g));
+        // A GPU view made by the app's Rust code needs the shader compiler
+        // as one imported from its bundle does.
+        let by_rust = (*feature == "shader" && rust.gpu_view)
+            .then_some("the app's Rust code may make a GPU view");
         out.push(match (hit, named(feature), uses.is_none()) {
             (_, _, true) => Choice {
                 feature,
@@ -108,10 +116,17 @@ pub(crate) fn choose(
                 keep: true,
                 why: "the app keeps it".into(),
             },
-            (None, false, _) => Choice {
-                feature,
-                keep: false,
-                why: "nothing reachable uses it".into(),
+            (None, false, _) => match by_rust {
+                Some(why) => Choice {
+                    feature,
+                    keep: true,
+                    why: why.into(),
+                },
+                None => Choice {
+                    feature,
+                    keep: false,
+                    why: "nothing reachable uses it".into(),
+                },
             },
         });
     }
@@ -207,6 +222,37 @@ pub(crate) fn choose(
     out
 }
 
+/// The features that are parts of `nsh/base` of their own: a Windows
+/// or macOS runner linked for an app ([`crate::runner_link`]) has a part when
+/// [`choose`] keeps its feature.
+const PART_FEATURES: &[&str] = &["editor", "rich-editor", "plot", "term", "emoji-picker"];
+
+/// The gates of the parts of `nsh/base` a runner linked for the app keeps:
+/// those its bundle links ([`linked_gates`]), and those of the part
+/// features [`choose`] keeps.
+pub(crate) fn part_gates(
+    uses: Option<&nsh_bundler::NativeUse>,
+    keep: &[String],
+    rust: RustCodeUse,
+) -> Vec<String> {
+    let mut gates = linked_gates(uses);
+    for choice in choose(uses, keep, rust) {
+        if !choice.keep || !PART_FEATURES.contains(&choice.feature) {
+            continue;
+        }
+        let need = BY_GATE
+            .iter()
+            .find(|(feature, _)| *feature == choice.feature)
+            .map_or(&[][..], |(_, need)| *need);
+        for gate in need {
+            if !gates.iter().any(|g| g == gate) {
+                gates.push((*gate).to_owned());
+            }
+        }
+    }
+    gates
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,7 +285,7 @@ mod tests {
         let uses = bundle("import { Button } from 'nsh/base'; Button;");
         assert_eq!(
             kept(&choose(Some(&uses), &[], RustCodeUse::default())),
-            ["js", "net", "svg"]
+            ["js", "net", "svg", "webp"]
         );
     }
 
@@ -254,6 +300,44 @@ mod tests {
             RustCodeUse::default(),
         ));
         assert!(!k.contains(&"editor"), "{k:?}");
+    }
+
+    #[test]
+    fn a_gpu_view_keeps_the_shader_feature() {
+        let by_import =
+            bundle("import { gpuView } from 'nsh'; gpuView('app/scene', { props: [] });");
+        assert!(kept(&choose(Some(&by_import), &[], RustCodeUse::default())).contains(&"shader"));
+        // A view the app's Rust code makes: no import tells.
+        let button = bundle("import { Button } from 'nsh/base'; Button;");
+        let made = |gpu_view| {
+            let c = choose(
+                Some(&button),
+                &[],
+                RustCodeUse {
+                    gpu_view,
+                    ..Default::default()
+                },
+            );
+            c.iter().any(|c| c.feature == "shader" && c.keep)
+        };
+        assert!(made(true));
+        assert!(!made(false));
+    }
+
+    #[test]
+    fn a_linked_runner_keeps_the_parts_imported_or_named() {
+        let button = bundle("import { Button } from 'nsh/base'; Button;");
+        let gates = part_gates(Some(&button), &[], RustCodeUse::default());
+        assert!(!gates.iter().any(|g| g == "nsh_part_editor"), "{gates:?}");
+        let gates = part_gates(Some(&button), &["plot".into()], RustCodeUse::default());
+        assert!(gates.iter().any(|g| g == "nsh_part_plot"), "{gates:?}");
+        let editor = bundle("import { Editor } from 'nsh/base'; Editor;");
+        let gates = part_gates(Some(&editor), &[], RustCodeUse::default());
+        assert!(gates.iter().any(|g| g == "nsh_part_editor"), "{gates:?}");
+        // Highlighting is kept with a `TextView`, but is not a part.
+        let text = bundle("import { TextView } from 'nsh/base'; TextView;");
+        let gates = part_gates(Some(&text), &[], RustCodeUse::default());
+        assert!(!gates.iter().any(|g| g == "nsh_part_editor"), "{gates:?}");
     }
 
     #[test]

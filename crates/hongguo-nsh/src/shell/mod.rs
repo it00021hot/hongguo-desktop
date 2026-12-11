@@ -60,7 +60,7 @@ const DESKTOP_SECTIONS: [(&str, Icon, Route); 4] = [
     ("nav.my", Icon::Account, Route::History),
 ];
 
-pub(crate) fn page(nav: Navigation, title: impl IntoReactive<SharedString> + Clone) -> Screen {
+pub(crate) fn page(nav: Navigation, title: impl IntoReactive<SharedString> + Clone) -> NavPage {
     let header = view()
         .h_11()
         .flex_row()
@@ -130,7 +130,7 @@ pub(crate) fn page(nav: Navigation, title: impl IntoReactive<SharedString> + Clo
     }
 }
 
-pub(crate) fn stack() -> Stack {
+pub(crate) fn stack() -> NavStack {
     nsh_base::nav_stack().flex_1().min_w(px(0.0))
 }
 

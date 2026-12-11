@@ -31,6 +31,8 @@ pub(crate) struct Mounter {
     pub(crate) focus_requests: Vec<(NodeId, bool)>,
     /// The views `ref.clearSelection()` was called on.
     pub(crate) clear_selection_requests: Vec<NodeId>,
+    /// The views `ref.selectAll()` was called on.
+    pub(crate) select_all_requests: Vec<NodeId>,
     /// The system dialogs shown (`AlertDialog`), oldest first.
     pub(crate) dialogs: crate::dialog::Dialogs,
     /// The context menu open (`Menu.popup`), and where the pointer last was.
@@ -75,6 +77,7 @@ impl Default for Mounter {
             back_requests: 0,
             focus_requests: Vec::new(),
             clear_selection_requests: Vec::new(),
+            select_all_requests: Vec::new(),
             scroll_bars: Vec::new(),
             text_cells: Vec::new(),
             links: Default::default(),
@@ -158,6 +161,7 @@ impl Mounter {
         self.responder = None;
         self.focus_requests.clear();
         self.clear_selection_requests.clear();
+        self.select_all_requests.clear();
         self.scroll_bars.clear();
         self.dialogs.clear();
         self.menus.reset();
@@ -182,6 +186,10 @@ impl Mounter {
         // The scroll views whose viewport or content changed: their offset
         // is pulled back within the content once the batch is applied.
         let mut resized: Vec<NodeId> = Vec::new();
+        // The inputs whose value from JS this batch dropped as stale: a
+        // selection JS set with it in the batch is stale too (its offsets
+        // are for the text JS had, not for what the user typed since).
+        let mut stale_values: Vec<NodeId> = Vec::new();
         for item in batch.items {
             self.animator.apply(&item);
             match item {
@@ -315,8 +323,10 @@ impl Mounter {
                     }
                 }
                 MountItem::InputValue { id, text, count } => {
-                    if let Some(field) = self.get_mut(id).and_then(|v| v.field.as_mut()) {
-                        field.set_value(&text, count);
+                    if let Some(field) = self.get_mut(id).and_then(|v| v.field.as_mut())
+                        && field.set_value(&text, count)
+                    {
+                        stale_values.push(id);
                     }
                 }
                 MountItem::InputContent { id, content } => {
@@ -328,7 +338,9 @@ impl Mounter {
                     id,
                     command: Command::SetSelection { start, end },
                 } => {
-                    if let Some(field) = self.get_mut(id).and_then(|v| v.field.as_mut()) {
+                    if !stale_values.contains(&id)
+                        && let Some(field) = self.get_mut(id).and_then(|v| v.field.as_mut())
+                    {
                         field.select(start, end);
                     }
                 }
@@ -344,6 +356,10 @@ impl Mounter {
                     id,
                     command: Command::ClearSelection,
                 } => self.clear_selection_requests.push(id),
+                MountItem::Command {
+                    id,
+                    command: Command::SelectAll,
+                } => self.select_all_requests.push(id),
                 MountItem::TrackStates { id, states } => {
                     if let Some(view) = self.get_mut(id) {
                         view.tracked = states;
@@ -541,6 +557,7 @@ impl Mounter {
                 } if matches!(
                     **desktop,
                     nsh_core::desktop::DesktopCommand::PopupMenu { .. }
+                        | nsh_core::desktop::DesktopCommand::ClosePopupMenu
                         | nsh_core::desktop::DesktopCommand::SetMenu(_)
                         | nsh_core::desktop::DesktopCommand::SetMenuBar(_)
                 ) =>
@@ -548,6 +565,9 @@ impl Mounter {
                     match &**desktop {
                         nsh_core::desktop::DesktopCommand::PopupMenu { items, at } => {
                             self.menus.popup(items, *at);
+                        }
+                        nsh_core::desktop::DesktopCommand::ClosePopupMenu => {
+                            self.menus.close_popup();
                         }
                         nsh_core::desktop::DesktopCommand::SetMenu(items) => {
                             self.menus.set_application_menu(items.as_deref());

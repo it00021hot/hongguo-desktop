@@ -110,7 +110,7 @@ pub(super) fn panel(
                         },
                     ))
                     .child(
-                        view().relative().h_52().child(virtual_list(
+                        view().relative().h_52().child(list(
                             move || count.get().div_ceil(columns.get()),
                             move |at| {
                                 view()

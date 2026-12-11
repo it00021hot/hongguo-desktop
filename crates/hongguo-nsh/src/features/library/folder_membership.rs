@@ -310,7 +310,7 @@ fn picker_results(picker: Picker) -> impl IntoElement {
             };
             return ui::status(move || tr(key)).into_element();
         }
-        virtual_list(
+        list(
             move || picker.visible.with(Vec::len),
             move |at| {
                 picker_row(

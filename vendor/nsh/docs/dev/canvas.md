@@ -39,6 +39,14 @@
   into the `drawRect:` context, keeping its own transform and path in view space; Android `CanvasPainter.java` interprets an `int[]` (`encode.rs`) for `CanvasBox.java` and offscreen renders. Not
   supported: `getImageData` / `putImageData`, filters.
 
+QuickJS's `new Path2D(svg)` keeps the SVG source and parses it on the path's first use (a fill, stroke, clip or hit
+test) into an immutable `Path`, cached and shared by the path's recording snapshots, copies and `addPath` segments; a
+path that is never drawn is never parsed. A drawing using that SVG path alone keeps the same geometry; a composite
+path (the SVG plus other operations) copies the cached segment into a new path for each drawing, without parsing the
+SVG again. Animated path arguments still decode for each drawing, because their slot indices belong to that drawing.
+The browser runtime's recorded SVG strings remain supported by the same decoder. This shares parsed geometry, not
+platform drawing resources such as `CGPath`.
+
 **Offscreen canvases** (`OffscreenCanvas` of `nsh`, `nsh-js` `canvas/offscreen.rs`; Rust:
 `Painter::render` with `canvas::render::RenderOptions`). An object of a size of its own whose `getContext("2d")` is
 a context recording as `<Canvas draw>`'s does (`new_recording`, never closed); `convertToBlob` decodes what it
@@ -91,7 +99,8 @@ damage and redraws it over the kept back buffer (`docs/dev/windows.md` "Partial 
 canvas into tiled textures (`canvas.rs` `Raster`) and
 replays only the damaged area; Linux and macOS (`canvas.rs` `Prefix`) also keep what is painted before the first
 animated operation, for long drawings; canvases macOS repaints often are replayed by Core Animation on its threads (`canvas.rs` `Cadence`)
-(`docs/dev/macos.md`). macOS can split a small source-over animated suffix of a shorter drawing into its own
+(`docs/dev/macos.md`). A long drawing panned (and zoomed) as a whole by animated values is composited from tiles rasterized off the main
+thread on macOS (`nsh_core::canvas::tiles`, `docs/dev/macos.md`): its pan and zoom replay nothing. macOS can split a small source-over animated suffix of a shorter drawing into its own
 content layer, retaining the preceding picture between drawing changes. `DamageScan::painted_after` bounds all
 suffix paints in the preceding state; unsupported or large suffixes keep the whole-canvas path. Unsplit canvases on
 macOS also size their content layer to the 32-point-tile-aligned bounds from `DamageScan::painted_after` (and omit the
@@ -101,7 +110,10 @@ On Linux, a canvas out of sight (outside a clipping ancestor or the window) is n
 drawn until it comes into sight: its animations ask for no frames. Android, the web runtime and the GPUI backend (which rasterizes the drawing, text outlines
 included, with tiny-skia into a pixmap in device pixels: `nsh-platform-gpui` `canvas.rs`) still redraw the
 whole canvas. Numbers:
-`docs/dev/performance.md`.
+`docs/dev/performance.md`. The web runtime redraws a canvas once per display frame (`web/nsh.js` `drawSoon`): the
+batches between two frames (pointer moves, a stream of updates, each a task of its own) only mark it, and
+`requestAnimationFrame` replays the last drawing before the paint. A change made in a frame (an animated value the
+engine's `nsh_frame` steps) draws in that frame, and a shader's picture (`paintHost`) draws the pending ones first.
 
 Windows also omits a `source-over` paint whose current values cannot change a pixel before it builds the geometry,
 lays the text out or looks the bitmap up: zero `globalAlpha` (the shadow's alpha is multiplied by it, so it hides

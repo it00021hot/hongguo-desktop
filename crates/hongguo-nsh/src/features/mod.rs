@@ -20,7 +20,7 @@ pub(crate) use crate::events::SessionHandle;
 use crate::navigation::{Navigation, Route};
 use nsh_core::prelude::*;
 
-pub(crate) fn render(route: Route, session: SessionHandle, nav: Navigation) -> Screen {
+pub(crate) fn render(route: Route, session: SessionHandle, nav: Navigation) -> NavPage {
     match route {
         Route::Catalog => catalog::page(session, nav),
         Route::Detail(id) => detail::page(session, nav, id),
@@ -45,7 +45,7 @@ pub(crate) fn render(route: Route, session: SessionHandle, nav: Navigation) -> S
     }
 }
 
-fn section_page(route: Route, session: SessionHandle, nav: Navigation) -> Screen {
+fn section_page(route: Route, session: SessionHandle, nav: Navigation) -> NavPage {
     let root = route.section_root();
     let title = match root {
         Route::History => "nav.my",

@@ -5,7 +5,7 @@
 //! Benchmarks are `#[ignore]`d tests, run in release one at a time (in
 //! parallel they skew each other): `cargo test --release -p nsh-engine
 //! --test engine bench_components -- --ignored --nocapture
-//! --test-threads=1` (or `bench_gallery_scroll`).
+//! --test-threads=1` (or `bench_gallery_scroll`, `bench_local_pump`).
 
 use crossbeam_channel::Sender;
 use nsh_core::MountBatch;
@@ -26,12 +26,14 @@ mod first_poll;
 mod focus;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fs;
+mod gc_bench;
 mod handle_bench;
 mod host;
 mod host_channel;
 mod host_modules;
 mod hot;
 mod hover;
+mod idle_gc;
 mod images;
 mod js_touch;
 mod keyboard;
@@ -49,6 +51,7 @@ mod package;
 mod parity;
 mod platform;
 mod process;
+mod pump_bench;
 mod runtime;
 mod rust_animation;
 mod rust_app;
@@ -90,8 +93,13 @@ fn temporary_root() -> std::path::PathBuf {
     let root = std::env::var_os("TMPDIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-                .join(".cache/nsh-benchs-test-tmp")
+            // Windows names the home `USERPROFILE`.
+            std::path::PathBuf::from(
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .expect("HOME or USERPROFILE"),
+            )
+            .join(".cache/nsh-benchs-test-tmp")
         });
     assert!(root.is_absolute() && !root.starts_with("/tmp"));
     root

@@ -242,7 +242,7 @@ pub(super) fn content(
                                     ),
                             )
                             .child(
-                                virtual_list(
+                                list(
                                     move || items.get().len(),
                                     move |at| {
                                         let item = computed(move || {

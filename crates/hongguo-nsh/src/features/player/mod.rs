@@ -46,7 +46,7 @@ use crate::{
 };
 use nsh_core::prelude::*;
 
-pub(crate) fn page(session: SessionHandle, nav: Navigation, id: String, episode: u32) -> Screen {
+pub(crate) fn page(session: SessionHandle, nav: Navigation, id: String, episode: u32) -> NavPage {
     let owner = Route::Player(id.clone(), episode);
     let modes = crate::window_modes::WindowModes::current();
     crate::shell::page(nav, move || tr("nav.player.title"))

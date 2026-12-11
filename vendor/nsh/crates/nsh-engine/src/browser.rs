@@ -91,12 +91,26 @@ pub trait Host {
     fn deliver(&self, event: JsEvent);
     /// Bind the reusable cells of a virtual list.
     fn bind_list(&self, list: NodeId, binds: &[(u32, u32)]);
+    /// What the runtime calls row `index` of virtual list `list`: the key
+    /// `onSelectionChange`'s `anchor` and `focus` name its item by, as the
+    /// list names its items (`keyExtractor`, else the item's `key` or `id`,
+    /// else its index). [`nsh_core::selection::ListItemKey::NotMine`] by
+    /// default, and for a list the runtime does not hold.
+    fn list_item_key(&self, list: NodeId, index: u32) -> nsh_core::selection::ListItemKey {
+        let _ = (list, index);
+        nsh_core::selection::ListItemKey::NotMine
+    }
     /// Run callbacks posted by Rust, preserving their order.
     fn run_posted(&self);
     /// Whether callbacks remain queued.
     fn has_posted(&self) -> bool;
     /// Update the device environment.
     fn set_environment(&self, environment: &Environment);
+    /// Update what the user last gave the surface input with
+    /// (`inputModality()`). A host without that accessor ignores it.
+    fn set_input_modality(&self, modality: nsh_core::platform::InputModality) {
+        let _ = modality;
+    }
     /// Update design tokens.
     fn set_tokens(&self, tokens: Arc<Tokens>);
     /// Update the theme.
@@ -280,6 +294,13 @@ impl Script {
     pub(crate) fn bind_list(&self, list: NodeId, binds: &[(u32, u32)]) {
         self.0.bind_list(list, binds);
     }
+    pub(crate) fn list_item_key(
+        &self,
+        list: NodeId,
+        index: u32,
+    ) -> nsh_core::selection::ListItemKey {
+        self.0.list_item_key(list, index)
+    }
     // The web culls no content (`EngineConfig::content_culling` is off
     // there): its `<Each>` renders every row.
     pub(crate) fn set_lazy_rows(&self, _: bool) {}
@@ -326,6 +347,9 @@ impl Script {
     pub(crate) fn set_fps_enabled(&self, _: bool) {}
     /// Nor its stats: `perfStats()` stays null.
     pub(crate) fn set_perf_stats(&self, _: Option<&nsh_core::platform::PerfStats>) {}
+    pub(crate) fn set_input_modality(&self, modality: nsh_core::platform::InputModality) {
+        self.0.set_input_modality(modality);
+    }
     pub(crate) fn set_tokens(&self, value: Arc<Tokens>) {
         self.0.set_tokens(value);
     }

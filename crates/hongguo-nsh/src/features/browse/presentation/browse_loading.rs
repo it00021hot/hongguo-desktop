@@ -12,7 +12,7 @@ pub(crate) fn browse_loading() -> View {
         .w_full()
         .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width.0))
         .child(
-            virtual_list(
+            list(
                 || SKELETON_COUNT,
                 |_| {
                     view()

@@ -21,6 +21,46 @@ mod libraries;
 mod library_manifest;
 mod library_resources;
 
+/// The Android package name derived from the app's top-level `id`.
+pub(crate) fn derive_application_id(id: &str) -> anyhow::Result<String> {
+    if valid_application_id(id) {
+        return Ok(id.to_owned());
+    }
+    let mut derived = String::with_capacity(id.len());
+    for (index, segment) in id.split('.').enumerate() {
+        if index > 0 {
+            derived.push('.');
+        }
+        // aapt2 requires an ASCII letter at the start of each segment.
+        if segment.starts_with(|c: char| c.is_ascii_digit()) {
+            derived.push('a');
+        }
+        derived.extend(segment.chars().map(|c| if c == '-' { '_' } else { c }));
+    }
+    check_application_id(&derived, format_args!("derived from nsh.json id {id:?}"))?;
+    Ok(derived)
+}
+
+/// Validates an application ID, with its source in the diagnostic.
+pub(crate) fn check_application_id(id: &str, source: impl std::fmt::Display) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        valid_application_id(id),
+        "{source}: {id:?} is not a valid Android application ID. Use at least two dot-separated segments, each starting with an ASCII letter and containing only ASCII letters, digits or underscores."
+    );
+    Ok(())
+}
+
+fn valid_application_id(id: &str) -> bool {
+    id.contains('.')
+        && id.split('.').all(|segment| {
+            let mut bytes = segment.bytes();
+            bytes
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic())
+                && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })
+}
+
 pub(crate) use libraries::{Library, file_sha256};
 
 /// Minimum Android version (API 26, Android 8.0), as the runtime is built.
@@ -41,6 +81,20 @@ pub(crate) struct Sdk {
     build_tools: PathBuf,
 }
 
+/// Where Android Studio installs the SDK by default on this platform.
+fn default_sdk_root() -> Option<PathBuf> {
+    if cfg!(windows) {
+        env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Android/Sdk"))
+    } else {
+        let sub = if cfg!(target_os = "macos") {
+            "Library/Android/sdk"
+        } else {
+            "Android/Sdk"
+        };
+        env::var_os("HOME").map(|h| PathBuf::from(h).join(sub))
+    }
+}
+
 impl Sdk {
     pub(crate) fn find() -> anyhow::Result<Sdk> {
         let root = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
@@ -48,13 +102,7 @@ impl Sdk {
             .find_map(env::var_os)
             .map(PathBuf::from)
             // Android Studio's default place.
-            .or_else(|| {
-                if cfg!(windows) {
-                    env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Android/Sdk"))
-                } else {
-                    env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Android/sdk"))
-                }
-            })
+            .or_else(default_sdk_root)
             .filter(|p| p.exists())
             .context("Android SDK not found: install it and set ANDROID_HOME")?;
         let build_tools = newest(&root.join("build-tools"))
@@ -63,46 +111,39 @@ impl Sdk {
     }
 
     /// The platform an app targeting `level` compiles against: in
-    /// `platforms/android-<level>`, or in `android-<level>.0`, the
-    /// directory of a package `sdkmanager` names so (`platforms;android-37.0`).
+    /// `platforms/android-<level>`, or the newest `android-<level>.<minor>`
+    /// directory that `sdkmanager` creates for minor SDK releases (such as
+    /// `platforms;android-37.0` or `platforms;android-37.2`).
     fn android_jar(&self, level: u32) -> anyhow::Result<PathBuf> {
-        let dirs = [format!("android-{level}"), format!("android-{level}.0")];
-        let jars = dirs.map(|dir| self.root.join("platforms").join(dir).join("android.jar"));
-        if let Some(jar) = jars.iter().find(|jar| jar.exists()) {
-            return Ok(jar.clone());
+        let platforms = self.root.join("platforms");
+        let exact = platforms
+            .join(format!("android-{level}"))
+            .join("android.jar");
+        if exact.exists() {
+            return Ok(exact);
         }
-        let mut candidates = Vec::new();
-        if let Ok(entries) = fs::read_dir(self.root.join("platforms")) {
-            for entry in entries {
-                let directory = entry?.path();
-                let Ok(properties) = fs::read_to_string(directory.join("source.properties")) else {
-                    continue;
-                };
-                let api = properties
-                    .lines()
-                    .find_map(|line| line.strip_prefix("AndroidVersion.ApiLevel="));
-                let preview = properties.lines().any(|line| {
-                    line.strip_prefix("AndroidVersion.CodeName=")
-                        .is_some_and(|name| !name.is_empty())
-                });
-                if !preview
-                    && api
-                        .is_some_and(|api| api == level.to_string() || api == format!("{level}.0"))
-                    && directory.join("android.jar").is_file()
-                {
-                    candidates.push(directory.join("android.jar"));
-                }
-            }
+        let prefix = format!("android-{level}.");
+        let minor = fs::read_dir(&platforms)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let minor = name.to_str()?.strip_prefix(&prefix)?.parse::<u32>().ok()?;
+                let jar = entry.path().join("android.jar");
+                jar.exists().then_some((minor, jar))
+            })
+            .max_by_key(|(minor, _)| *minor)
+            .map(|(_, jar)| jar);
+        match minor {
+            Some(jar) => Ok(jar),
+            None => bail!(
+                "{} missing: install it with `sdkmanager \"platforms;android-{level}\"` \
+                 (`\"platforms;android-{level}.0\"` in SDKs that name it so, as they do API level 37)",
+                exact.display()
+            ),
         }
-        candidates.sort();
-        if let Some(candidate) = candidates.pop() {
-            return Ok(candidate);
-        }
-        bail!(
-            "{} missing: install it with `sdkmanager \"platforms;android-{level}\"` \
-             (`\"platforms;android-{level}.0\"` in SDKs that name it so, as they do API level 37)",
-            jars[0].display()
-        )
     }
 
     pub(crate) fn adb(&self) -> PathBuf {
@@ -124,6 +165,9 @@ impl Sdk {
             other => other,
         };
         let clang = bin.join(format!("{clang_target}{MIN_SDK}-clang{script}"));
+        // cc-rs otherwise looks for `<triple>-clang++`, which the NDK does not
+        // ship, so the C++ build scripts of dependencies (oboe-sys) fail.
+        let clangxx = bin.join(format!("{clang_target}{MIN_SDK}-clang++{script}"));
         let env_triple = triple.replace('-', "_");
         // New NDKs keep the C standard headers their clang carries (stdbool.h
         // &c.) out of the sysroot: whatever libclang bindgen of the C
@@ -155,21 +199,17 @@ impl Sdk {
         }
         let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         cmd.env(format!("CC_{env_triple}"), &clang)
+            .env(format!("CXX_{env_triple}"), &clangxx)
             .env(format!("AR_{env_triple}"), bin.join("llvm-ar"))
             .env(
                 format!("CARGO_TARGET_{}_LINKER", env_triple.to_uppercase()),
                 &clang,
             )
             .env(format!("BINDGEN_EXTRA_CLANG_ARGS_{env_triple}"), extra);
-        // Use the NDK's own libclang when it carries one (r27+ do not);
-        // setting LIBCLANG_PATH otherwise would cut clang-sys's discovery off.
-        let ndk_libclang = bin.join(if cfg!(windows) {
-            "libclang.dll"
-        } else {
-            "libclang.so"
-        });
-        if ndk_libclang.exists() {
-            cmd.env("LIBCLANG_PATH", &bin);
+        // Use the NDK's own libclang when it carries one; setting
+        // LIBCLANG_PATH otherwise would cut clang-sys's discovery off.
+        if let Some(dir) = ndk_libclang_dir(&toolchain) {
+            cmd.env("LIBCLANG_PATH", dir);
         }
         Ok(cmd)
     }
@@ -195,7 +235,7 @@ impl Sdk {
 
     /// Writes `library` to `to` without the symbols nothing links against
     /// (the dynamic ones, `JNI_OnLoad` and the natives, stay): an app's
-    /// release `libnsh.so`, which APKs store uncompressed.
+    /// release `libnsh.so`.
     pub(crate) fn strip(&self, library: &Path, to: &Path) -> anyhow::Result<()> {
         run(Command::new(self.ndk_toolchain()?.join("bin/llvm-strip"))
             .arg("--strip-unneeded")
@@ -207,7 +247,7 @@ impl Sdk {
     /// Writes `library` to `to` without its debug info, keeping its symbol
     /// table (the names in crash reports and backtraces): an app's or the
     /// development host's debug `libnsh.so`, whose debug info is most of it
-    /// and which APKs store uncompressed.
+    /// and which development APKs store uncompressed.
     pub(crate) fn strip_debug(&self, library: &Path, to: &Path) -> anyhow::Result<()> {
         run(Command::new(self.ndk_toolchain()?.join("bin/llvm-strip"))
             .arg("--strip-debug")
@@ -223,6 +263,22 @@ impl Sdk {
         }
         self.build_tools.join(name)
     }
+}
+
+/// The directory of the NDK's own libclang (for bindgen's `LIBCLANG_PATH`),
+/// when the NDK carries one: in `bin` on Windows, in `lib` elsewhere.
+fn ndk_libclang_dir(toolchain: &Path) -> Option<PathBuf> {
+    let library = if cfg!(windows) {
+        "libclang.dll"
+    } else if cfg!(target_os = "macos") {
+        "libclang.dylib"
+    } else {
+        "libclang.so"
+    };
+    ["bin", "lib"]
+        .into_iter()
+        .map(|dir| toolchain.join(dir))
+        .find(|dir| dir.join(library).exists())
 }
 
 fn newest(dir: &Path) -> Option<PathBuf> {
@@ -259,6 +315,15 @@ pub(crate) struct Apk<'a> {
     /// builds (the dev server's assets) and apps whose `nsh.json` sets
     /// `android.usesCleartextTraffic`.
     pub(crate) cleartext: bool,
+    /// The app's data may leave the device: Android's default, and the
+    /// development host's. Off (`nsh.json` `android.allowBackup`), the
+    /// manifest has `android:allowBackup="false"`, which keeps the data out
+    /// of cloud backups and `adb backup`, and, for apps that target
+    /// Android 12+, data extraction rules that leave out every domain from
+    /// both cloud backups and device-to-device transfers
+    /// ([`DATA_EXTRACTION_RULES`]): on Android 12+ some devices transfer
+    /// an app's data to a new device whatever `allowBackup` says.
+    pub(crate) backup: bool,
     /// The app may show notifications: `POST_NOTIFICATIONS` is declared.
     pub(crate) notifications: bool,
     /// Web pages may use the microphone and the camera
@@ -344,8 +409,17 @@ pub(crate) enum Format {
     /// Linux: a Flatpak manifest (Flathub) and, with `flatpak-builder`, a
     /// `.flatpak` bundle, besides the directory and `.tar.gz`.
     Flatpak,
+    /// Linux: a Debian package (`.deb`), besides the directory and
+    /// `.tar.gz` (`linux_pkg.rs`).
+    Deb,
+    /// Linux: an RPM package (`.rpm`), besides the directory and `.tar.gz`
+    /// (`linux_pkg.rs`).
+    Rpm,
     /// Windows: an MSIX package, for the Microsoft Store (`msix.rs`).
     Msix,
+    /// macOS: an installer package for the Mac App Store, besides the
+    /// `.app` (`productbuild`, signed with `--installer-sign`).
+    Pkg,
 }
 
 impl Format {
@@ -355,13 +429,19 @@ impl Format {
             Format::Aab => "aab",
             Format::Appimage => "AppImage",
             Format::Flatpak => "flatpak",
+            Format::Deb => "deb",
+            Format::Rpm => "rpm",
             Format::Msix => "msix",
+            Format::Pkg => "pkg",
         }
     }
 
     /// A Linux format (`--target linux`).
     pub(crate) fn is_linux(self) -> bool {
-        matches!(self, Format::Appimage | Format::Flatpak)
+        matches!(
+            self,
+            Format::Appimage | Format::Flatpak | Format::Deb | Format::Rpm
+        )
     }
 }
 
@@ -599,6 +679,19 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         )?);
     }
 
+    // The data extraction rules the manifest names when backups are off.
+    if data_extraction_rules(apk) {
+        let dir = work.join("res").join("xml");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("nsh_data_extraction_rules.xml");
+        fs::write(&path, DATA_EXTRACTION_RULES)?;
+        flat.extend(compile_resources(
+            sdk,
+            &[path],
+            &work.join("compiled-backup"),
+        )?);
+    }
+
     // Notification sounds: raw resources, which a channel's sound names.
     if !apk.sounds.is_empty() {
         let raw = work.join("res").join("raw");
@@ -645,12 +738,13 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         flat.push(zip);
     }
 
+    let compressed = compressed_libraries(apk, format);
     let manifest = work.join("AndroidManifest.xml");
     let supplied = apk.runtime.join("AndroidManifest.xml");
     if supplied.is_file() {
         fs::copy(&supplied, &manifest)?;
     } else {
-        fs::write(&manifest, manifest_xml(apk, &java.manifest))?;
+        fs::write(&manifest, manifest_xml(apk, &java.manifest, compressed))?;
     }
     let base = work.join("base.apk");
     let mut link = Command::new(sdk.tool("aapt2"));
@@ -696,9 +790,9 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
 
     // Code, native libraries and app files.
     let unaligned = work.join("unaligned.apk");
-    add_files(&base, &unaligned, apk, &java, &Layout::APK)?;
+    add_files(&base, &unaligned, apk, &java, &Layout::APK, compressed)?;
     let aligned = work.join("aligned.apk");
-    // `-P 16`: shared libraries on 16 KB pages (Android 15 devices).
+    // `-P 16`: stored shared libraries on 16 KB pages (Android 15 devices).
     run(Command::new(sdk.tool("zipalign"))
         .args(["-P", "16", "-f", "4"])
         .arg(&unaligned)
@@ -707,6 +801,18 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
     fs::rename(&aligned, out)?;
     fs::remove_dir_all(&work)?;
     Ok(())
+}
+
+/// Whether the native libraries go into `format` compressed, the system
+/// extracting them when it installs the app (`extractNativeLibs="true"`),
+/// rather than stored and mapped in place: a release APK, which people
+/// download and install themselves, at about 40% of the size of its stored
+/// libraries (a `libnsh.so` of 53 MB deflates to 21 MB). A development APK
+/// keeps them stored, quicker to write and reinstall on each change; so
+/// does a bundle: Google Play compresses the download itself and its
+/// updates stay small with stored libraries.
+fn compressed_libraries(apk: &Apk<'_>, format: Format) -> bool {
+    format == Format::Apk && !apk.dev
 }
 
 /// The theme of the application: the launch theme ([`LAUNCH_THEME`]) when
@@ -879,6 +985,45 @@ fn launch_resources(
     Ok(files)
 }
 
+/// The data extraction rules of an app that turns backups off
+/// ([`Apk::backup`]): every domain left out of cloud backups and of
+/// device-to-device transfers. A section without rules would let
+/// everything through, and the domains are separate locations, so each
+/// is named; `.` is its whole directory.
+const DATA_EXTRACTION_RULES: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_sharedpref" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_sharedpref" path="." />
+    </device-transfer>
+</data-extraction-rules>
+"#;
+
+/// Whether the manifest names [`DATA_EXTRACTION_RULES`]
+/// (`res/xml/nsh_data_extraction_rules.xml`): backups are off and the app
+/// targets Android 12+ (API 31), whose attribute it is.
+fn data_extraction_rules(apk: &Apk<'_>) -> bool {
+    !apk.backup && apk.target_sdk >= 31
+}
+
 /// The size of the launch screen's image, which must be a PNG (it is copied
 /// into the package as one).
 fn png_size(path: &Path) -> anyhow::Result<(u32, u32)> {
@@ -934,6 +1079,15 @@ fn xml_attribute(value: &str) -> String {
         .replace('\t', "&#9;")
 }
 
+/// The signature permission that keeps the receivers the runtime registers
+/// at run time to the app before Android 13 (from 13 they are registered
+/// not exported): `NativeReceiver.registerNotExported`'s, named as
+/// androidx's `ContextCompat` names it, so a library with androidx's
+/// declaration adds nothing.
+fn receiver_permission(package: &str) -> String {
+    format!("{package}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION")
+}
+
 /// The permissions NSH declares: its own, then the app's
 /// (`android.permissions`), each once.
 fn declared_permissions(apk: &Apk<'_>) -> Vec<String> {
@@ -961,7 +1115,11 @@ fn declared_permissions(apk: &Apk<'_>) -> Vec<String> {
 
 /// The manifest of `apk`, with what its crates and libraries add
 /// (`additions`, [`library_manifest::additions`]).
-fn manifest_xml(apk: &Apk<'_>, additions: &library_manifest::Additions) -> String {
+fn manifest_xml(
+    apk: &Apk<'_>,
+    additions: &library_manifest::Additions,
+    compressed_libraries: bool,
+) -> String {
     let icon = match apk.icon {
         Some(Icon::Image(_)) => r#" android:icon="@mipmap/ic_launcher""#,
         Some(Icon::Adaptive(_)) => {
@@ -973,6 +1131,13 @@ fn manifest_xml(apk: &Apk<'_>, additions: &library_manifest::Additions) -> Strin
         r#" android:usesCleartextTraffic="true""#
     } else {
         ""
+    };
+    let backup = if apk.backup {
+        ""
+    } else if data_extraction_rules(apk) {
+        r#" android:allowBackup="false" android:dataExtractionRules="@xml/nsh_data_extraction_rules""#
+    } else {
+        r#" android:allowBackup="false""#
     };
     let rust = if apk.rust {
         "\n        <meta-data android:name=\"com.longbridge.nsh.RUST\" android:value=\"true\" />"
@@ -990,7 +1155,11 @@ fn manifest_xml(apk: &Apk<'_>, additions: &library_manifest::Additions) -> Strin
         .iter()
         .map(|name| format!("\n    <uses-permission android:name=\"{name}\" />"))
         .collect();
-    let permissions = format!("{permissions}{}", additions.top);
+    let receiver = receiver_permission(apk.package);
+    let permissions = format!(
+        "\n    <!-- Keeps the receivers registered at run time to the app before\n        Android 13, as `RECEIVER_NOT_EXPORTED` does from 13. -->\n    <permission android:name=\"{receiver}\" android:protectionLevel=\"signature\" />\n    <uses-permission android:name=\"{receiver}\" />{permissions}{}",
+        additions.top
+    );
     // A link opens the running app (`onNewIntent`), not another activity in
     // the caller's task.
     let launch_mode =
@@ -1087,8 +1256,8 @@ fn manifest_xml(apk: &Apk<'_>, additions: &library_manifest::Additions) -> Strin
             <data android:mimeType="text/plain" />
         </intent>{queries}
     </queries>
-    <application android:label="{label}"{icon}{cleartext}
-        android:extractNativeLibs="false"
+    <application android:label="{label}"{icon}{cleartext}{backup}
+        android:extractNativeLibs="{extract}"
         android:enableOnBackInvokedCallback="true"
         android:supportsRtl="true"
         android:theme="{theme}">{rust}{share_meta}
@@ -1113,6 +1282,7 @@ fn manifest_xml(apk: &Apk<'_>, additions: &library_manifest::Additions) -> Strin
         package = apk.package,
         activity = apk.activity,
         theme = theme(apk),
+        extract = compressed_libraries,
     )
 }
 
@@ -1157,7 +1327,7 @@ fn write_bundle(
     java: &libraries::Contents,
 ) -> anyhow::Result<()> {
     let files = work_file(out, "files.zip");
-    let abis = add_files(linked, &files, apk, java, &Layout::BUNDLE)?;
+    let abis = add_files(linked, &files, apk, java, &Layout::BUNDLE, false)?;
     use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
     let mut input = ZipArchive::new(fs::File::open(&files)?)?;
     let mut zip = ZipWriter::new(fs::File::create(out)?);
@@ -1296,8 +1466,9 @@ fn java_tool(name: &str) -> PathBuf {
 
 /// Copies `base` (manifest, resources) and adds the dex (the runtime's,
 /// then the libraries' `java`), the native libraries (the runtime's and the
-/// libraries', stored: the system maps them in place), the assets (the
-/// app's and the libraries') and the libraries' Java resources, where
+/// libraries', stored for the system to map them in place, or compressed
+/// when `compressed_libraries`: see [`compressed_libraries`]), the assets
+/// (the app's and the libraries') and the libraries' Java resources, where
 /// `layout` keeps them; returns the ABIs of the native libraries.
 fn add_files(
     base: &Path,
@@ -1305,6 +1476,7 @@ fn add_files(
     apk: &Apk<'_>,
     java: &libraries::Contents,
     layout: &Layout,
+    compressed_libraries: bool,
 ) -> anyhow::Result<Vec<String>> {
     use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
     let mut input = ZipArchive::new(fs::File::open(base)?)?;
@@ -1320,8 +1492,17 @@ fn add_files(
             zip.raw_copy_file_rename(file, format!("{}{name}", layout.linked))?;
         }
     }
-    let deflate = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    // Level 9 shrinks the compressed native library by about 4% over the
+    // default level 6. Decompression speed does not depend on the level.
+    let deflate = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(9));
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let lib = if compressed_libraries {
+        deflate
+    } else {
+        stored
+    };
     zip.start_file(layout.dex, deflate)?;
     let mut dex = Vec::new();
     fs::File::open(apk.runtime.join("classes.dex"))
@@ -1377,10 +1558,10 @@ fn add_files(
             );
         }
         let so = libs.join(abi).join("libnsh.so");
-        zip.start_file(format!("{}/{abi}/libnsh.so", layout.lib), stored)?;
+        zip.start_file(format!("{}/{abi}/libnsh.so", layout.lib), lib)?;
         zip.write_all(&fs::read(&so)?)?;
         for (name, bytes) in libraries::native_for(&java.native, abi)? {
-            zip.start_file(format!("{}/{abi}/{name}", layout.lib), stored)?;
+            zip.start_file(format!("{}/{abi}/{name}", layout.lib), lib)?;
             zip.write_all(bytes)?;
         }
     }
@@ -1466,9 +1647,7 @@ fn debug_keystore() -> anyhow::Result<PathBuf> {
 
 fn resize_png(src: &Path, dest: &Path, size: u32) -> anyhow::Result<()> {
     let image = image::open(src).with_context(|| format!("read {}", src.display()))?;
-    image
-        .resize_exact(size, size, image::imageops::FilterType::Lanczos3)
-        .save(dest)?;
+    crate::icon_resize::resize_exact(&image, size, size).save(dest)?;
     Ok(())
 }
 
@@ -1837,7 +2016,53 @@ pub(crate) fn adb(sdk: &Sdk, serial: &str, args: &[&str]) -> anyhow::Result<Stri
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn default_sdk_root_follows_android_studio() {
+        let Some(root) = super::default_sdk_root() else {
+            return;
+        };
+        let expected = if cfg!(windows) {
+            "Android/Sdk"
+        } else if cfg!(target_os = "macos") {
+            "Library/Android/sdk"
+        } else {
+            "Android/Sdk"
+        };
+        assert!(root.ends_with(expected), "{}", root.display());
+    }
     use super::{AdbDevice, Chosen, Wanted, choose_device, dev_start, parse_devices};
+
+    /// The NDK's libclang is in `lib` (Linux and macOS, as of NDK 27) or in
+    /// `bin`; an NDK without one leaves bindgen's own discovery alone.
+    #[test]
+    fn the_ndk_libclang_is_found_in_lib_or_bin() {
+        let library = if cfg!(windows) {
+            "libclang.dll"
+        } else if cfg!(target_os = "macos") {
+            "libclang.dylib"
+        } else {
+            "libclang.so"
+        };
+        let toolchain =
+            std::env::temp_dir().join(format!("nsh-cli-libclang-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&toolchain);
+        for dir in ["bin", "lib"] {
+            std::fs::create_dir_all(toolchain.join(dir)).unwrap();
+        }
+        assert_eq!(super::ndk_libclang_dir(&toolchain), None);
+        std::fs::write(toolchain.join("lib").join(library), "").unwrap();
+        assert_eq!(
+            super::ndk_libclang_dir(&toolchain),
+            Some(toolchain.join("lib"))
+        );
+        std::fs::write(toolchain.join("bin").join(library), "").unwrap();
+        assert_eq!(
+            super::ndk_libclang_dir(&toolchain),
+            Some(toolchain.join("bin"))
+        );
+        let _ = std::fs::remove_dir_all(&toolchain);
+    }
 
     fn devices(list: &[(&str, &str)]) -> Vec<AdbDevice> {
         list.iter()
@@ -2042,7 +2267,26 @@ mod tests {
                 Vec::new(),
             )
             .unwrap(),
+            false,
         )
+    }
+
+    #[test]
+    fn the_android_id_reaches_the_manifest_and_application_id_placeholders() {
+        let id = super::derive_application_id("com.my-app.1x").unwrap();
+        let mut apk = apk(false, false);
+        apk.package = &id;
+        let application = [r#"<provider android:name="com.acme.Provider" android:authorities="${applicationId}.custom"/>"#.to_owned()];
+        apk.application = &application;
+        let manifest = manifest_of(&apk);
+        for part in [
+            r#"package="com.my_app.a1x""#,
+            r#"android:authorities="com.my_app.a1x.files""#,
+            r#"android:authorities="com.my_app.a1x.custom""#,
+            "com.my_app.a1x.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+        ] {
+            assert!(manifest.contains(part), "{part}: {manifest}");
+        }
     }
 
     fn apk(rust: bool, notifications: bool) -> super::Apk<'static> {
@@ -2055,6 +2299,7 @@ mod tests {
             activity: "com.longbridge.nsh.AppActivity",
             dev: false,
             cleartext: false,
+            backup: true,
             notifications,
             microphone: false,
             camera: false,
@@ -2426,7 +2671,14 @@ mod tests {
     fn a_platform_is_found_under_either_name_sdkmanager_gives_it() {
         let root = std::env::temp_dir().join(format!("nsh-cli-platforms-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for dir in ["android-35", "android-37.0"] {
+        for dir in [
+            "android-35",
+            "android-37.0",
+            "android-37.2",
+            "android-37.10",
+            "android-37-ext18",
+            "android-38.2",
+        ] {
             let dir = root.join("platforms").join(dir);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("android.jar"), b"").unwrap();
@@ -2441,7 +2693,11 @@ mod tests {
         );
         assert_eq!(
             sdk.android_jar(37).unwrap(),
-            root.join("platforms/android-37.0/android.jar")
+            root.join("platforms/android-37.10/android.jar")
+        );
+        assert_eq!(
+            sdk.android_jar(38).unwrap(),
+            root.join("platforms/android-38.2/android.jar")
         );
         let error = sdk.android_jar(36).unwrap_err().to_string();
         assert!(
@@ -2449,6 +2705,45 @@ mod tests {
             "{error}"
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_release_apk_compresses_its_native_libraries() {
+        use super::{Format, compressed_libraries};
+        let release = apk(false, false);
+        let dev = super::Apk {
+            dev: true,
+            ..apk(false, false)
+        };
+        assert!(compressed_libraries(&release, Format::Apk));
+        assert!(!compressed_libraries(&dev, Format::Apk));
+        assert!(!compressed_libraries(&release, Format::Aab));
+
+        let (dir, base) = runtime_and_base("compressed");
+        let runtime = dir.join("runtime");
+        let apk = super::Apk {
+            runtime: &runtime,
+            ..apk(false, false)
+        };
+        let java = super::libraries::Contents::default();
+        let out = dir.join("out.zip");
+        for (compressed, method) in [
+            (true, zip::CompressionMethod::Deflated),
+            (false, zip::CompressionMethod::Stored),
+        ] {
+            super::add_files(&base, &out, &apk, &java, &super::Layout::APK, compressed).unwrap();
+            let mut archive = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+            let lib = archive.by_name("lib/arm64-v8a/libnsh.so").unwrap();
+            assert_eq!(lib.compression(), method);
+            // The system extracts compressed libraries; stored ones it maps
+            // in place from the APK.
+            let manifest = super::manifest_xml(&apk, &java.manifest, compressed);
+            assert!(
+                manifest.contains(&format!("android:extractNativeLibs=\"{compressed}\"")),
+                "{manifest}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2472,7 +2767,7 @@ mod tests {
                 runtime: &runtime,
                 ..apk(false, false)
             };
-            super::add_files(&base, &out, &apk, &java, layout).unwrap();
+            super::add_files(&base, &out, &apk, &java, layout, false).unwrap();
             assert_eq!(
                 read(&out, &format!("{prefix}classes.dex")),
                 b"dex\n035\0runtime"
@@ -2500,6 +2795,7 @@ mod tests {
             &apk,
             &java,
             &super::Layout::APK,
+            false,
         )
         .unwrap_err()
         .to_string();
@@ -2579,11 +2875,11 @@ mod tests {
             ),
         ] {
             let out = dir.join("out.zip");
-            super::add_files(&base, &out, &apk, &java, layout).unwrap();
+            super::add_files(&base, &out, &apk, &java, layout, false).unwrap();
             assert_eq!(entries(&out), expected);
         }
         // The manifest, word for word: libraries add nothing to it.
-        assert_eq!(super::manifest_xml(&apk, &java.manifest), MANIFEST);
+        assert_eq!(super::manifest_xml(&apk, &java.manifest, false), MANIFEST);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2666,7 +2962,7 @@ mod tests {
         ] {
             let out = dir.join("out.zip");
             // The runtime's one ABI: the library's x86_64 stays out.
-            let abis = super::add_files(&base, &out, &apk, &java, layout).unwrap();
+            let abis = super::add_files(&base, &out, &apk, &java, layout, false).unwrap();
             assert_eq!(abis, ["arm64-v8a"]);
             let mut archive = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
             let mut method = |name: &str| archive.by_name(name).unwrap().compression();
@@ -2684,7 +2980,7 @@ mod tests {
             );
             assert!(!entries(&out).iter().any(|e| e.contains("x86_64")));
         }
-        let manifest = super::manifest_xml(&apk, &java.manifest);
+        let manifest = super::manifest_xml(&apk, &java.manifest, false);
         // The library's permission once NSH declares it already, its other
         // one after NSH's.
         assert_eq!(manifest.matches("android.permission.INTERNET").count(), 1);
@@ -2721,6 +3017,7 @@ mod tests {
             &with(both, placeholders),
             &java,
             &super::Layout::APK,
+            false,
         )
         .unwrap_err()
         .to_string();
@@ -2759,6 +3056,10 @@ mod tests {
     /// libraries.
     const MANIFEST: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.app">
+    <!-- Keeps the receivers registered at run time to the app before
+        Android 13, as `RECEIVER_NOT_EXPORTED` does from 13. -->
+    <permission android:name="com.example.app.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" android:protectionLevel="signature" />
+    <uses-permission android:name="com.example.app.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Text actions (Translate and the like) the selection menu offers,
@@ -2887,6 +3188,64 @@ mod tests {
         let activity = manifest.find("<activity").unwrap();
         let at = manifest.find(attribute).expect(&manifest);
         assert!(application < at && at < activity, "{manifest}");
+    }
+
+    #[test]
+    fn an_app_that_turns_backups_off_keeps_its_data_on_the_device() {
+        let allow = r#"android:allowBackup"#;
+        let rules = r#"android:dataExtractionRules="@xml/nsh_data_extraction_rules""#;
+        let on = apk(false, false);
+        assert!(!manifest_of(&on).contains(allow));
+        assert!(!manifest_of(&on).contains(rules));
+        assert!(!super::data_extraction_rules(&on));
+
+        let off = super::Apk {
+            backup: false,
+            ..apk(false, false)
+        };
+        let manifest = manifest_of(&off);
+        let application = manifest.find("<application").unwrap();
+        let activity = manifest.find("<activity").unwrap();
+        for attribute in [r#"android:allowBackup="false""#, rules] {
+            let at = manifest.find(attribute).expect(&manifest);
+            assert!(application < at && at < activity, "{manifest}");
+        }
+        assert!(super::data_extraction_rules(&off));
+        // Every domain, out of both cloud backups and device transfers.
+        let xml = super::DATA_EXTRACTION_RULES;
+        for section in ["cloud-backup", "device-transfer"] {
+            let start = xml.find(&format!("<{section}>")).unwrap();
+            let end = xml.find(&format!("</{section}>")).unwrap();
+            for domain in [
+                "root",
+                "file",
+                "database",
+                "sharedpref",
+                "external",
+                "device_root",
+                "device_file",
+                "device_database",
+                "device_sharedpref",
+            ] {
+                assert!(
+                    xml[start..end].contains(&format!(r#"<exclude domain="{domain}" path="." />"#)),
+                    "{section} {domain}"
+                );
+            }
+        }
+
+        // Before Android 12 there are no extraction rules to name.
+        let old = super::Apk {
+            target_sdk: 30,
+            ..off
+        };
+        let manifest = manifest_of(&old);
+        assert!(
+            manifest.contains(r#"android:allowBackup="false""#),
+            "{manifest}"
+        );
+        assert!(!manifest.contains("dataExtractionRules"), "{manifest}");
+        assert!(!super::data_extraction_rules(&old));
     }
 
     fn text(files: &[super::ResFile], dir: &str) -> String {

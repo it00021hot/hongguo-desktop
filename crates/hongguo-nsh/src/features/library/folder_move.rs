@@ -100,7 +100,7 @@ pub(super) fn action(
                         move || ui::status(move || tr("collections.noMoveDestination")),
                     ))
                     .child(
-                        virtual_list(
+                        list(
                             move || folders.with(Vec::len),
                             move |at| {
                                 let item = computed(move || {

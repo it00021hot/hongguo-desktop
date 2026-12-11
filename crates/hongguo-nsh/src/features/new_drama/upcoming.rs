@@ -162,7 +162,14 @@ pub(super) fn content(
                     },
                     |style| style.hidden(),
                 )
-                .child(list(session, nav, selection, display, reservations, more)),
+                .child(upcoming_list(
+                    session,
+                    nav,
+                    selection,
+                    display,
+                    reservations,
+                    more,
+                )),
         )
         .child(when(
             move || {
@@ -202,7 +209,7 @@ fn merge(previous: Option<UpcomingPage>, mut page: UpcomingPage) -> UpcomingPage
     page
 }
 
-fn list(
+fn upcoming_list(
     session: SessionHandle,
     nav: Navigation,
     selection: Memo<UpcomingFilters>,
@@ -212,7 +219,7 @@ fn list(
 ) -> impl IntoElement {
     dynamic(move || {
         selection.get();
-        virtual_list(
+        list(
             move || current.with(|page| page.as_ref().map_or(0, |page| page.items.len())),
             move |at| {
                 let item = computed(move || {

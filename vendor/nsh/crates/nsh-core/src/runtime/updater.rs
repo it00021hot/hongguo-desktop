@@ -1,7 +1,10 @@
 //! `nsh/updater`: the app updates itself (`docs/dev/updater.md`). The rules
 //! are `nsh-updater`'s; this module is its JS face over the platform's HTTP
 //! stack ([`UpdaterHost`]). The source comes from the package, never from
-//! the caller, so what the app's code can do is ask, not point it elsewhere.
+//! the caller, so what the app's code can do is ask, not point it elsewhere;
+//! the one exception is opted into in `nsh.json`: packages from a feed the
+//! code names (`"packages": { "source": "runtime" }`), still signed with the
+//! package's keys.
 //!
 //! Needs no capability: the developer named the source in `nsh.json`, and a
 //! module running inside another app has no installation to replace.
@@ -25,6 +28,40 @@ use crate::element::{Callback, JsError, JsObject, Later, System, codes, module};
 /// Takes a piece of a body: its byte offset in the resource, the bytes, and
 /// the resource's total size if known; an error stops it.
 pub type UpdaterSink<'a> = &'a mut dyn FnMut(u64, &[u8], Option<u64>) -> Result<(), String>;
+
+/// Downloads an update for the app, in place of the engine's HTTP
+/// ([`set_updater_transport`]). Same contract as [`UpdaterHost::get`].
+pub type UpdaterTransport = dyn Fn(&str, u64, UpdaterSink<'_>) -> Result<(), String> + Send + Sync;
+
+static TRANSPORT: std::sync::OnceLock<std::sync::Arc<UpdaterTransport>> =
+    std::sync::OnceLock::new();
+
+/// Makes `get` download the update check and the archive, instead of the
+/// engine's HTTP; for releases behind credentials the app holds (a private
+/// GitHub repository, a CDN behind SSO). Call it at startup, before the
+/// first check. Only the first call counts.
+///
+/// The URLs still come from the packaged `nsh-updater.json`, and NSH still
+/// checks everything it checks otherwise (signature, version, size,
+/// SHA-256). `get` follows [`UpdaterHost::get`]: it gets `url` from byte
+/// `from` on (`Range: bytes=<from>-`), follows redirects, and hands each
+/// piece to `sink` with its offset; a server that ignores the range sends
+/// from offset `0`.
+///
+/// ```ignore
+/// nsh_core::runtime::set_updater_transport(|url, from, sink| my_fetch(url, from, sink));
+/// ```
+pub fn set_updater_transport(
+    get: impl Fn(&str, u64, UpdaterSink<'_>) -> Result<(), String> + Send + Sync + 'static,
+) {
+    let _ = TRANSPORT.set(std::sync::Arc::new(get));
+}
+
+/// The app's [`set_updater_transport`], if it set one.
+#[doc(hidden)]
+pub fn updater_transport() -> Option<&'static std::sync::Arc<UpdaterTransport>> {
+    TRANSPORT.get()
+}
 
 /// What the platform gives the module: the package's update configuration
 /// and HTTP. Both block, and are called off the engine thread.
@@ -99,6 +136,10 @@ pub(crate) struct UpdateProgress {
 #[derive(Debug, Clone, Default, JsObject)]
 #[non_exhaustive]
 pub(crate) struct UpdateCheckOptions {
+    /// The manifest to check, for an app built with
+    /// `"updater": { "source": "runtime" }`. HTTPS, or plain HTTP with
+    /// `"allowHttp": true`. Cannot be used with `channel`.
+    pub(crate) url: Option<String>,
     /// The name of a channel in `nsh.json`'s `"updater": { "channels" }`
     /// to check instead of the default source. Only names the package
     /// declares are accepted: the app's code chooses, the package says
@@ -110,6 +151,18 @@ pub(crate) struct UpdateCheckOptions {
     pub(crate) locale: Option<String>,
 }
 
+/// Options of `downloadUpdate`.
+#[derive(Debug, Clone, Default, JsObject)]
+#[non_exhaustive]
+pub(crate) struct DownloadUpdateOptions {
+    /// Stops the download, as `fetch`'s `signal` does: the promise rejects
+    /// with an `AbortError` (`error.name`, `code` `"ABORT_ERR"`) at once,
+    /// even while the server sends nothing or a retry waits, and the
+    /// partial file is deleted, so the next `downloadUpdate` starts over.
+    /// A signal that already aborted rejects before any request.
+    pub(crate) signal: Option<AbortSignal>,
+}
+
 /// Options of `checkForPackage`.
 #[derive(Debug, Clone, Default, JsObject)]
 #[non_exhaustive]
@@ -117,6 +170,15 @@ pub(crate) struct PackageCheckOptions {
     /// As `checkForUpdate`'s: the language `notes` is in, when the
     /// manifest has it.
     pub(crate) locale: Option<String>,
+    /// The manifest to check, for an app whose `nsh.json` lets its code
+    /// name it (`"updater": { "packages": { "source": "runtime" } }`): one
+    /// build of the app for several servers. HTTPS, or plain HTTP with
+    /// `"allowHttp": true`, which keeps the feed's files and redirects on
+    /// its origin. The manifest's signature and the package's are checked
+    /// against the keys in `nsh.json` as for any source, and a package not
+    /// newer than the running build is never offered. `downloadPackage`
+    /// downloads what this check found.
+    pub(crate) url: Option<String>,
 }
 
 /// A newer version of the app.
@@ -217,20 +279,20 @@ pub(crate) struct Updater;
 impl Updater {
     /// Asks the source in `nsh.json`'s `"updater"` for a newer version:
     /// its `url` or `github`, or with `channel`, the manifest of that name
-    /// in its `"channels"`. Resolves with the update, or `null` when the
-    /// app is up to date, has no `"updater"`, or runs where apps do not
-    /// update (the web, a development run). Rejects when the package
-    /// declares no channel of that name, and when the source cannot be
-    /// reached or its manifest is not acceptable: a bad signature, another
-    /// app's id, a URL that is not HTTPS. `downloadUpdate`,
+    /// in its `"channels"`. With `url`, asks that manifest instead, if
+    /// the app opts in with `"updater": { "source": "runtime" }`.
+    /// Resolves with the update, or `null` when the app is up to date, has
+    /// no `"updater"`, or runs where apps do not update (the web or a
+    /// development run). Rejects when the source is unreachable, the
+    /// manifest has an invalid signature, or the options are unacceptable
+    /// (for example, passing both `url` and `channel`). `downloadUpdate`,
     /// `installAndRestart` and `installOnQuit` use what the last check
     /// found, whichever source.
     pub(crate) fn check_for_update(
         options: Option<UpdateCheckOptions>,
         sys: System,
     ) -> Later<Option<AppUpdate>> {
-        let options = options.unwrap_or_default();
-        Later::new(native::check(sys, options.channel, options.locale))
+        Later::new(native::check(sys, options.unwrap_or_default()))
     }
 
     /// Downloads the update the last `checkForUpdate` found and checks it
@@ -238,17 +300,23 @@ impl Updater {
     /// interrupted transfer keeps its partial file keyed to the asset and
     /// resumes on the next call when the host supports HTTP `Range` requests,
     /// starting over when the server ignores the range or the file does not
-    /// match. Rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` when it found
-    /// none or `canInstall` is false, and when the download fails or does not
-    /// match.
+    /// match. Transient network failures are retried within the call.
+    /// `signal` cancels it: the promise rejects with an `AbortError` and the
+    /// partial file is deleted. A call made while a cancelled transfer
+    /// still winds down (a stalled server, up to its 60-second timeout)
+    /// waits for it. Rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` when
+    /// it found none or `canInstall` is false, and when the download fails
+    /// or does not match.
     pub(crate) fn download_update(
         #[args(progress)] on_progress: Option<Callback<UpdateProgress>>,
+        options: Option<DownloadUpdateOptions>,
         sys: System,
     ) -> Later<()> {
         let on_progress = on_progress.map(|callback| {
             Box::new(move |progress| callback.post(progress)) as Box<dyn Fn(UpdateProgress)>
         });
-        Later::new(native::download(sys, on_progress))
+        let signal = options.and_then(|options| options.signal);
+        Later::new(native::download(sys, on_progress, signal))
     }
 
     /// Replaces the installed app with the downloaded update and restarts
@@ -304,16 +372,21 @@ impl Updater {
     /// Asks the source in `nsh.json`'s `"updater"` for a newer build of the
     /// app's code: a signed package newer than the running build (the
     /// running package's, else the one the app shipped with) that this
-    /// runtime runs. Resolves with it, or `null` when there is none, the
+    /// runtime runs. With `url`, asks that manifest instead, when the
+    /// app lets its code choose (`updater.source` or
+    /// `updater.packages.source` set to `"runtime"`). Resolves with it,
+    /// or `null` when there is none, the
     /// app trusts no package roots (`"updater": { "packages": { "roots" } }`)
     /// or runs where apps do not update (the web, a development run).
-    /// Rejects as `checkForUpdate` does.
+    /// Rejects as `checkForUpdate` does, and for a `url` the package does
+    /// not let the app choose, or without one when the package names no
+    /// source of its own.
     pub(crate) fn check_for_package(
         options: Option<PackageCheckOptions>,
         sys: System,
     ) -> Later<Option<PackageUpdate>> {
-        let locale = options.and_then(|options| options.locale);
-        Later::new(native::check_package(sys, locale))
+        let options = options.unwrap_or_default();
+        Later::new(native::check_package(sys, options.locale, options.url))
     }
 
     /// Downloads the package the last `checkForPackage` found, checks it
@@ -324,7 +397,8 @@ impl Updater {
     /// arrive. An interrupted transfer keeps its partial file keyed to the
     /// package and resumes on the next call when the host supports HTTP
     /// `Range` requests, starting over when the server ignores the range or
-    /// the file does not match. Rejects with
+    /// the file does not match. Transient network failures are retried
+    /// within the call. Rejects with
     /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` when the check found none, and
     /// with an error saying why when the download fails or the package is
     /// refused (a refused package leaves nothing behind).
@@ -372,14 +446,23 @@ impl Updater {
     }
 }
 
+mod abort;
 mod prompt;
 
+use abort::AbortSignal;
 pub use prompt::{UpdatePrompt, UpdatePromptOptions, prompt_for_update, set_update_presenter};
 
 /// Why no package can be downloaded.
 fn no_package() -> JsError {
     JsError::Error("no package to download: checkForPackage found none".into())
         .with_code(codes::UNAVAILABLE)
+}
+
+/// What a download its `signal` stopped rejects with, as Node's `AbortError`.
+fn aborted() -> JsError {
+    JsError::Error("the download was aborted".into())
+        .with("name", "AbortError")
+        .with_code("ABORT_ERR")
 }
 
 /// Why nothing can be downloaded or installed.
@@ -401,13 +484,15 @@ mod native {
     use super::*;
 
     /// What the VM's last check found and its download left, whether an
-    /// operation is in progress, and the package the last package check
-    /// found.
+    /// operation is in progress, the package the last package check
+    /// found, and the end of a cancelled download's transfer still
+    /// winding down.
     #[derive(Default)]
     struct Found(
         RefCell<Option<Rc<Pending>>>,
         Cell<bool>,
         RefCell<Option<Arc<PendingPackage>>>,
+        RefCell<Option<tokio::sync::oneshot::Receiver<()>>>,
     );
 
     /// A package the last `checkForPackage` found.
@@ -438,6 +523,20 @@ mod native {
         Ok(Operation(&found.1))
     }
 
+    /// Waits for the transfer of a download its signal cancelled to end:
+    /// until then it may still write or delete the files an install reads.
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    async fn wound_down(found: &Found) {
+        let winding_down = found.3.borrow_mut().take();
+        if let Some(winding_down) = winding_down {
+            let _ = winding_down.await;
+        }
+    }
+
     impl crate::element::Local for Found {}
 
     struct Pending {
@@ -462,8 +561,7 @@ mod native {
 
     pub(super) async fn check(
         sys: System,
-        channel: Option<String>,
-        locale: Option<String>,
+        options: UpdateCheckOptions,
     ) -> Result<Option<AppUpdate>, JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
@@ -481,9 +579,15 @@ mod native {
             let config = Config::parse(&bytes).map_err(|e| e.to_string())?;
             // Only the source changes: the id, version and key are the
             // package's, and the installation is found by its own file.
-            let config = match &channel {
-                Some(name) => config.channel(name).map_err(|e| e.to_string())?,
-                None => config,
+            let config = match (options.url.as_deref(), options.channel.as_deref()) {
+                (Some(_), Some(_)) => return Err("checkForUpdate: pass either url or channel".into()),
+                (Some(url), None) => config.app_feed(url).map_err(|e| e.to_string())?,
+                (None, Some(name)) => config.channel(name).map_err(|e| e.to_string())?,
+                (None, None) if config.has_source() => config,
+                (None, None) => return Err(
+                    "no update source: set github or url in nsh.json, or pass url to checkForUpdate with updater.source set to \"runtime\""
+                        .into(),
+                ),
             };
             #[cfg(any(
                 all(target_os = "linux", not(target_env = "ohos")),
@@ -507,7 +611,8 @@ mod native {
             let running = worker.running_package();
             Ok(available.map(|mut available| {
                 let shell = package_covers(running.as_ref(), &available.version);
-                if let Some(notes) = localized(&*worker, &available.localized_notes, locale) {
+                if let Some(notes) = localized(&*worker, &available.localized_notes, options.locale)
+                {
                     available.notes = Some(notes);
                 }
                 (bytes, config, available, shell)
@@ -553,11 +658,13 @@ mod native {
                 available.sha256.is_some(),
             ) {
                 update.can_install = true;
-                // The same version again keeps its download; a newer one
-                // replaces it, so a restart always installs the latest.
+                // Rechecking the same asset keeps its download. A change
+                // of source must also replace the URLs used to fetch it.
                 let same = found.as_ref().is_some_and(|pending| {
                     pending.available.version == available.version
                         && pending.available.sha256 == available.sha256
+                        && pending.available.url == available.url
+                        && pending.available.delta == available.delta
                 });
                 if !same {
                     *found = Some(Rc::new(Pending {
@@ -842,7 +949,7 @@ mod native {
         mut resumed: bool,
         progress: &mut impl FnMut(u64, Option<u64>) -> bool,
         verify: &impl Fn(&std::path::Path) -> Result<(), String>,
-    ) -> Result<TransferStep, String> {
+    ) -> Result<TransferStep, DownloadError> {
         use std::io::{Seek as _, Write as _};
 
         // Upper bound on server-capped `206` slices in one call.
@@ -854,6 +961,8 @@ mod native {
             let mut kind = ResponseKind::None;
             let mut server_total: Option<u64> = None;
             let mut exceeded_size = false;
+            // Set when the failure is ours (cancel, disk), not the network's.
+            let mut local_failure = false;
 
             let transfer = target
                 .host
@@ -865,9 +974,13 @@ mod native {
                         if at == 0 {
                             kind = ResponseKind::Full;
                             if check.received() > 0 {
-                                file.set_len(0).map_err(|e| e.to_string())?;
-                                file.seek(std::io::SeekFrom::Start(0))
-                                    .map_err(|e| e.to_string())?;
+                                let reset = file
+                                    .set_len(0)
+                                    .and_then(|()| file.seek(std::io::SeekFrom::Start(0)));
+                                if let Err(e) = reset {
+                                    local_failure = true;
+                                    return Err(e.to_string());
+                                }
                                 check = Download::new(target.sha256, target.size);
                                 resumed = false;
                             }
@@ -875,6 +988,7 @@ mod native {
                             kind = ResponseKind::Partial;
                             // Show the kept bytes before the new ones arrive.
                             if !progress(offset, target.size.or(total)) {
+                                local_failure = true;
                                 return Err("download cancelled".to_owned());
                             }
                         } else {
@@ -894,8 +1008,12 @@ mod native {
                             return Err(e.to_string());
                         }
                     };
-                    file.write_all(chunk).map_err(|e| e.to_string())?;
+                    if let Err(e) = file.write_all(chunk) {
+                        local_failure = true;
+                        return Err(e.to_string());
+                    }
                     if !progress(received, target.size.or(server_total)) {
+                        local_failure = true;
                         return Err("download cancelled".to_owned());
                     }
                     Ok(())
@@ -915,14 +1033,18 @@ mod native {
                     if resumed {
                         return Ok(TransferStep::RestartFresh);
                     }
-                    return Err(err);
+                    return Err(err.into());
                 }
                 // Keep partial progress on transport / HTTP errors or cancellation
                 // so the next call resumes; drop empty 0-byte placeholders.
                 if received == 0 {
                     let _ = std::fs::remove_file(target.part);
                 }
-                return Err(err);
+                let retryable = !local_failure && is_transient(&err);
+                return Err(DownloadError {
+                    message: err,
+                    retryable,
+                });
             }
 
             match kind {
@@ -936,7 +1058,7 @@ mod native {
                         if check.finish().is_ok() {
                             if let Err(err) = verify(target.part) {
                                 let _ = std::fs::remove_file(target.part);
-                                return Err(err);
+                                return Err(err.into());
                             }
                             let _ = progress(received, target.size.or(Some(received)));
                             std::fs::rename(target.part, target.dest).map_err(|e| e.to_string())?;
@@ -947,7 +1069,7 @@ mod native {
                     if resumed {
                         return Ok(TransferStep::RestartFresh);
                     }
-                    return Err("HTTP 416".to_owned());
+                    return Err("HTTP 416".to_owned().into());
                 }
                 ResponseKind::Partial => {
                     let expected = target.size.or(server_total);
@@ -977,7 +1099,10 @@ mod native {
                     if received == 0 {
                         let _ = std::fs::remove_file(target.part);
                     }
-                    return Err("empty response".to_owned());
+                    return Err(DownloadError {
+                        message: "empty response".to_owned(),
+                        retryable: true,
+                    });
                 }
             }
         }
@@ -1006,11 +1131,115 @@ mod native {
     /// Downloads `target.url` into `target.part` (resuming an existing partial
     /// file when present), verifies its size, SHA-256 and `verify`, and moves
     /// it atomically to `target.dest`.
+    #[cfg(test)]
     fn download_resumable(
         target: &DownloadTarget<'_>,
+        progress: impl FnMut(u64, Option<u64>) -> bool,
+        verify: impl Fn(&std::path::Path) -> Result<(), String>,
+    ) -> Result<(), String> {
+        download_once(target, progress, verify).map_err(|e| e.message)
+    }
+
+    /// How [`download_with_retry`] backs off between attempts.
+    #[derive(Clone, Copy)]
+    struct RetryPolicy {
+        /// Retries in a row without any new byte before giving up.
+        attempts: u32,
+        /// First wait; doubles per retry without progress, capped at 16x.
+        backoff: std::time::Duration,
+    }
+
+    impl RetryPolicy {
+        const DEFAULT: Self = Self {
+            attempts: 5,
+            backoff: std::time::Duration::from_secs(1),
+        };
+    }
+
+    /// [`download_resumable`] that retries transient network failures
+    /// (resets, stalls, truncated bodies, `5xx`, `408`, `429`) from the
+    /// bytes already on disk, so a flaky link does not need the app to call
+    /// `download` again. The attempt budget resets whenever a pass made
+    /// progress; cancellation, verification and `4xx` errors fail at once.
+    /// `cancel` also cuts a wait between attempts short.
+    fn download_with_retry(
+        target: &DownloadTarget<'_>,
+        policy: RetryPolicy,
+        cancel: &AbortSignal,
         mut progress: impl FnMut(u64, Option<u64>) -> bool,
         verify: impl Fn(&std::path::Path) -> Result<(), String>,
     ) -> Result<(), String> {
+        let mut failures = 0u32;
+        let mut furthest = 0u64;
+        loop {
+            let mut reached = 0u64;
+            let result = download_once(
+                target,
+                |received, total| {
+                    reached = reached.max(received);
+                    progress(received, total)
+                },
+                &verify,
+            );
+            let err = match result {
+                Ok(()) => return Ok(()),
+                Err(err) if !err.retryable => return Err(err.message),
+                Err(err) => err,
+            };
+            if reached > furthest {
+                furthest = reached;
+                failures = 0;
+            }
+            failures += 1;
+            if failures > policy.attempts {
+                return Err(err.message);
+            }
+            let wait = policy.backoff * (1u32 << (failures - 1).min(4));
+            let until = std::time::Instant::now() + wait;
+            loop {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() || cancel.aborted() {
+                    break;
+                }
+                std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+            }
+            // Let a cancellation made during the wait stop the retry.
+            if cancel.aborted() || !progress(furthest, target.size) {
+                return Err("download cancelled".to_owned());
+            }
+        }
+    }
+
+    /// Whether a transfer error from the host is worth retrying.
+    fn is_transient(err: &str) -> bool {
+        match err
+            .strip_prefix("HTTP ")
+            .and_then(|code| code.trim().parse::<u16>().ok())
+        {
+            Some(status) => status >= 500 || status == 408 || status == 429,
+            None => !err.starts_with("redirect to non-HTTPS") && err != "too many redirects",
+        }
+    }
+
+    struct DownloadError {
+        message: String,
+        retryable: bool,
+    }
+
+    impl From<String> for DownloadError {
+        fn from(message: String) -> Self {
+            Self {
+                message,
+                retryable: false,
+            }
+        }
+    }
+
+    fn download_once(
+        target: &DownloadTarget<'_>,
+        mut progress: impl FnMut(u64, Option<u64>) -> bool,
+        verify: impl Fn(&std::path::Path) -> Result<(), String>,
+    ) -> Result<(), DownloadError> {
         // One download of an asset at a time, also across processes: the
         // `.part` is shared, so a second one would interleave its bytes.
         let _lock = lock_part(target.part)?;
@@ -1027,7 +1256,7 @@ mod native {
                 let _ = std::fs::remove_file(target.part);
                 if let Err(err) = verify(target.dest) {
                     let _ = std::fs::remove_file(target.dest);
-                    return Err(err);
+                    return Err(err.into());
                 }
                 let _ = progress(received, target.size.or(Some(received)));
                 return Ok(());
@@ -1047,7 +1276,7 @@ mod native {
             if check.finish().is_ok() {
                 if let Err(err) = verify(target.part) {
                     let _ = std::fs::remove_file(target.part);
-                    return Err(err);
+                    return Err(err.into());
                 }
                 let _ = progress(received, Some(received));
                 std::fs::rename(target.part, target.dest).map_err(|e| e.to_string())?;
@@ -1081,11 +1310,11 @@ mod native {
                             resumed = false;
                             continue;
                         }
-                        return Err(err.to_string());
+                        return Err(err.to_string().into());
                     }
                     if let Err(err) = verify(target.part) {
                         let _ = std::fs::remove_file(target.part);
-                        return Err(err);
+                        return Err(err.into());
                     }
                     std::fs::rename(target.part, target.dest).map_err(|e| e.to_string())?;
                     return Ok(());
@@ -1097,9 +1326,27 @@ mod native {
     pub(super) async fn download(
         sys: System,
         on_progress: Option<Box<dyn Fn(UpdateProgress)>>,
+        signal: Option<AbortSignal>,
     ) -> Result<(), JsError> {
+        let signal = signal.unwrap_or_default();
+        if signal.aborted() {
+            return Err(aborted());
+        }
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
+        // A cancelled download whose transfer is still winding down (a
+        // stalled body notices only at the host's timeout) holds the
+        // partial file's lock: wait for it before starting again.
+        let winding_down = found.3.borrow_mut().take();
+        if let Some(mut winding_down) = winding_down {
+            tokio::select! {
+                _ = &mut winding_down => {}
+                () = signal.wait() => {
+                    *found.3.borrow_mut() = Some(winding_down);
+                    return Err(aborted());
+                }
+            }
+        }
         let pending = pending(&sys)?;
         let host = pending.host.clone();
         let dir = pending.dir.clone();
@@ -1117,45 +1364,55 @@ mod native {
             .clone()
             .map(|delta| (delta, pending.installation.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // Closed when the transfer ends, also one this call stopped waiting for.
+        let (ended, ended_rx) = tokio::sync::oneshot::channel::<()>();
+        let cancel = signal.clone();
         let mut work = std::pin::pin!(blocking(move || {
+            let _ended = ended;
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let key = part_key(&sha256);
             let part_name = format!("download-{key}.part");
             let dest_name = format!("download-{key}");
-            cleanup_stale_downloads(&dir, &part_name, &dest_name);
-            // The patch from the running version first, the archive when
-            // it cannot make the new app.
-            #[cfg(any(
-                all(target_os = "linux", not(target_env = "ohos")),
-                target_os = "macos",
-                windows
-            ))]
-            if let Some((delta, installation)) = &delta {
-                let progress = |received, total| tx.send((received, total)).is_ok();
-                match patched(&*host, installation, &dir, delta, progress) {
-                    Ok(path) => return Ok(path),
-                    Err(e) => {
-                        log::warn!("updater: downloading the whole app, the patch failed: {e}")
+            let part = dir.join(&part_name);
+            let progress =
+                |received, total| !cancel.aborted() && tx.send((received, total)).is_ok();
+            let result = (|| {
+                cleanup_stale_downloads(&dir, &part_name, &dest_name);
+                // The patch from the running version first, the archive when
+                // it cannot make the new app.
+                #[cfg(any(
+                    all(target_os = "linux", not(target_env = "ohos")),
+                    target_os = "macos",
+                    windows
+                ))]
+                if let Some((delta, installation)) = &delta {
+                    match patched(&*host, installation, &dir, delta, &cancel, progress) {
+                        Ok(path) => return Ok(path),
+                        Err(e) if cancel.aborted() => return Err(e),
+                        Err(e) => {
+                            log::warn!("updater: downloading the whole app, the patch failed: {e}")
+                        }
                     }
                 }
+                let dest = dir.join(&dest_name);
+                let target = DownloadTarget {
+                    host: &*host,
+                    url: &url,
+                    part: &part,
+                    dest: &dest,
+                    remove_invalid_dest: true,
+                    sha256: &sha256,
+                    size,
+                };
+                download_with_retry(&target, RetryPolicy::DEFAULT, &cancel, progress, |_| Ok(()))?;
+                Ok(dest)
+            })();
+            if result.is_err() && cancel.aborted() {
+                // Cancelled by the app: start over next time.
+                let _ = std::fs::remove_file(&part);
+                remove_delta_parts(&dir);
             }
-            let part = dir.join(&part_name);
-            let dest = dir.join(&dest_name);
-            let target = DownloadTarget {
-                host: &*host,
-                url: &url,
-                part: &part,
-                dest: &dest,
-                remove_invalid_dest: true,
-                sha256: &sha256,
-                size,
-            };
-            download_resumable(
-                &target,
-                |received, total| tx.send((received, total)).is_ok(),
-                |_| Ok(()),
-            )?;
-            Ok(dest)
+            result
         }));
         let post = |received: u64, total: Option<u64>| {
             if let Some(on_progress) = &on_progress {
@@ -1167,10 +1424,23 @@ mod native {
         };
         let result = loop {
             tokio::select! {
+                // A transfer that ended wins over a signal aborting
+                // meanwhile; an abort over progress still queued.
+                biased;
                 result = &mut work => break result,
+                () = signal.wait() => {
+                    // The transfer stops at its next piece, retry or the
+                    // host's stall timeout, and deletes its partial file.
+                    *found.3.borrow_mut() = Some(ended_rx);
+                    return Err(aborted());
+                }
                 Some((received, total)) = rx.recv() => post(received, total),
             }
         };
+        // The transfer may have failed on the cancel before the abort was seen.
+        if result.is_err() && signal.aborted() {
+            return Err(aborted());
+        }
         while let Ok((received, total)) = rx.try_recv() {
             post(received, total);
         }
@@ -1181,6 +1451,34 @@ mod native {
             let _ = std::fs::remove_file(previous);
         }
         Ok(())
+    }
+
+    /// Removes the partial patch downloads in `dir`.
+    #[cfg_attr(
+        not(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )),
+        allow(unused_variables)
+    )]
+    fn remove_delta_parts(dir: &std::path::Path) {
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if let Some(name) = name.to_str()
+                    && name.starts_with("delta-")
+                    && name.ends_with(".patch.part")
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
     }
 
     /// Makes the new app from the patch of the running version
@@ -1197,6 +1495,7 @@ mod native {
         installation: &nsh_updater::install::Installation,
         dir: &std::path::Path,
         delta: &nsh_updater::Delta,
+        cancel: &AbortSignal,
         progress: impl FnMut(u64, Option<u64>) -> bool,
     ) -> Result<PathBuf, String> {
         use std::{fs, io::BufWriter};
@@ -1236,7 +1535,7 @@ mod native {
                 sha256: &delta.sha256,
                 size: Some(delta.size),
             };
-            download_resumable(&target, progress, |_| Ok(()))?;
+            download_with_retry(&target, RetryPolicy::DEFAULT, cancel, progress, |_| Ok(()))?;
             let base = fs::read(&base_path).map_err(|e| e.to_string())?;
             let out_path = dir.join(format!("delta-{key}.tar"));
             let applied = (|| {
@@ -1262,6 +1561,7 @@ mod native {
     pub(super) async fn check_package(
         sys: System,
         locale: Option<String>,
+        url: Option<String>,
     ) -> Result<Option<PackageUpdate>, JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
@@ -1278,6 +1578,17 @@ mod native {
             if config.package_roots().is_empty() {
                 return Ok(None);
             }
+            // Only the source changes, as for a channel: the id, keys and
+            // roots stay the package's.
+            let config = match &url {
+                Some(url) => config.package_feed(url).map_err(|e| e.to_string())?,
+                None if !config.has_source() => {
+                    return Err("checkForPackage: pass `url`: the app's nsh.json names no \
+                                default update source"
+                        .to_owned());
+                }
+                None => config,
+            };
             let running_build = worker
                 .running_package()
                 .map(|running| running.build)
@@ -1350,8 +1661,10 @@ mod native {
                 sha256: &available.sha256,
                 size: available.size,
             };
-            download_resumable(
+            download_with_retry(
                 &target,
+                RetryPolicy::DEFAULT,
+                &AbortSignal::default(),
                 |received, total| tx.send((received, total)).is_ok(),
                 |file| {
                     pending
@@ -1435,6 +1748,7 @@ mod native {
     pub(super) async fn install(sys: System) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
+        wound_down(&found).await;
         let pending = pending(&sys)?;
         let archive = pending.archive.borrow().clone().ok_or_else(|| {
             JsError::Error("nothing is downloaded: call downloadUpdate first".into())
@@ -1478,13 +1792,14 @@ mod native {
     pub(super) async fn install_on_quit(sys: System) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
+        wound_down(&found).await;
         let pending = pending(&sys)?;
         let archive = pending.archive.borrow().clone().ok_or_else(|| {
             JsError::Error("nothing is downloaded: call downloadUpdate first".into())
         })?;
         let installation = pending.installation.clone();
-        // What waited before goes first: it is staged in the same place.
-        crate::restart::set_at_exit(None);
+        // Keep any previously staged exit hook intact until the new stage
+        // succeeds; set_at_exit below replaces and drops the superseded Staged.
         let staged = blocking({
             let archive = archive.clone();
             move || installation.stage(&archive).map_err(|e| e.to_string())
@@ -1635,7 +1950,13 @@ mod native {
                 tokio::runtime::Builder::new_current_thread()
                     .build()
                     .unwrap()
-                    .block_on(check(sys.clone(), channel.map(str::to_owned), None))
+                    .block_on(check(
+                        sys.clone(),
+                        UpdateCheckOptions {
+                            channel: channel.map(str::to_owned),
+                            ..Default::default()
+                        },
+                    ))
             };
             // The default source has nothing newer; the beta channel has.
             assert!(checked(None).unwrap().is_none());
@@ -1669,8 +1990,11 @@ mod native {
                     .unwrap()
                     .block_on(check(
                         sys.clone(),
-                        Some("beta".into()),
-                        locale.map(str::to_owned),
+                        UpdateCheckOptions {
+                            channel: Some("beta".into()),
+                            locale: locale.map(str::to_owned),
+                            url: None,
+                        },
                     ))
                     .unwrap()
                     .unwrap();
@@ -1695,6 +2019,154 @@ mod native {
                 .block_on(install_on_quit(sys))
                 .unwrap_err();
             assert_eq!(error.code(), Some(codes::UNAVAILABLE));
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn failed_install_on_quit_refresh_keeps_earlier_staged_exit_hook() {
+            // Run in an isolated child process so mutating process-global
+            // `AT_EXIT` / `PROGRAM` cannot race with parallel `restart` tests.
+            const SUBPROCESS_ENV: &str = "NSH_TEST_INSTALL_ON_QUIT_SUBPROCESS";
+            if std::env::var_os(SUBPROCESS_ENV).is_none() {
+                let exe = std::env::current_exe().unwrap();
+                let out = std::process::Command::new(exe)
+                    .args([
+                        "--exact",
+                        "runtime::updater::native::tests::failed_install_on_quit_refresh_keeps_earlier_staged_exit_hook",
+                        "--nocapture",
+                    ])
+                    .env(SUBPROCESS_ENV, "1")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("1 passed"),
+                    "subprocess did not pass test: stdout={stdout} stderr={}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                return;
+            }
+            fn crc32(bytes: &[u8]) -> u32 {
+                let mut crc = !0u32;
+                for &b in bytes {
+                    crc ^= b as u32;
+                    for _ in 0..8 {
+                        crc = if crc & 1 != 0 {
+                            (crc >> 1) ^ 0xedb8_8320
+                        } else {
+                            crc >> 1
+                        };
+                    }
+                }
+                !crc
+            }
+
+            fn write_stored_zip(dest: &std::path::Path, entries: &[(&str, &[u8], u32)]) {
+                let mut out = Vec::new();
+                let mut central = Vec::new();
+                for &(name, data, unix_mode) in entries {
+                    let offset = out.len() as u32;
+                    let crc = crc32(data);
+                    let len = data.len() as u32;
+                    let name_bytes = name.as_bytes();
+                    out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+                    out.extend_from_slice(&20u16.to_le_bytes());
+                    out.extend_from_slice(&0u16.to_le_bytes());
+                    out.extend_from_slice(&0u16.to_le_bytes());
+                    out.extend_from_slice(&0u16.to_le_bytes());
+                    out.extend_from_slice(&0u16.to_le_bytes());
+                    out.extend_from_slice(&crc.to_le_bytes());
+                    out.extend_from_slice(&len.to_le_bytes());
+                    out.extend_from_slice(&len.to_le_bytes());
+                    out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+                    out.extend_from_slice(&0u16.to_le_bytes());
+                    out.extend_from_slice(name_bytes);
+                    out.extend_from_slice(data);
+
+                    central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+                    central.extend_from_slice(&0x0314u16.to_le_bytes());
+                    central.extend_from_slice(&20u16.to_le_bytes());
+                    central.extend_from_slice(&0u16.to_le_bytes());
+                    central.extend_from_slice(&0u16.to_le_bytes());
+                    central.extend_from_slice(&0u16.to_le_bytes());
+                    central.extend_from_slice(&0u16.to_le_bytes());
+                    central.extend_from_slice(&crc.to_le_bytes());
+                    central.extend_from_slice(&len.to_le_bytes());
+                    central.extend_from_slice(&len.to_le_bytes());
+                    central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+                    central.extend_from_slice(&0u16.to_le_bytes());
+                    central.extend_from_slice(&0u16.to_le_bytes());
+                    central.extend_from_slice(&0u16.to_le_bytes());
+                    central.extend_from_slice(&0u16.to_le_bytes());
+                    central.extend_from_slice(&(unix_mode << 16).to_le_bytes());
+                    central.extend_from_slice(&offset.to_le_bytes());
+                    central.extend_from_slice(name_bytes);
+                }
+                let cd_offset = out.len() as u32;
+                let cd_len = central.len() as u32;
+                out.extend_from_slice(&central);
+                out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+                out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+                out.extend_from_slice(&cd_len.to_le_bytes());
+                out.extend_from_slice(&cd_offset.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                std::fs::write(dest, out).unwrap();
+            }
+
+            let dir = TempDir::new("refresh-hook");
+            let root = dir.0.join("app");
+            let exe_name = if cfg!(windows) { "App.exe" } else { "App" };
+            let exe = root.join(exe_name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(&exe, b"1.0.0").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+
+            let archive_v2 = dir.0.join("v2.zip");
+            write_stored_zip(
+                &archive_v2,
+                &[(&format!("app/{exe_name}"), b"2.0.0", 0o100755)],
+            );
+            let bad_v3 = dir.0.join("v3-bad.zip");
+            std::fs::write(&bad_v3, b"not an archive").unwrap();
+
+            let installation = nsh_updater::install::Installation::directory(&root, &exe).unwrap();
+            let make_pending = |version: &str, archive: PathBuf| {
+                let mut available = Available::default();
+                available.version = version.to_owned();
+                Rc::new(Pending {
+                    host: Arc::new(Channels(Default::default())),
+                    available,
+                    dir: dir.0.clone(),
+                    archive: RefCell::new(Some(archive)),
+                    installation: installation.clone(),
+                })
+            };
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let sys = System::default();
+            let found = sys.locals.get::<Found>();
+
+            *found.0.borrow_mut() = Some(make_pending("2.0.0", archive_v2));
+            rt.block_on(install_on_quit(sys.clone())).unwrap();
+
+            *found.0.borrow_mut() = Some(make_pending("3.0.0", bad_v3));
+            assert!(rt.block_on(install_on_quit(sys.clone())).is_err());
+
+            crate::restart::run_at_exit();
+            assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
         }
 
         #[test]
@@ -1748,6 +2220,8 @@ mod native {
             package_manifest: Option<Vec<u8>>,
             verify_error: Option<String>,
             verify_calls: std::sync::atomic::AtomicUsize,
+            /// Every URL asked for, in order.
+            urls: std::sync::Mutex<Vec<String>>,
         }
 
         enum ScriptedResponse {
@@ -1775,6 +2249,7 @@ mod native {
                     package_manifest: None,
                     verify_error: None,
                     verify_calls: std::sync::atomic::AtomicUsize::new(0),
+                    urls: std::sync::Mutex::new(Vec::new()),
                 }
             }
 
@@ -1789,6 +2264,7 @@ mod native {
             }
 
             fn get(&self, url: &str, from: u64, sink: UpdaterSink<'_>) -> Result<(), String> {
+                self.urls.lock().unwrap().push(url.to_owned());
                 if let Some(manifest) = &self.package_manifest
                     && !url.ends_with(".nshpkg")
                 {
@@ -1844,6 +2320,306 @@ mod native {
                     build: 2,
                 })
             }
+        }
+
+        const NO_WAIT: RetryPolicy = RetryPolicy {
+            attempts: 2,
+            backoff: std::time::Duration::ZERO,
+        };
+
+        #[test]
+        fn transient_failures_retry_from_the_partial_file() {
+            let dir = TempDir::new("retry");
+            let payload = b"0123456789abcdef";
+            let sha256 = nsh_updater::sha256(payload);
+            let part = dir.path().join("retry.part");
+            let dest = dir.path().join("retry");
+            // Each pass makes progress, so the budget of 2 resets each time.
+            let host = ScriptedHost::new(
+                payload,
+                [
+                    ScriptedResponse::DropAfter {
+                        bytes: 4,
+                        err: "connection reset",
+                    },
+                    ScriptedResponse::DropAfter {
+                        bytes: 4,
+                        err: "download stalled",
+                    },
+                    ScriptedResponse::ImmediateErr("HTTP 503"),
+                    ScriptedResponse::DropAfter {
+                        bytes: 4,
+                        err: "truncated response",
+                    },
+                    ScriptedResponse::Complete,
+                ],
+            );
+            let target = DownloadTarget {
+                host: &host,
+                url: "https://x.dev/app.tar.gz",
+                part: &part,
+                dest: &dest,
+                remove_invalid_dest: true,
+                sha256: &sha256,
+                size: Some(payload.len() as u64),
+            };
+            download_with_retry(
+                &target,
+                NO_WAIT,
+                &AbortSignal::default(),
+                |_, _| true,
+                |_| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), payload);
+            assert_eq!(host.offsets(), [0, 4, 8, 8, 12]);
+        }
+
+        #[test]
+        fn retry_gives_up_without_progress_and_keeps_the_part() {
+            let dir = TempDir::new("retry-give-up");
+            let payload = b"0123456789abcdef";
+            let sha256 = nsh_updater::sha256(payload);
+            let part = dir.path().join("retry.part");
+            let dest = dir.path().join("retry");
+            let host = ScriptedHost::new(
+                payload,
+                [
+                    ScriptedResponse::DropAfter {
+                        bytes: 5,
+                        err: "connection reset",
+                    },
+                    ScriptedResponse::ImmediateErr("connection refused"),
+                    ScriptedResponse::ImmediateErr("connection refused"),
+                ],
+            );
+            let target = DownloadTarget {
+                host: &host,
+                url: "https://x.dev/app.tar.gz",
+                part: &part,
+                dest: &dest,
+                remove_invalid_dest: true,
+                sha256: &sha256,
+                size: Some(payload.len() as u64),
+            };
+            let err = download_with_retry(
+                &target,
+                NO_WAIT,
+                &AbortSignal::default(),
+                |_, _| true,
+                |_| Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(err, "connection refused");
+            // One pass with progress, then two retries without any.
+            assert_eq!(host.offsets(), [0, 5, 5]);
+            assert_eq!(std::fs::read(&part).unwrap(), &payload[..5]);
+        }
+
+        #[test]
+        fn retry_skips_client_errors_and_cancellation() {
+            let dir = TempDir::new("retry-fatal");
+            let payload = b"0123456789abcdef";
+            let sha256 = nsh_updater::sha256(payload);
+            let part = dir.path().join("retry.part");
+            let dest = dir.path().join("retry");
+            let host = ScriptedHost::new(
+                payload,
+                [
+                    ScriptedResponse::ImmediateErr("HTTP 404"),
+                    ScriptedResponse::Complete,
+                ],
+            );
+            let target = DownloadTarget {
+                host: &host,
+                url: "https://x.dev/app.tar.gz",
+                part: &part,
+                dest: &dest,
+                remove_invalid_dest: true,
+                sha256: &sha256,
+                size: Some(payload.len() as u64),
+            };
+            let err = download_with_retry(
+                &target,
+                NO_WAIT,
+                &AbortSignal::default(),
+                |_, _| true,
+                |_| Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(err, "HTTP 404");
+            let err = download_with_retry(
+                &target,
+                NO_WAIT,
+                &AbortSignal::default(),
+                |_, _| false,
+                |_| Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(err, "download cancelled");
+            assert_eq!(host.offsets(), [0, 0]);
+        }
+
+        #[test]
+        fn a_cancel_cuts_the_wait_between_retries_short() {
+            let dir = TempDir::new("retry-cancel");
+            let payload = b"0123456789abcdef";
+            let sha256 = nsh_updater::sha256(payload);
+            let part = dir.path().join("retry.part");
+            let dest = dir.path().join("retry");
+            let host = ScriptedHost::new(
+                payload,
+                [ScriptedResponse::ImmediateErr("connection reset")],
+            );
+            let target = DownloadTarget {
+                host: &host,
+                url: "https://x.dev/app.tar.gz",
+                part: &part,
+                dest: &dest,
+                remove_invalid_dest: true,
+                sha256: &sha256,
+                size: Some(payload.len() as u64),
+            };
+            let slow = RetryPolicy {
+                attempts: 5,
+                backoff: std::time::Duration::from_secs(60),
+            };
+            let cancel = AbortSignal::default();
+            let started = std::time::Instant::now();
+            let err = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    cancel.abort();
+                });
+                download_with_retry(&target, slow, &cancel, |_, _| true, |_| Ok(())).unwrap_err()
+            });
+            assert_eq!(err, "download cancelled");
+            assert!(started.elapsed() < std::time::Duration::from_secs(30));
+            assert_eq!(host.offsets(), [0]);
+        }
+
+        /// Sends the first 4 bytes, then stalls until released and fails
+        /// as a stalled body does; every later request gets the rest.
+        struct StallingHost {
+            payload: Vec<u8>,
+            stalled: std::sync::atomic::AtomicBool,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+            offsets: std::sync::Mutex<Vec<u64>>,
+        }
+
+        impl UpdaterHost for StallingHost {
+            fn config(&self) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn get(&self, _: &str, from: u64, sink: UpdaterSink<'_>) -> Result<(), String> {
+                use std::sync::atomic::Ordering;
+                self.offsets.lock().unwrap().push(from);
+                let total = Some(self.payload.len() as u64);
+                if self.stalled.swap(true, Ordering::AcqRel) {
+                    return sink(from, &self.payload[from as usize..], total);
+                }
+                sink(0, &self.payload[..4], total)?;
+                let _ = self.release.lock().unwrap().recv();
+                Err("download stalled".into())
+            }
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn a_signal_stops_a_stalled_download_and_the_next_starts_over() {
+            use std::sync::atomic::Ordering;
+
+            let dir = TempDir::new("abort");
+            let payload = b"0123456789abcdef";
+            let sha256 = nsh_updater::sha256(payload);
+            let root = dir.path().join("app");
+            let exe = root.join("App");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(&exe, b"1.0.0").unwrap();
+            let (release, released) = std::sync::mpsc::channel();
+            let host = Arc::new(StallingHost {
+                payload: payload.to_vec(),
+                stalled: Default::default(),
+                release: std::sync::Mutex::new(released),
+                offsets: Default::default(),
+            });
+            let mut available = Available::default();
+            available.version = "2.0.0".into();
+            available.url = "https://x.dev/app.tar.gz".into();
+            available.sha256 = Some(sha256.clone());
+            available.size = Some(payload.len() as u64);
+            let updates = dir.path().join("updates");
+            let sys = System::default();
+            let found = sys.locals.get::<Found>();
+            *found.0.borrow_mut() = Some(Rc::new(Pending {
+                host: host.clone(),
+                available,
+                dir: updates.clone(),
+                archive: RefCell::new(None),
+                installation: nsh_updater::install::Installation::directory(&root, &exe).unwrap(),
+            }));
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+
+            // An aborted signal sends no request.
+            let signal = AbortSignal::default();
+            signal.abort();
+            let err = rt
+                .block_on(download(sys.clone(), None, Some(signal)))
+                .unwrap_err();
+            assert_eq!(err.code(), Some("ABORT_ERR"));
+            assert!(host.offsets.lock().unwrap().is_empty());
+
+            // A stalled body: the abort rejects at once, the transfer
+            // still waiting on the server.
+            let signal = AbortSignal::default();
+            let err = rt
+                .block_on(async {
+                    let abort = async {
+                        while !host.stalled.load(Ordering::Acquire) {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                        signal.abort();
+                        std::future::pending::<()>().await
+                    };
+                    tokio::select! {
+                        result = download(sys.clone(), None, Some(signal.clone())) => result,
+                        () = abort => unreachable!(),
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(err.code(), Some("ABORT_ERR"));
+            assert_eq!(*host.offsets.lock().unwrap(), [0]);
+
+            // The next download waits for the stalled transfer to end
+            // (deleting its partial file), then starts from the beginning.
+            let server = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                release.send(()).unwrap();
+            });
+            rt.block_on(download(sys.clone(), None, None)).unwrap();
+            server.join().unwrap();
+            assert_eq!(*host.offsets.lock().unwrap(), [0, 0]);
+            let dest = updates.join(format!("download-{sha256}"));
+            assert_eq!(std::fs::read(&dest).unwrap(), payload);
+            assert_eq!(
+                found
+                    .0
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .archive
+                    .borrow()
+                    .as_deref(),
+                Some(&*dest)
+            );
         }
 
         #[test]
@@ -2261,6 +3037,134 @@ mod native {
         }
 
         #[test]
+        fn an_app_check_reads_the_feed_the_app_names_when_it_opts_in() {
+            let platform = nsh_updater::platform();
+            let mut host = ScriptedHost::new(b"", []);
+            host.package_config = Some(format!(
+                r#"{{"id":"dev.noop.app","version":"1.0.0","publicKey":"{PUBLIC}","source":"runtime","allowHttp":true}}"#
+            ).into_bytes());
+            host.package_manifest = Some(
+                serde_json::to_vec(&serde_json::json!({
+                    "id": "dev.noop.app",
+                    "version": "1.0.1",
+                    "platforms": { (platform): { "url": "app.zip", "sha256": "ab" } },
+                }))
+                .unwrap(),
+            );
+            let host = Arc::new(host);
+            let sys = System::default().with_updater(Some(host.clone()));
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let feed = "http://10.0.0.2:8080/updates/latest.json";
+            let check_feed = |url: Option<&str>, channel: Option<&str>| {
+                rt.block_on(check(
+                    sys.clone(),
+                    UpdateCheckOptions {
+                        url: url.map(str::to_owned),
+                        channel: channel.map(str::to_owned),
+                        ..Default::default()
+                    },
+                ))
+            };
+            assert!(check_feed(None, None).is_err());
+            assert!(check_feed(Some(feed), Some("beta")).is_err());
+            assert!(check_feed(Some("https://user@updates.example/latest.json"), None).is_err());
+            assert!(host.urls.lock().unwrap().is_empty());
+
+            let update = check_feed(Some(feed), None).unwrap().unwrap();
+            assert_eq!(update.url, "http://10.0.0.2:8080/updates/app.zip");
+            let next = "https://updates.example/latest.json";
+            let update = check_feed(Some(next), None).unwrap().unwrap();
+            assert_eq!(update.url, "https://updates.example/app.zip");
+            assert_eq!(
+                *host.urls.lock().unwrap(),
+                [
+                    feed.to_owned(),
+                    format!("{feed}.sig"),
+                    next.to_owned(),
+                    format!("{next}.sig")
+                ]
+            );
+        }
+
+        #[test]
+        fn a_package_check_reads_the_feed_the_app_names_when_it_opts_in() {
+            let payload = b"signed-nshpkg-bytes";
+            let manifest = serde_json::to_vec(&serde_json::json!({
+                "id": "dev.noop.app",
+                "version": "1.0.1",
+                "package": {
+                    "version": "1.0.1", "build": 2, "url": "app-2.nshpkg",
+                    "sha256": nsh_updater::sha256(payload), "size": payload.len(),
+                    "minRuntime": "0.1.0",
+                },
+            }))
+            .unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let dir = TempDir::new("package-feed");
+            let host = |config: String| {
+                let mut host = ScriptedHost::new(payload, [ScriptedResponse::Complete]);
+                host.package_config = Some(config.into_bytes());
+                host.package_manifest = Some(manifest.clone());
+                let host = Arc::new(host);
+                let mut sys = System::default().with_updater(Some(host.clone()));
+                sys.data_dir = Some(dir.path().to_path_buf());
+                (host, sys)
+            };
+            let feed = "http://10.0.0.2:8080/updates/latest.json";
+            let check_feed = |sys: &System, url: Option<&str>| {
+                rt.block_on(check_package(sys.clone(), None, url.map(str::to_owned)))
+            };
+
+            // A runtime feed: no source of its own, plain HTTP opted into.
+            let (runtime, sys) = host(format!(
+                r#"{{"id":"dev.noop.app","version":"1.0.0","build":1,"publicKey":"{PUBLIC}","packages":{{"roots":["{PUBLIC}"],"source":"runtime","allowHttp":true}}}}"#
+            ));
+            let err = check_feed(&sys, None).unwrap_err();
+            assert!(format!("{err:?}").contains("pass `url`"), "{err:?}");
+            let err = rt
+                .block_on(check(sys.clone(), UpdateCheckOptions::default()))
+                .unwrap_err();
+            assert!(format!("{err:?}").contains("no update source"), "{err:?}");
+            let err = rt
+                .block_on(check(
+                    sys.clone(),
+                    UpdateCheckOptions {
+                        url: Some(feed.into()),
+                        ..Default::default()
+                    },
+                ))
+                .unwrap_err();
+            assert!(format!("{err:?}").contains("updater.source"), "{err:?}");
+            assert!(runtime.urls.lock().unwrap().is_empty());
+            assert_eq!(check_feed(&sys, Some(feed)).unwrap().unwrap().build, 2.0);
+            rt.block_on(download_package(sys.clone(), None)).unwrap();
+            assert_eq!(
+                *runtime.urls.lock().unwrap(),
+                [
+                    feed.to_owned(),
+                    format!("{feed}.sig"),
+                    "http://10.0.0.2:8080/updates/app-2.nshpkg".to_owned(),
+                ]
+            );
+            // Another feed's plain-HTTP origin is refused before any request.
+            runtime.urls.lock().unwrap().clear();
+            assert!(check_feed(&sys, Some("ftp://10.0.0.2/latest.json")).is_err());
+            assert!(runtime.urls.lock().unwrap().is_empty());
+
+            // An app whose nsh.json names the source: its code cannot.
+            let (fixed, sys) = host(format!(
+                r#"{{"id":"dev.noop.app","version":"1.0.0","build":1,"url":"{STABLE}","publicKey":"{PUBLIC}","packages":{{"roots":["{PUBLIC}"]}}}}"#
+            ));
+            let err = check_feed(&sys, Some("https://evil.dev/latest.json")).unwrap_err();
+            assert!(format!("{err:?}").contains("source"), "{err:?}");
+            assert!(fixed.urls.lock().unwrap().is_empty());
+        }
+
+        #[test]
         fn download_package_resumes_and_cleans_up_refused_packages() {
             let dir = TempDir::new("package-resume");
             let payload = b"signed-nshpkg-bytes";
@@ -2296,7 +3200,7 @@ mod native {
                         bytes: 7,
                         err: "network lost",
                     },
-                    ScriptedResponse::ImmediateErr("HTTP 503"),
+                    ScriptedResponse::ImmediateErr("HTTP 404"),
                     ScriptedResponse::Complete,
                 ],
             );
@@ -2311,28 +3215,22 @@ mod native {
                 .unwrap();
 
             let offered = rt
-                .block_on(check_package(sys.clone(), None))
+                .block_on(check_package(sys.clone(), None, None))
                 .unwrap()
                 .unwrap();
             assert_eq!(offered.build, 2.0);
 
-            // Attempt 1 drops after 7 bytes: part stays, older `next.nshpkg` stays.
+            // Attempt 1 drops after 7 bytes, retries on its own and stops
+            // at a `404`: part stays at 7 bytes, older `next.nshpkg` stays.
             let err = rt
                 .block_on(download_package(sys.clone(), None))
                 .unwrap_err();
-            assert!(format!("{err:?}").contains("network lost"), "{err:?}");
+            assert!(format!("{err:?}").contains("HTTP 404"), "{err:?}");
             let part = updates.join(format!("next-{sha256}.nshpkg.part"));
             assert_eq!(std::fs::read(&part).unwrap(), &payload[..7]);
             assert_eq!(std::fs::read(updates.join(NEXT)).unwrap(), b"older-build");
 
-            // Attempt 2 hits HTTP 503: part still stays at 7 bytes.
-            let err = rt
-                .block_on(download_package(sys.clone(), None))
-                .unwrap_err();
-            assert!(format!("{err:?}").contains("HTTP 503"), "{err:?}");
-            assert_eq!(std::fs::read(&part).unwrap(), &payload[..7]);
-
-            // Attempt 3 resumes from byte 7, verifies, and atomically replaces `next.nshpkg`.
+            // Attempt 2 resumes from byte 7, verifies, and atomically replaces `next.nshpkg`.
             rt.block_on(download_package(sys.clone(), None)).unwrap();
             assert_eq!(host.offsets(), [0, 7, 7]);
             assert!(!part.exists());
@@ -2347,7 +3245,7 @@ mod native {
             let bad_host = Arc::new(bad_host);
             let mut sys2 = System::default().with_updater(Some(bad_host.clone()));
             sys2.data_dir = Some(dir2.path().to_path_buf());
-            rt.block_on(check_package(sys2.clone(), None))
+            rt.block_on(check_package(sys2.clone(), None, None))
                 .unwrap()
                 .unwrap();
             let err = rt.block_on(download_package(sys2, None)).unwrap_err();
@@ -2402,8 +3300,7 @@ mod native {
 
     pub(super) async fn check(
         sys: System,
-        _: Option<String>,
-        _: Option<String>,
+        _: UpdateCheckOptions,
     ) -> Result<Option<AppUpdate>, JsError> {
         configured(&sys).await?;
         Ok(None)
@@ -2416,7 +3313,11 @@ mod native {
     pub(super) async fn download(
         _: System,
         _: Option<Box<dyn Fn(UpdateProgress)>>,
+        signal: Option<AbortSignal>,
     ) -> Result<(), JsError> {
+        if signal.is_some_and(|signal| signal.aborted()) {
+            return Err(aborted());
+        }
         Err(unavailable())
     }
 
@@ -2430,6 +3331,7 @@ mod native {
 
     pub(super) async fn check_package(
         sys: System,
+        _: Option<String>,
         _: Option<String>,
     ) -> Result<Option<PackageUpdate>, JsError> {
         configured(&sys).await?;
@@ -2477,17 +3379,23 @@ mod native {
             // A development run or an app without `"updater"`: no update.
             for sys in [with(None), with(Some(Host(None)))] {
                 assert!(
-                    rt.block_on(check(sys.clone(), None, None))
+                    rt.block_on(check(sys.clone(), UpdateCheckOptions::default()))
                         .unwrap()
                         .is_none()
                 );
-                assert!(rt.block_on(check_package(sys, None)).unwrap().is_none());
+                assert!(
+                    rt.block_on(check_package(sys, None, None))
+                        .unwrap()
+                        .is_none()
+                );
             }
             // An app that ships a configuration hears why it cannot update.
             let sys = with(Some(Host(Some("{}"))));
-            let err = rt.block_on(check(sys.clone(), None, None)).unwrap_err();
+            let err = rt
+                .block_on(check(sys.clone(), UpdateCheckOptions::default()))
+                .unwrap_err();
             assert_eq!(err.code(), Some(codes::UNAVAILABLE));
-            let err = rt.block_on(check_package(sys, None)).unwrap_err();
+            let err = rt.block_on(check_package(sys, None, None)).unwrap_err();
             assert_eq!(err.code(), Some(codes::UNAVAILABLE));
         }
     }

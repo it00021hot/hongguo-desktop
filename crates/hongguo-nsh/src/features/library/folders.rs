@@ -266,7 +266,7 @@ fn gallery(
         .min_h_0()
         .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width.0))
         .child(
-            virtual_list(
+            list(
                 move || folders.with(Vec::len),
                 move |at| {
                     let folder =

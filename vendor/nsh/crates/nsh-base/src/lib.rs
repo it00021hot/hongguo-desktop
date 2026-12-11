@@ -92,9 +92,10 @@ pub use crate::emoji_picker::EMOJI_DATA;
 /// zstd-compressed (about 230 kB of 500 kB; license in
 /// `fonts/katex.LICENSE.txt`). The native runtimes embed them; `nsh` publishes
 /// them next to a web runtime, which fetches them for its first formula.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "math", not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub const MATH_FONTS: &[u8] = include_bytes!("../fonts/katex.pack.zst");
+mod menu_bar;
 mod theme;
 mod time_field;
 mod title_bar;
@@ -142,8 +143,8 @@ pub use crate::{
     },
     button::{Button, ButtonElement, ButtonEvent, ButtonProps, button},
     calendar::{
-        Calendar, CalendarElement, CalendarEntry, CalendarEvent, CalendarItemKind, CalendarProps,
-        CalendarValue, Date, Matcher, YearRange, calendar,
+        Calendar, CalendarElement, CalendarEntry, CalendarEvent, CalendarItemKind, CalendarMonth,
+        CalendarProps, CalendarValue, Date, Matcher, YearRange, calendar,
     },
     carousel::{
         Carousel, CarouselContent, CarouselContentElement, CarouselContentProps,
@@ -171,11 +172,11 @@ pub use crate::{
     },
     data_table::{
         DataTable, DataTableAlign, DataTableApi, DataTableCell, DataTableCellClass,
-        DataTableClasses, DataTableColumn, DataTableColumnGroup, DataTableColumnMove,
-        DataTableColumnPress, DataTableContextMenu, DataTableDump, DataTableElement,
-        DataTableEvent, DataTableHeaderCell, DataTablePart, DataTablePress, DataTableProps,
-        DataTableRange, DataTableRows, DataTableSelection, DataTableSort, DataTableSortDirection,
-        DataTableStyles, DataTableTarget, data_table,
+        DataTableCellPosition, DataTableCellRange, DataTableClasses, DataTableColumn,
+        DataTableColumnGroup, DataTableColumnMove, DataTableColumnPress, DataTableContextMenu,
+        DataTableDump, DataTableElement, DataTableEvent, DataTableHeaderCell, DataTablePart,
+        DataTablePress, DataTableProps, DataTableRange, DataTableRows, DataTableSelection,
+        DataTableSort, DataTableSortDirection, DataTableStyles, DataTableTarget, data_table,
     },
     date_picker::{
         DatePicker, DatePickerElement, DatePickerEvent, DatePickerProps, DatePickerValue,
@@ -187,10 +188,11 @@ pub use crate::{
     menu::{
         ContextMenu, ContextMenuElement, ContextMenuEvents, ContextMenuProps, Menu, MenuElement,
         MenuEvent, MenuItem, MenuItemElement, MenuItemEvent, MenuItemProps, MenuList,
-        MenuListElement, MenuListEntry, MenuListProps, MenuProps, MenuSeparator,
+        MenuListElement, MenuListEntry, MenuListProps, MenuPresentation, MenuProps, MenuSeparator,
         MenuSeparatorElement, MenuSeparatorProps, Submenu, SubmenuElement, SubmenuEvent,
         SubmenuProps, context_menu, menu, menu_item, menu_list, menu_separator, submenu,
     },
+    menu_bar::{MenuBar, MenuBarElement, MenuBarProps, menu_bar},
     menu_button::{
         MenuButton, MenuButtonElement, MenuButtonEvent, MenuButtonItem, MenuButtonProps,
         menu_button,
@@ -202,7 +204,7 @@ pub use crate::{
     },
     otp_input::{
         OtpInput, OtpInputApi, OtpInputCompleteEvent, OtpInputElement, OtpInputEvent,
-        OtpInputProps, otp_input,
+        OtpInputProps, OtpInputValidationType, otp_input,
     },
     pagination::{
         Pagination, PaginationElement, PaginationEvent, PaginationItem, PaginationItemKind,
@@ -233,7 +235,10 @@ pub use crate::{
         SelectValue, select,
     },
     sheet::{Sheet, SheetDetent, SheetElement, SheetEvent, SheetProps, sheet},
-    slider::{Slider, SliderElement, SliderEvent, SliderProps, SliderScale, SliderValue, slider},
+    slider::{
+        Slider, SliderElement, SliderEvent, SliderProps, SliderScale, SliderThumbContext,
+        SliderValue, slider,
+    },
     split_view::{
         ColumnVisibility, SplitView, SplitViewElement, SplitViewEvent, SplitViewProps, split_view,
     },
@@ -249,9 +254,11 @@ pub use crate::{
     text_view::{
         CodeHighlighter, MarkdownExtension, MarkdownOptions, MarkdownPlugin, MarkdownPlugins,
         TextSelectionFormat, TextSelectionOptions, TextView, TextViewApi, TextViewClasses,
-        TextViewCodeAction, TextViewCodeActionEvent, TextViewElement, TextViewEvent,
-        TextViewLinkPressEvent, TextViewLinks, TextViewMath, TextViewPart, TextViewParts,
-        TextViewProps, TextViewSelectionEvent, TextViewStyles, TextViewTaskPressEvent, text_view,
+        TextViewCodeAction, TextViewCodeActionEvent, TextViewContextMenuSelectEvent,
+        TextViewElement, TextViewEvent, TextViewImageContext, TextViewImageLink,
+        TextViewLinkPressEvent, TextViewLinks, TextViewMath, TextViewMenuItem, TextViewPart,
+        TextViewParts, TextViewProps, TextViewSelectionEvent, TextViewStyles,
+        TextViewTaskPressEvent, text_view,
     },
     theme::{DEFAULT_THEME, Theme, ThemeError, theme, theme_overrides, tokens_of},
     time_field::{
@@ -285,14 +292,15 @@ pub use crate::{
         DiffViewPart, DiffViewProps, DiffViewStyles, diff_view,
     },
     editor::{
-        Editor, EditorApi, EditorBounds, EditorClasses, EditorCommand, EditorContextMenuEvent,
-        EditorDecoration, EditorDiagnostic, EditorDiagnosticCodeDescription,
-        EditorDiagnosticRelatedInformation, EditorDiagnosticSeverity, EditorDiagnosticTag,
-        EditorElement, EditorEvent, EditorFoldRange, EditorGutterMark, EditorGutterPlacement,
-        EditorHoverEvent, EditorLocation, EditorOverviewRulerLane, EditorOverviewRulerMark,
-        EditorPart, EditorPosition, EditorProps, EditorRange, EditorRect, EditorReplaceAll,
-        EditorScrollBeyond, EditorSearch, EditorSearchResult, EditorSelection, EditorStyles,
-        EditorTextPressEvent, EditorToken, editor,
+        Editor, EditorApi, EditorBlock, EditorBlockPlacement, EditorBounds, EditorClasses,
+        EditorCommand, EditorContextMenuEvent, EditorDecoration, EditorDiagnostic,
+        EditorDiagnosticCodeDescription, EditorDiagnosticRelatedInformation,
+        EditorDiagnosticSeverity, EditorDiagnosticTag, EditorElement, EditorEvent, EditorFoldRange,
+        EditorGutterMark, EditorGutterPlacement, EditorHoverEvent, EditorLocation,
+        EditorOverviewRulerLane, EditorOverviewRulerMark, EditorPart, EditorPosition, EditorProps,
+        EditorRange, EditorRect, EditorReplaceAll, EditorScrollBeyond, EditorSearch,
+        EditorSearchResult, EditorSelection, EditorStyles, EditorTextPressEvent, EditorToken,
+        editor,
     },
 };
 
@@ -432,6 +440,7 @@ pub mod parts {
         registry
             .register::<ContextMenu>()
             .register::<Menu>()
+            .register::<crate::MenuBar>()
             .register::<MenuButton>()
             .register::<MenuItem>()
             .register::<MenuSeparator>()
@@ -598,6 +607,21 @@ pub fn specs() -> Vec<Arc<ComponentSpec>> {
 
 #[cfg(test)]
 mod tests {
+    /// A `ToggleGroup` may leave its axis out, keeping both pairs of arrow
+    /// keys and no orientation: the generated declaration says so.
+    #[test]
+    fn a_toggle_group_declares_an_optional_axis() {
+        let declarations = nsh_core::element::declarations(&super::registry(), &[]);
+        let props = declarations
+            .split_once("export interface ToggleGroupProps")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(props.contains("axis?: Axis | null;"), "{props}");
+    }
+
     #[test]
     fn press_controls_declare_optional_accessibility_hints() {
         let declarations = nsh_core::element::declarations(&super::registry(), &[]);
@@ -668,6 +692,7 @@ mod tests {
                 "HoverCard",
                 "Link",
                 "Menu",
+                "MenuBar",
                 "MenuButton",
                 "MenuItem",
                 "MenuSeparator",
@@ -814,6 +839,7 @@ mod tests {
 pub const COMPONENT_PARTS: &[(&str, &str)] = &[
     ("ContextMenu", "menu"),
     ("Menu", "menu"),
+    ("MenuBar", "menu"),
     ("MenuButton", "menu"),
     ("MenuItem", "menu"),
     ("MenuSeparator", "menu"),

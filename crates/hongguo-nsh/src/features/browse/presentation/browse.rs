@@ -176,7 +176,7 @@ fn BrowseGridSurface(
         .w_full()
         .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
         .child(
-            virtual_list(
+            list(
                 move || items.with(Vec::len),
                 move |at| {
                     let item = computed(move || {

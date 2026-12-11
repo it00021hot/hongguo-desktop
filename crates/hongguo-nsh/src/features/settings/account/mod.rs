@@ -115,7 +115,7 @@ fn clock(state: State, prompt: AccountPrompt) {
     });
 }
 
-pub(super) fn fallback(session: SessionHandle, nav: Navigation) -> Screen {
+pub(super) fn fallback(session: SessionHandle, nav: Navigation) -> NavPage {
     let dialogs = dialogs(session);
     AccountPrompt::provide().request();
     crate::shell::page(nav, move || crate::i18n::tr("settings.account"))

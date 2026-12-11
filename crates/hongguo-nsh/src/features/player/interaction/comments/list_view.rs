@@ -11,7 +11,7 @@ pub(super) fn thread_list(
 ) -> View {
     let entries = super::threads::entries(feed, threads);
     let row = stored(Box::new(row) as Box<dyn Fn(ReadSignal<super::threads::Entry>) -> AnyElement>);
-    let list = virtual_list(
+    let list = list(
         move || entries.with(Vec::len),
         move |at| {
             let entry = computed(move || entries.with(|rows| rows.get(at.index()).cloned()));

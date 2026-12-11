@@ -1066,6 +1066,18 @@ impl JsHost for CallHost<'_> {
         to_raw(crate::dom::node_value(self.cx, id))
     }
 
+    fn animated_value(&self, v: JsRaw) -> Option<nsh_core::animation::NodeId> {
+        crate::animated::value_id(self.cx, from_raw(v))
+    }
+
+    fn wrap_animated_value(
+        &self,
+        id: nsh_core::animation::NodeId,
+        keep: Rc<dyn std::any::Any>,
+    ) -> Result<JsRaw, PropError> {
+        Ok(to_raw(crate::animated::wrap_value(self.cx, id, keep)))
+    }
+
     fn instance(&self, v: JsRaw) -> Option<Rc<dyn ClassInstance>> {
         instance_of(self.cx, from_raw(v))
     }
@@ -1175,6 +1187,27 @@ impl JsHost for CallHost<'_> {
         }))
     }
 
+    fn new_signal(&self, value: JsRaw) -> Result<(JsRaw, JsRaw), PropError> {
+        let (read, handle) = crate::reactive::rust_signal(self.cx, from_raw(value));
+        let write = js::closure(self.cx, Vec::new(), move |cx, _, args| {
+            // What an effect of the write threw is the app's, reported as
+            // uncaught: Rust's post only hears whether JS has the signal.
+            let live = crate::reactive::write_live(cx, handle, args.get(0)).unwrap_or_else(|()| {
+                js::report_exception(cx);
+                true
+            });
+            Ok(V::bool(live))
+        });
+        match self.checked(write) {
+            Ok(write) => Ok((to_raw(read), write)),
+            Err(e) => {
+                // SAFETY: an owned value.
+                unsafe { qjs::JS_FreeValue(self.cx, read) };
+                Err(e)
+            }
+        }
+    }
+
     fn wrap(&self, instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
         let existing = classes(self.cx)
             .wrappers
@@ -1206,6 +1239,7 @@ impl JsHost for CallHost<'_> {
             shared.system_quotas.clone(),
         )
         .with_locals(shared.system_locals.clone())
+        .with_asset_base(shared.system_asset_base.borrow().clone())
         .with_exit(shared.system_exit_handler.borrow().clone())
         .with_websocket(shared.system_websocket.borrow().clone())
         .with_refuse_connections(shared.system_refuse_connections.borrow().clone())

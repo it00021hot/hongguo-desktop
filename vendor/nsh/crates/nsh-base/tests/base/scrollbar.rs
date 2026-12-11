@@ -19,7 +19,7 @@ use nsh_core::{
     MountItem, NodeId, PointerEvents, Size, Transform,
     animation::{AnimationOp, AnimationProp, Driver},
     geometry::point,
-    platform::Os,
+    platform::{Idiom, Os},
     prelude::*,
 };
 use nsh_engine::EngineConfig;
@@ -31,6 +31,9 @@ struct HarnessProps {
     motion: ScrollbarMotion,
     /// How tall the content is (the viewport is 200).
     content: f32,
+    /// Once scrolled past this offset, the content grows to 2000, as a
+    /// list measuring rows taller than it guessed.
+    grow_past: Option<f32>,
 }
 
 /// A scroll view 300 by 200 of `content` points with its own indicator
@@ -56,7 +59,14 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                         .test_id("content")
                         .size_full()
                         .scrollbar(false)
-                        .on_scroll(move |e: &ScrollEvent| offset.set(e.offset.y.0))
+                        .on_scroll(move |e: &ScrollEvent| {
+                            offset.set(e.offset.y.0);
+                            if props.grow_past.is_some_and(|past| e.offset.y.0 > past)
+                                && height.get_untracked() < 2000.0
+                            {
+                                height.set(2000.0);
+                            }
+                        })
                         .child(
                             view().w_full().h(move || px(height.get())).child(
                                 view()
@@ -157,6 +167,43 @@ fn start(mode: ScrollbarMode, content: f32) -> (Headless, Seen) {
 
 /// [`start`] with `motion`.
 fn start_with(mode: ScrollbarMode, motion: ScrollbarMotion, content: f32) -> (Headless, Seen) {
+    start_env(mode, motion, content, Os::MacOs, Idiom::Desktop)
+}
+
+/// [`start`] with content that grows to 2000 once scrolled past `past`.
+fn start_growing(past: f32) -> (Headless, Seen) {
+    let mut motion = ScrollbarMotion::default();
+    motion.idle = 500.0;
+    start_full(
+        ScrollbarMode::Always,
+        motion,
+        1000.0,
+        Some(past),
+        Os::MacOs,
+        Idiom::Desktop,
+    )
+}
+
+/// [`start_with`] on `os` and `idiom`.
+fn start_env(
+    mode: ScrollbarMode,
+    motion: ScrollbarMotion,
+    content: f32,
+    os: Os,
+    idiom: Idiom,
+) -> (Headless, Seen) {
+    start_full(mode, motion, content, None, os, idiom)
+}
+
+/// [`start_env`] with content that grows past an offset.
+fn start_full(
+    mode: ScrollbarMode,
+    motion: ScrollbarMotion,
+    content: f32,
+    grow_past: Option<f32>,
+    os: Os,
+    idiom: Idiom,
+) -> (Headless, Seen) {
     // A manual clock: the bar hides only when the test moves it.
     let mut config = EngineConfig {
         viewport: Size::new(px(400.0), px(844.0)),
@@ -166,10 +213,12 @@ fn start_with(mode: ScrollbarMode, motion: ScrollbarMotion, content: f32) -> (He
                 mode,
                 motion,
                 content,
+                grow_past,
             }
         }))
     };
-    config.environment.os = Os::MacOs;
+    config.environment.os = os;
+    config.environment.idiom = idiom;
     let mut app = Headless::start(config).expect("the engine starts");
     let seen = Seen::default();
     let record = seen.clone();
@@ -261,6 +310,22 @@ fn a_press_on_the_track_centers_the_thumb_there_and_a_drag_goes_on() {
 }
 
 #[test]
+fn on_a_phone_a_tap_on_the_track_passes_through_and_does_not_scroll() {
+    // iOS's and Android's indicators take no taps: a tap by the edge,
+    // where nothing shows, reaches the content and leaves it where it is.
+    let mut motion = ScrollbarMotion::default();
+    motion.idle = 500.0;
+    let (mut app, seen) = start_env(ScrollbarMode::Always, motion, 1000.0, Os::Ios, Idiom::Phone);
+    assert!(seen.shown());
+    // The track itself takes no touches (only the thumb in it does), so
+    // a tap by the edge reaches the content.
+    assert_eq!(seen.pointer(), Some(PointerEvents::BoxNone));
+    app.press("id:edge").unwrap();
+    app.wait_for("text:Presses 1").unwrap();
+    app.wait_for("text:Offset 0").unwrap();
+}
+
+#[test]
 fn a_drag_moves_the_thumb_in_the_batch_that_scrolls() {
     let (mut app, seen) = start(ScrollbarMode::Always, 1000.0);
     app.drag(
@@ -298,6 +363,38 @@ fn the_thumb_follows_the_target_scrolled_elsewhere() {
     )
     .unwrap();
     app.wait_for("text:Offset 480").unwrap();
+}
+
+#[test]
+fn the_thumb_stays_under_the_pointer_when_the_content_grows_mid_drag() {
+    // A list measures the rows the drag scrolls to taller than it guessed:
+    // its content grows from 1000 to 2000 once past 300. The press on the
+    // middle of the track puts the thumb's start at 80 (offset 400), the
+    // content grows (the thumb is 24 long now, its minimum, and travels
+    // 176), and 40 points down put its start at 120: 120 / 176 of 1800,
+    // 1227. Keeping the offset the press started at and scaling the 40
+    // points by the new ratio would have gone to 809 and left the thumb at
+    // 79, 40 points above the pointer.
+    let (mut app, _) = start_growing(300.0);
+    app.drag(
+        "label:Bar",
+        point(px(0.0), px(40.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("text:Offset 1227").unwrap();
+}
+
+#[test]
+fn a_press_holds_the_thumb_where_it_landed_when_the_content_grows() {
+    // Without moving: the press puts the thumb's start at 80 (offset 400),
+    // the content grows to 2000, and the thumb stays at 80 of its 176 of
+    // travel: 818, not 400 (which would put it at 39, off the pointer).
+    let (mut app, _) = start_growing(300.0);
+    app.drag_and_hold("label:Bar", point(px(0.0), px(0.0)), DragOptions::default())
+        .unwrap();
+    app.wait_for("text:Offset 818").unwrap();
+    app.drop_held().unwrap();
 }
 
 /// A hidden bar takes no touches anywhere in it: the bar is `none`, not
@@ -440,7 +537,7 @@ fn BuiltIn(props: BuiltInProps) -> impl IntoElement {
     let offset = signal(0.0_f32);
     let on_scroll = move |e: &ScrollEvent| offset.set(e.offset.y.0);
     let view_of = if props.list {
-        virtual_list(20, |_| view().h(px(50.0)))
+        list(20, |_| view().h(px(50.0)))
             .test_id("content")
             .w(px(300.0))
             .h(px(200.0))
