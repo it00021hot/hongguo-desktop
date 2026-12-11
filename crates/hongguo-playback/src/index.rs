@@ -33,6 +33,7 @@ pub struct IndexedTrack {
     durations: HashMap<i64, u32>,
     seek_points: Vec<(i64, usize)>,
     coverage: coverage::Coverage,
+    presentation_end_secs: Option<f64>,
 }
 
 pub struct IndexedSource {
@@ -141,6 +142,7 @@ impl IndexedTrack {
             .track(info.track_id)
             .cloned()
             .ok_or_else(|| AppError::Media("track has no movie timeline".into()))?;
+        let presentation_end_secs = coverage.movie_end(&timeline);
         let rotation_degrees = track_rotation(moov, info.track_id)?;
         Ok(Self {
             info,
@@ -153,6 +155,7 @@ impl IndexedTrack {
             durations,
             seek_points,
             coverage,
+            presentation_end_secs,
         })
     }
 
@@ -182,6 +185,17 @@ impl IndexedTrack {
                 self.coverage
                     .contains(time.media_secs * f64::from(self.info.media_timescale))
             })
+    }
+
+    pub(crate) fn frame_position(&self, movie_secs: f64) -> f64 {
+        // Windows holds the last picture without shortening the playback clock.
+        if cfg!(target_os = "windows")
+            && let Some(end) = self.presentation_end_secs
+            && movie_secs >= end
+        {
+            return end.next_down();
+        }
+        movie_secs
     }
 }
 

@@ -31,11 +31,13 @@ impl Shared {
             state.position
         };
         state.position = position.min(index.duration_secs);
-        let expected = index.video.expects_frame_at(state.position);
+        let video_position = index.video.frame_position(state.position);
+        let expected =
+            video_position < state.position || index.video.expects_frame_at(video_position);
         state.video_gap = !expected;
         let missing = expected
             && state.current.as_ref().is_none_or(|frame| {
-                frame.pts_secs + frame.duration_secs + DUE_AHEAD_SECS < state.position
+                frame.pts_secs + frame.duration_secs + DUE_AHEAD_SECS < video_position
             })
             && state.queue.is_empty();
         if missing && state.video_done {

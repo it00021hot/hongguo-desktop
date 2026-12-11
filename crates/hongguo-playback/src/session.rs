@@ -243,6 +243,11 @@ impl PlaybackSession {
             self.shared.changed.notify_all();
             return Ok(None);
         }
+        let video_position = state
+            .index
+            .as_ref()
+            .map_or(position, |index| index.video.frame_position(position));
+        let at_video_end = video_position < position;
         if state.holding {
             if state.current.is_none() {
                 state.current = state.pop();
@@ -252,14 +257,16 @@ impl PlaybackSession {
             while state
                 .queue
                 .front()
-                .is_some_and(|frame| frame.pts_secs <= position + DUE_AHEAD_SECS)
+                .is_some_and(|frame| frame.pts_secs <= video_position + DUE_AHEAD_SECS)
             {
                 state.current = state.pop();
-                if state.current.as_ref().is_some_and(|frame| {
-                    let deadline =
-                        (PRESENTATION_LAG_SECS * state.control.rate).max(frame.duration_secs);
-                    frame.pts_secs + deadline >= position
-                }) {
+                if !at_video_end
+                    && state.current.as_ref().is_some_and(|frame| {
+                        let deadline =
+                            (PRESENTATION_LAG_SECS * state.control.rate).max(frame.duration_secs);
+                        frame.pts_secs + deadline >= video_position
+                    })
+                {
                     break;
                 }
             }

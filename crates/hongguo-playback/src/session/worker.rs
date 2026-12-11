@@ -67,7 +67,7 @@ pub(super) fn run(shared: &Shared) -> AppResult<()> {
             }
             Job {
                 epoch: state.epoch,
-                target: state.target,
+                target: index.video.frame_position(state.target),
                 cancel: state.cancel.clone(),
                 index: index.clone(),
                 device: if state.hardware_disabled {
@@ -285,7 +285,8 @@ fn publish(
         // the audio clock. Do not refill the queue with expired frames: that
         // looks like successful rebuffering but its next draw drains it again.
         // Keep seek/startup preroll until the first frame is actually presented.
-        if state.presented && expired(pts, duration, state.position, state.control.rate) {
+        let video_position = track.frame_position(state.position);
+        if state.presented && expired(pts, duration, video_position, state.control.rate) {
             state.skipped_late += 1;
             return Ok(true);
         }
