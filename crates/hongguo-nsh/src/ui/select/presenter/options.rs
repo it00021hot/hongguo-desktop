@@ -66,16 +66,6 @@ pub(crate) fn body(
     for key in ["tab", "shift+tab"] {
         on_key(key, move |_| close());
     }
-    if is_desktop() {
-        on_key_with(
-            "escape",
-            KeyOptions {
-                for_focus: true,
-                ..Default::default()
-            },
-            move |_| close(),
-        );
-    }
     let initialized = stored(false);
     let initial_focus = focus.clone();
     let count = items.len();
