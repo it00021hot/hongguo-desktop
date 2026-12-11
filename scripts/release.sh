@@ -187,7 +187,7 @@ prepare_release_tools() {
 prepare_inno() {
     local release_root=$1 tools wine_archive compiler
     tools="$release_root/tools"
-    wine_archive="wine-stable-$wine_release-osx64.tar.xz"
+    wine_archive="wine-stable-$wine_release-macos-x64.tar.xz"
     mkdir -p "$tools"
     export WINEPREFIX="$tools/inno-$inno_version"
     export WINEDEBUG=-all WINEDLLOVERRIDES='winemenubuilder.exe=d;mscoree,mshtml='
