@@ -9,6 +9,25 @@
 - 只写用户可感知的变化：新功能、行为改进、修掉的问题。重构、依赖升级、纯文档不进这里
   （对用户有可感影响才提一句）。
 
+## [0.10.0] - 2026-12-11
+
+> **更新提醒**　这次将界面框架从 NSH 0.7.2 大幅升级到 0.9.0，可能会遇到尚未发现的问题。如果你更看重稳定性，建议暂时留在 0.9.7，等后续修复版本再更新。
+
+### ⚡ 优化
+
+- 统一浅色和深色主题下删除按钮的颜色与交互反馈。下拉框打开时有明确提示，按 Esc 可关闭并将焦点还给触发按钮。
+
+### 🐛 修复
+
+- 修复「上一集」不可用时在播放器控制条上显示白色方块的问题。
+- 修复 Windows 上部分视频在片尾音轨比视频轨更长时短暂黑屏的问题。视频轨播放完毕后会保留最后一帧，直到播放结束。
+
+从 0.7.0 或更早版本升级需手动下载安装。需要迁移旧版数据时，请先备份并参照 [README 迁移说明](https://github.com/it00021hot/hongguo-desktop#旧版数据)。
+
+**English update notice**　This release substantially upgrades the UI framework from NSH 0.7.2 to 0.9.0 and may introduce unexpected bugs. If stability is your priority, we recommend staying on 0.9.7 for now and updating after a follow-up release.
+
+Delete controls now have consistent feedback in light and dark themes. Dropdowns visibly indicate when they are open, and Escape closes them and restores focus. Fixed the white background on the disabled Previous Episode button. On Windows, playback holds the last frame when the audio track outlasts the video track. Users upgrading from 0.7.0 or earlier must install manually. Back up your data before following the migration guide above.
+
 ## [0.9.7] - 2026-12-03
 
 ### ⚡ 优化
