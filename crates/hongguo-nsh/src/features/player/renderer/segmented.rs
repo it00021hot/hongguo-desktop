@@ -4,7 +4,7 @@ use hongguo_common::{AppError, AppResult};
 use hongguo_service::play_service::online::SegmentedEpisode;
 use nsh_core::prelude::*;
 
-use super::{Callbacks, State, mount_native};
+use super::{Callbacks, Control, State, mount_native};
 use crate::{bootstrap::Session, bridge, media::MediaLease};
 
 const PREFETCH_AHEAD_SECONDS: f64 = 6.0;
@@ -90,6 +90,11 @@ async fn load(
         .media
         .segment(window.bytes)
         .map_err(AppError::Media)?;
+    if cfg!(target_os = "windows") {
+        lease
+            .prepare_codec_extension((target - window.origin).max(0.0))
+            .map_err(AppError::Media)?;
+    }
     log::info!(
         "[Segment playback] target={target:.3}s origin={:.3}s next={:?}",
         window.origin,
@@ -115,7 +120,7 @@ struct Windows {
     active_position: Stored<Option<f64>>,
     warm_position: Stored<Option<f64>>,
     startup_lead: Stored<f64>,
-    active_reference: Stored<Option<(String, ElementRef)>>,
+    active_control: Stored<Option<(String, Control)>>,
     generation: Stored<u64>,
     fetching: Stored<Option<f64>>,
     job: Stored<Option<nsh_core::element::Spawned<()>>>,
@@ -134,7 +139,7 @@ impl Windows {
             active_position: stored(None),
             warm_position: stored(None),
             startup_lead: stored(INITIAL_STARTUP_LEAD_SECONDS),
-            active_reference: stored(None),
+            active_control: stored(None),
             generation: stored(0),
             fetching: stored(None),
             job: stored(None),
@@ -151,12 +156,12 @@ impl Windows {
                 self.cancel();
                 self.prepared.set(None);
             }
-            if let Some((_, reference)) = self
-                .active_reference
+            if let Some((_, control)) = self
+                .active_control
                 .get()
                 .filter(|(url, _)| url == current.lease.url())
             {
-                reference.seek(target - current.origin);
+                control.seek(target - current.origin);
             } else {
                 self.request(target, true);
             }
@@ -351,24 +356,44 @@ pub(super) fn mount(state: State, callbacks: Callbacks, episode: Segmented) -> V
             let start = window.start;
             let next_at = window.next_at;
             let playable_end = window.playable_end;
-            let reference = element_ref();
-            state.control.reference = reference;
+            let parent = state.control;
+            let control = Control::new();
+            state.control = control;
             let ready = signal(false);
             let prefetched = stored(None::<u64>);
             let last_position = stored(None::<f64>);
+            let target = window.target;
             let key = stored(window.lease.url().to_owned());
             let is_current = move || windows.current.get_untracked().lease.url() == key.get();
             let active = computed(move || windows.current.get().lease.url() == key.get());
             effect(move || {
                 if active.get() {
-                    windows
-                        .active_reference
-                        .replace(Some((key.get(), reference)));
+                    windows.active_control.replace(Some((key.get(), control)));
+                    parent.pixel.set(control.uses_frames());
+                } else if control.uses_frames() {
+                    // A hidden Windows frame surface cannot emit Load until promoted.
+                    windows.ready(&key.get());
                 }
             });
             state.url = key.get();
             state.segmented = None;
-            state.codec_extension = None;
+            state.frame_source = window.lease.frame_source();
+            let lease = window.lease;
+            state.codec_extension = if lease.supports_codec_extension {
+                Some(Rc::new(move || {
+                    // Hidden native warmup can run before the actual switch point.
+                    let position = if is_current() {
+                        last_position.get().unwrap_or(target)
+                    } else {
+                        target
+                    };
+                    lease.enable_codec_extension((position - origin).max(0.0))
+                }))
+            } else {
+                None
+            };
+            let player_active = state.active;
+            state.active = computed(move || player_active.get() && active.get());
             let pause = state.paused;
             let progress_interval = state.interval;
             let rate = state.rate;
@@ -390,15 +415,15 @@ pub(super) fn mount(state: State, callbacks: Callbacks, episode: Segmented) -> V
                 .absolute()
                 .inset_0()
                 .opacity(move || if active.get() { 1.0_f32 } else { 0.0_f32 })
-                .child(mount_native(
+                .child(mount_window(
                     state,
-                    stored(Rc::new(Callbacks {
+                    Callbacks {
                         load: Box::new(move |info| {
                             if !owner.is_live() {
                                 return;
                             }
-                            if start - origin > SWITCH_EPSILON_SECONDS {
-                                reference.seek((start - origin).max(0.0));
+                            if !control.pixel.get_untracked() && start - origin > SWITCH_EPSILON_SECONDS {
+                                control.seek((start - origin).max(0.0));
                             }
                             ready.set(true);
                             if is_current() && !outer_loaded.replace(true) {
@@ -435,6 +460,14 @@ pub(super) fn mount(state: State, callbacks: Callbacks, episode: Segmented) -> V
                             }
                             if let Some(next) = next_at {
                                 let left = next - position;
+                                if left <= 0.0 && !pause.get_untracked()
+                                    && let Some(prepared) = windows.prepared.get_untracked()
+                                    && prepared.target == next
+                                    && prepared.lease.frame_source().is_some()
+                                {
+                                    windows.show(prepared);
+                                    return;
+                                }
                                 if !cfg!(target_os = "windows") && left <= SWITCH_EPSILON_SECONDS && !pause.get_untracked() {
                                     windows.request(next, true);
                                     return;
@@ -516,10 +549,16 @@ pub(super) fn mount(state: State, callbacks: Callbacks, episode: Segmented) -> V
                                 (windows.callbacks.get().end)();
                             }
                         }),
-                    })),
-                    signal(None),
-                    None,
+                    },
                 ))
         },
     ))
+}
+
+fn mount_window(state: State, callbacks: Callbacks) -> View {
+    if cfg!(target_os = "windows") {
+        super::mount_source(state, callbacks)
+    } else {
+        mount_native(state, stored(Rc::new(callbacks)), signal(None), None)
+    }
 }

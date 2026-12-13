@@ -85,11 +85,11 @@ impl MediaServer {
     }
 
     pub(crate) fn segment(&self, bytes: Arc<[u8]>) -> Result<MediaLease, String> {
-        let mut lease = self.publish(
-            uuid::Uuid::new_v4().to_string(),
-            Source::memory(bytes.clone()),
-            None,
-        )?;
+        let source = Source::memory(bytes.clone());
+        // Windows receives an indexed MP4 window. Other hosts play fragmented MP4.
+        #[cfg(target_os = "windows")]
+        let source = source.prepare()?.0;
+        let mut lease = self.publish(uuid::Uuid::new_v4().to_string(), source, None)?;
         lease.segment_data = Some(hongguo_nsh_video_api::segment_queue::register(
             lease.url(),
             &bytes,
@@ -121,6 +121,9 @@ impl MediaServer {
         frames: Option<hongguo_nsh_video_api::frames::FrameRegistration>,
     ) -> Result<MediaLease, String> {
         let video_short_edge = source.video_short_edge;
+        let supports_codec_extension = source.codec.as_deref().is_some_and(|codec| {
+            hongguo_media_types::codec::is_bytevc2(codec) || matches!(codec, "hvc1" | "hev1")
+        });
         self.routes
             .sources
             .lock()
@@ -131,6 +134,7 @@ impl MediaServer {
             url,
             id,
             video_short_edge,
+            supports_codec_extension,
             sources: self.routes.sources.clone(),
             frames: Mutex::new(frames),
             segment_data: None,
@@ -154,6 +158,7 @@ pub(crate) struct MediaLease {
     id: String,
     url: String,
     pub(crate) video_short_edge: Option<u32>,
+    pub(crate) supports_codec_extension: bool,
     sources: Arc<Mutex<HashMap<String, Source>>>,
     frames: Mutex<Option<hongguo_nsh_video_api::frames::FrameRegistration>>,
     segment_data: Option<hongguo_nsh_video_api::segment_queue::Registration>,
@@ -228,9 +233,7 @@ impl MediaLease {
             .get(&self.id)
             .cloned()
             .ok_or("media source is no longer registered")?;
-        if !source.codec.as_deref().is_some_and(|codec| {
-            hongguo_media_types::codec::is_bytevc2(codec) || matches!(codec, "hvc1" | "hev1")
-        }) {
+        if !self.supports_codec_extension {
             return Err("no codec extension for this native video format".into());
         }
         let session = Arc::new(

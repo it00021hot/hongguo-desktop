@@ -15,7 +15,7 @@ pub(super) struct VideoSource {
     native_path: Option<String>,
     expected_duration: Option<f64>,
     /// Keeps the loopback source registered until this layer leaves `shown`/`incoming`.
-    _lease: Arc<MediaLease>,
+    lease: Arc<MediaLease>,
 }
 
 impl PartialEq for VideoSource {
@@ -49,7 +49,7 @@ impl VideoSource {
                 prepare::Item::Episode(_) => None,
             },
             expected_duration: source.expected_duration,
-            _lease: Arc::clone(&source.lease),
+            lease: Arc::clone(&source.lease),
         }
     }
 }
@@ -203,19 +203,7 @@ pub(super) fn mount<E: IntoElement>(
             chrome.end_handoff();
         }
     });
-    effect(move || {
-        let Some(next) = incoming.get() else {
-            return;
-        };
-        let resource_url = source.with(|source| source.map(|source| source.lease.url().to_owned()));
-        if !transport::can_finish_handoff(
-            &next.url,
-            resource_url.as_deref(),
-            incoming_ready.get(),
-            incoming_opaque.get(),
-        ) {
-            return;
-        }
+    let finish_handoff = move |next: VideoSource| {
         let url = next.url.clone();
         shown.set(Some(next));
         incoming.set(None);
@@ -227,6 +215,20 @@ pub(super) fn mount<E: IntoElement>(
             staged.set(None);
         }
         chrome.end_handoff();
+    };
+    effect(move || {
+        let Some(next) = incoming.get() else {
+            return;
+        };
+        let resource_url = source.with(|source| source.map(|source| source.lease.url().to_owned()));
+        if transport::can_finish_handoff(
+            &next.url,
+            resource_url.as_deref(),
+            incoming_ready.get(),
+            incoming_opaque.get(),
+        ) {
+            finish_handoff(next);
+        }
     });
     effect(move || {
         let rate = rate.get();
@@ -371,6 +373,18 @@ pub(super) fn mount<E: IntoElement>(
                         }),
                     )
                 };
+                if cfg!(target_os = "windows") && skip_entrance {
+                    // A late native failure can turn an invisible preloaded video into
+                    // a custom surface. It needs a visible draw to produce its first frame.
+                    effect(move || {
+                        if control.uses_frames() && current_source() {
+                            layer_motion.value(MotionChannel::Opacity).set(1.0);
+                            if let Some(next) = incoming.get_untracked().filter(|next| next.url == source_url.get()) {
+                                batch(|| finish_handoff(next));
+                            }
+                        }
+                    });
+                }
                 let finished_series = stored(mounted.history.as_ref().map_or_else(String::new, |history| history.series_id.clone()));
                 let finished_episode = mounted.history.as_ref().map(|history| history.vid_index);
                 let recorder = mounted.history.take().map(|history| progress::observe(session, history, routed));
@@ -428,6 +442,7 @@ pub(super) fn mount<E: IntoElement>(
                         }
                     }
                 });
+                let lease = mounted.lease;
                 let surface = view().absolute().inset_0().child(super::renderer::mount(
                     super::renderer::State {
                         url: mounted.url,
@@ -435,18 +450,18 @@ pub(super) fn mount<E: IntoElement>(
                         native_path: mounted.native_path,
                         local_started: mounted.local_started,
                         frame_source: mounted.frame_source,
-                        codec_extension: Some(std::rc::Rc::new(move || {
-                            source.with(|source| {
-                                source
-                                    .ok_or_else(|| "media source is no longer current".to_string())?
-                                    .lease
-                                    .enable_codec_extension(
-                                        pending_seek
-                                            .get_untracked()
-                                            .unwrap_or(native_position.get_untracked().0),
-                                    )
-                            })
-                        })),
+                        codec_extension: if lease.supports_codec_extension {
+                            Some(std::rc::Rc::new(move || {
+                                let at = if is_incoming.get_untracked() {
+                                    incoming_seek.get().unwrap_or(mounted.resume_at)
+                                } else {
+                                    pending_seek.get_untracked().unwrap_or(native_position.get_untracked().0)
+                                };
+                                lease.enable_codec_extension(at)
+                            }))
+                        } else {
+                            None
+                        },
                         control,
                         rate: computed(move || rate.get()),
                         interval: computed(move || {
@@ -506,7 +521,7 @@ pub(super) fn mount<E: IntoElement>(
                             })
                         },
                         active: computed(move || {
-                            play_allowed.get() && (current_source() || is_incoming.get())
+                            play_allowed.get() && (current_source() || (!cfg!(target_os = "windows") && is_incoming.get()))
                         }),
                         resize_mode,
                     },

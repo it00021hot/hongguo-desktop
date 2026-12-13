@@ -15,6 +15,10 @@ pub(super) struct Control {
 }
 
 impl Control {
+    pub(super) fn uses_frames(self) -> bool {
+        self.pixel.get()
+    }
+
     pub fn new() -> Self {
         Self {
             reference: element_ref(),
@@ -87,6 +91,10 @@ pub(super) fn mount(state: State, callbacks: Callbacks) -> View {
     if let Some(episode) = state.segmented.clone() {
         return segmented::mount(state, callbacks, episode);
     }
+    mount_source(state, callbacks)
+}
+
+fn mount_source(state: State, callbacks: Callbacks) -> View {
     let frame_url = signal(state.frame_source.clone());
     let direct = signal(state.native_path.is_some());
     let state = stored(state);
@@ -98,20 +106,23 @@ pub(super) fn mount(state: State, callbacks: Callbacks) -> View {
             {
                 return;
             }
-            if let Some(extension) = &state.get().codec_extension {
-                match extension() {
-                    Ok(url) => frame_url.set(Some(url)),
-                    Err(detail) => {
-                        log::warn!(
-                            "[NSH enhancement] native Video cannot process this source: {detail}"
-                        );
-                        enhancement
-                            .phase
-                            .set(hongguo_nsh_video_api::EnhancementPhase::Error);
-                        enhancement
-                            .message
-                            .set(crate::i18n::tr("player.enhanceErrGeneric"));
-                    }
+            let result = state
+                .get()
+                .codec_extension
+                .ok_or_else(|| "no codec extension for this native video format".to_string())
+                .and_then(|enable| enable());
+            match result {
+                Ok(url) => frame_url.set(Some(url)),
+                Err(detail) => {
+                    log::warn!(
+                        "[NSH enhancement] native Video cannot process this source: {detail}"
+                    );
+                    enhancement
+                        .phase
+                        .set(hongguo_nsh_video_api::EnhancementPhase::Error);
+                    enhancement
+                        .message
+                        .set(crate::i18n::tr("player.enhanceErrGeneric"));
                 }
             }
         });
@@ -157,6 +168,37 @@ fn mount_native(
     let owner = Owner::current();
     let opened = stored(false);
     let local_started = state.local_started;
+    let extension = state.codec_extension;
+    let can_recover_video = cfg!(target_os = "windows") && extension.is_some();
+    let is_current = move || {
+        owner.is_live()
+            && frame_url.get_untracked().is_none()
+            && direct.is_none_or(|file| file.get_untracked())
+    };
+    let fallback = move |error: &str| {
+        if !is_current() {
+            return;
+        }
+        if let Some(direct) = direct.filter(|_| !opened.get()) {
+            log::debug!("[Local video] native file open failed; retrying via range source");
+            direct.set(false);
+            return;
+        }
+        if let Some(extension) = &extension
+            && !is_network_error(error)
+        {
+            match extension() {
+                Ok(url) => {
+                    log::info!("[Player] native video unavailable, switching to codec extension");
+                    frame_url.set(Some(url));
+                }
+                Err(detail) => (callbacks.get().error)(&detail),
+            }
+        } else {
+            (callbacks.get().error)(error);
+        }
+    };
+    let missing_picture = fallback.clone();
     view().flex_1().child(
         video(media)
             .flex_1()
@@ -194,46 +236,30 @@ fn mount_native(
                 }
             })
             .on_load(move |info: &VideoInfo| {
-                if !owner.is_live() {
+                if !is_current() {
+                    return;
+                }
+                // MediaEngine can load the audio track without exposing a picture.
+                if can_recover_video && (info.size.width.0 <= 0 || info.size.height.0 <= 0) {
+                    missing_picture("native video has no picture dimensions");
                     return;
                 }
                 opened.replace(true);
                 (callbacks.get().load)(info);
             })
             .on_progress(move |info: &VideoProgress| {
-                if owner.is_live() {
+                if is_current() {
                     (callbacks.get().progress)(info);
                 }
             })
             .on_buffer(move |buffering: &bool| {
-                if owner.is_live() {
+                if is_current() {
                     (callbacks.get().buffer)(buffering);
                 }
             })
-            .on_error(move |error: &str| {
-                if !owner.is_live() || frame_url.get_untracked().is_some() {
-                    return;
-                }
-                if let Some(direct) = direct.filter(|_| !opened.get()) {
-                    log::debug!("[Local video] native file open failed; retrying via range source");
-                    direct.set(false);
-                    return;
-                }
-                if is_network_error(error) {
-                    (callbacks.get().error)(error);
-                    return;
-                }
-                if let Some(extension) = &state.codec_extension {
-                    match extension() {
-                        Ok(url) => frame_url.set(Some(url)),
-                        Err(detail) => (callbacks.get().error)(&detail),
-                    }
-                } else {
-                    (callbacks.get().error)(error);
-                }
-            })
+            .on_error(fallback)
             .on_end(move || {
-                if owner.is_live() {
+                if is_current() {
                     (callbacks.get().end)();
                 }
             }),
