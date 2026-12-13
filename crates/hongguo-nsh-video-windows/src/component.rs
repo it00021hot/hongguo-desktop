@@ -198,6 +198,7 @@ impl Drop for PixelVideo {
 }
 
 pub fn register(components: &Components) {
+    crate::cover::register_heic_decoder();
     components.register(
         COMPONENT_NAME,
         Rc::new(|context: ComponentContext| {

@@ -12,6 +12,7 @@ pub mod decrypt_file;
 pub mod deprotect;
 pub mod esds;
 pub mod fragmented;
+pub mod heif;
 pub mod hevc;
 pub mod sample_table;
 pub mod streaming;

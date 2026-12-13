@@ -3,6 +3,7 @@
 mod component;
 mod controller;
 mod conversion;
+mod cover;
 mod device;
 mod direct;
 mod draw;

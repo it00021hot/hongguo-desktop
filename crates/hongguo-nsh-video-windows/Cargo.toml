@@ -12,7 +12,9 @@ hongguo-nsh-video-api = { path = "../hongguo-nsh-video-api" }
 hongguo-video-gpu = { path = "../hongguo-video-gpu" }
 hongguo-media-types = { path = "../hongguo-media-types" }
 hongguo-hevc = { path = "../hongguo-hevc" }
+hongguo-video = { path = "../hongguo-video" }
 hongguo-video-color = { path = "../hongguo-video-color" }
+image = { version = "0.25.10", default-features = false }
 nsh-platform-windows.workspace = true
 pollster = "0.4"
 serde_json = "1"

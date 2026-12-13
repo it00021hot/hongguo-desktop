@@ -112,7 +112,7 @@ pub fn parse_boxes(data: &[u8], start: usize, end: usize) -> Vec<BoxHeader> {
 
         let payload_start = pos + header_size;
         // 载荷越界说明文件被截断，停止解析而不是读越界
-        if payload_start > end || payload_start + payload_size > end {
+        if payload_start > end || payload_size > end - payload_start {
             break;
         }
 
