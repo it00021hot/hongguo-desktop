@@ -9,6 +9,23 @@
 - 只写用户可感知的变化：新功能、行为改进、修掉的问题。重构、依赖升级、纯文档不进这里
   （对用户有可感影响才提一句）。
 
+## [0.10.1] - 2026-12-11
+
+### 🐛 Windows 修复
+
+- 修复部分剧集封面无法显示的问题。系统无法读取常见的 HEIC 封面时，番果会使用内置解码器。
+- 修复部分 HEVC 视频打开后黑屏的问题。系统播放器未能识别画面尺寸时，番果会自动切换到内置解码器。
+- 修复在首页连续切剧时，新视频可能一直黑屏的问题。
+- 修复部分分段视频无法起播，或拖动进度条后画面不更新的问题。
+
+> **更新提醒**　0.10.1 沿用 0.10.0 的 NSH 0.9.0 框架。本次播放修复尚未在 Windows 真机上完整验证。如果你仍在使用 0.9.7 且更看重稳定性，建议暂缓升级。
+
+从 0.7.0 或更早版本升级需手动下载安装。迁移旧版数据前，请先备份并参照 [README 迁移说明](https://github.com/it00021hot/hongguo-desktop#旧版数据)。
+
+**Windows fixes**　The built-in decoder now handles common HEIC covers when Windows cannot open them. It also takes over when the system player cannot determine the picture size of an HEVC video. This release addresses black screens when scrolling through recommendations and playback or seeking issues with segmented videos.
+
+This release still uses NSH 0.9.0. The playback fixes have not yet been fully verified on physical Windows devices. If you prioritize stability and are running 0.9.7, consider waiting before upgrading. Users on 0.7.0 or earlier must install manually. Back up your data before following the migration guide above.
+
 ## [0.10.0] - 2026-12-11
 
 > **更新提醒**　这次将界面框架从 NSH 0.7.2 大幅升级到 0.9.0，可能会遇到尚未发现的问题。如果你更看重稳定性，建议暂时留在 0.9.7，等后续修复版本再更新。
