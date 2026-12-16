@@ -9,6 +9,14 @@
 - 只写用户可感知的变化：新功能、行为改进、修掉的问题。重构、依赖升级、纯文档不进这里
   （对用户有可感影响才提一句）。
 
+## [0.10.3] - 2026-12-16
+
+### 🐛 修复
+
+- 修复 0.10.2 播放一段时间后或重启后再次出现无法取流、一直转圈或服务器未返回内容的问题。播放取流迁移到新版接口与便携 V5 签名，旧签名通道仅作回退。
+
+English: Fixed playback failures returning after a short time or after restarting 0.10.2. Playback now uses the updated mobile endpoint and portable V5 signing, with the previous channel kept only as a fallback.
+
 ## [0.10.2] - 2026-12-16
 
 ### 🐛 修复
