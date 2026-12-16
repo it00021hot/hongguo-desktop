@@ -381,6 +381,35 @@ pub async fn fetch_play_url(
             "vid={vid} 的条目类型未注册（先拉分集档案后再取流）"
         ))
     })?;
+    let request_epoch = batch_cache().lock().epoch;
+    let portable_body = format!(
+        "{{\"biz_param\":{{\"detail_page_version\":0,\"device_level\":3,\"disable_digg_stat\":false,\"need_all_video_definition\":true,\"need_mp4_align\":false,\"use_os_player\":false,\"use_server_dns\":false,\"video_platform\":1024}},\"mixed_video_id_map\":{{\"{ct}\":[\"{vid}\"]}}}}"
+    );
+    match crate::client::api_call_portable_playback(portable_body.into_bytes(), env).await {
+        Ok(response) => match select_single_response(&response, vid, ct, definition, cap) {
+            Ok((model, play)) => {
+                let Some(stored) = batch_cache().lock().store_models(
+                    request_epoch,
+                    [(vid.to_string(), model)],
+                    None,
+                ) else {
+                    return Err(AppError::StreamMiss(format!(
+                        "取流期间缓存已重置 vid={vid}"
+                    )));
+                };
+                if stored == 0 {
+                    return Err(expired_model_error(vid, ct));
+                }
+                log::info!(
+                    "[PlayUrl] {vid} 便携 V5 取流命中（ct={ct}，定义 {}）",
+                    play.definition
+                );
+                return Ok(play);
+            }
+            Err(error) => log::warn!("[PlayUrl] 便携 V5 响应不可用 vid={vid}: {error}，回退旧通道"),
+        },
+        Err(error) => log::warn!("[PlayUrl] 便携 V5 请求失败 vid={vid}: {error}，回退旧通道"),
+    }
     log::debug!(
         "[PlayUrl] 单集参数 vid={vid} contentType={ct} videoPlatform={platform} source={} grouped={} allDefinitions={} mp4Align={} forceReload={} coldStartDns={} hasFromVideoId={}",
         request.source as i64,
@@ -396,7 +425,6 @@ pub async fn fetch_play_url(
     ))
     .map_err(|error| AppError::Media(error.to_string()))?;
     let request_body = String::from_utf8_lossy(&payload).into_owned();
-    let request_epoch = batch_cache().lock().epoch;
     let response = crate::client::api_call_playback_response(
         crate::client::SINFONLINEA_API_ORIGIN,
         crate::params::SINGLE_MODEL_PATH,

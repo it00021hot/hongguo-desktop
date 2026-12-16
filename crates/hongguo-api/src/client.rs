@@ -363,6 +363,101 @@ pub(crate) async fn api_call_playback_response(
     Ok(PlaybackResponse { bytes, clock })
 }
 
+/// Current mobile playback: raw JSON with the portable V5 signing profile.
+pub(crate) async fn api_call_portable_playback(
+    body: Vec<u8>,
+    env: &ApiEnv,
+) -> AppResult<PlaybackResponse> {
+    const ORIGIN: &str = "https://api5-normal-sinfonlineb.fqnovel.com";
+    const PATH: &str = "/novel/player/multi_video_model/v1/";
+    const UA: &str = "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)";
+    let d = &env.device;
+    let iid = d.get("iid");
+    let query = vec![
+        ("ac", "wifi".into()),
+        ("channel", "update_64".into()),
+        ("aid", "8662".into()),
+        ("app_name", "novelread".into()),
+        ("version_code", "73932".into()),
+        ("version_name", "7.3.9.32".into()),
+        ("device_platform", "android".into()),
+        ("os", "android".into()),
+        ("ssmix", "a".into()),
+        ("device_type", "25053RT47C".into()),
+        ("device_brand", "Redmi".into()),
+        ("language", "zh".into()),
+        ("os_api", "36".into()),
+        ("os_version", "16".into()),
+        ("manifest_version_code", "73932".into()),
+        ("resolution", "1280*2772".into()),
+        ("dpi", "520".into()),
+        ("update_version_code", "73932".into()),
+        ("host_abi", "arm64-v8a".into()),
+        ("dragon_device_type", "phone".into()),
+        ("pv_player", "73932".into()),
+        ("compliance_status", "0".into()),
+        ("need_personal_recommend", "1".into()),
+        ("player_so_load", "1".into()),
+        ("is_android_pad_screen", "0".into()),
+        ("iid", iid.into()),
+        ("device_id", d.get("device_id").into()),
+        ("cdid", d.get("cdid").into()),
+    ];
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| AppError::Network("invalid system clock".into()))?
+        .as_millis() as u64;
+    let signed = hongguo_signer::portable_v5::sign(
+        &format!("{ORIGIN}{PATH}"),
+        &query,
+        &body,
+        now,
+        d.get("device_id"),
+    )
+    .map_err(|e| AppError::Network(e.into()))?;
+    let mut req = build_client(&env.proxy)?
+        .post(&signed.url)
+        .header("User-Agent", UA)
+        .header(
+            "Accept",
+            "application/json; charset=utf-8,application/x-protobuf",
+        )
+        .header("Content-Type", "application/json; charset=UTF-8")
+        .header("x-xs-from-web", "0")
+        .header("x-tt-request-tag", "t=0;n=0")
+        .header("sdk-version", "2")
+        .header("passport-sdk-version", "50561")
+        .header("x-vc-bdturing-sdk-version", "3.7.2.cn")
+        .header("x-tt-dt", "")
+        .header("cookie", format!("install_id={iid}"));
+    for (name, value) in &signed.headers {
+        req = req.header(*name, value);
+    }
+    let resp = req
+        .body(body)
+        .send()
+        .await
+        .map_err(playback_transport_error)?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(AppError::Network(format!("HTTP {status}")));
+    }
+    let clock = playback_server_clock(&resp, ORIGIN);
+    let bytes = resp
+        .bytes()
+        .await
+        .map(|b| b.to_vec())
+        .map_err(playback_transport_error)?;
+    log::debug!(
+        "[PlayUrl] portable v5 {PATH} HTTP {status}, {} bytes",
+        bytes.len()
+    );
+    if bytes.is_empty() {
+        return Err(AppError::EmptyResponse("新版取流空响应（0B）".into()));
+    }
+    Ok(PlaybackResponse { bytes, clock })
+}
+
 fn playback_server_clock(resp: &reqwest::Response, origin: &str) -> Option<PlaybackServerClock> {
     let received_at = Instant::now();
     if resp.url().scheme() != "https"
