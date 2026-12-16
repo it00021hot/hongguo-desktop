@@ -3,10 +3,18 @@
 当前客户端使用 NSH 0.9.0 与纯 Rust 业务内核，支持 Windows/macOS，另有独立 Android/iOS 宿主。
 Tauri、GPUI 与 React/WebView 专用代码已移除；历史备份为 `codex/backup-tauri-final`，不得根据历史文档恢复旧壳。
 
-## 开发前
+## 按改动范围查文档
 
-先读用户级 `dev-habits`，再读 `.agents/skills/hongguo-dev/SKILL.md`；NSH 开发另读 `nsh`、`nsh-design-guides` 与 `crates/hongguo-nsh/DESIGN.md`。
-现行接入与验证要求在 `.agents/skills/hongguo-dev/references/nsh.md`。
+通用协作约定见用户级 `dev-habits`。参考都在 `.agents/skills/hongguo-dev/`，按改动涉及的区域查阅，不必全读：
+
+| 改动范围 | 参考 |
+| --- | --- |
+| NSH 界面、控件、交互、文案 | `SKILL.md`、`crates/hongguo-nsh/DESIGN.md`、`nsh-design-guides` |
+| NSH 接入、运行、打包与验证 | `references/nsh.md`、`nsh` |
+| service / API / store / 事件契约 | `references/backend.md`、`references/ipc.md`、`docs/project-structure.md` |
+| 播放、媒体、解码、GPU 增强 | `references/nsh.md`、`references/backend.md`（media/platform 节） |
+| 官方接口与行为逆向 | `references/reverse.md`、`docs/hongguo-api-endpoints.md` |
+| 构建、lint、提交、打包、发版 | `references/workflow.md`、`docs/desktop-release.md` |
 
 ## 结构
 
@@ -35,16 +43,18 @@ Tauri、GPUI 与 React/WebView 专用代码已移除；历史备份为 `codex/ba
 - 在线播放与下载保持既有选流规则；同规格无损合并，异规格封存普通 HEVC MP4 后拼接。
 - Cargo 在仓库根执行；release 不设 `panic = "abort"`；严格 Clippy 禁止 `#[allow]`，必要时使用具名理由的 `#[expect]`。
 - 代码只通过精确编辑修改，不用 Python 或脚本盲改。用户数据与活跃实例不用于自动化。
-- 开发在 dev，Conventional Commits + 中文描述；无明确授权不提交推送。结构变更与行为变更分开提交。
+- 开发在 dev，Conventional Commits + 中文描述；结构变更与行为变更分开提交。
+- 本地编辑、构建、检查与用自建实例（独立数据目录）验证可直接进行；提交、推送、发布、改 CI 需用户明确授权。
 
-## 命令
+## 常用命令
+
+环境准备与完整闸门见 `references/workflow.md`，NSH 工具与打包细节见 `references/nsh.md`。
 
 使用仓库固定 NSH CLI：`nsh run crates/hongguo-nsh` 启动，`nsh check crates/hongguo-nsh` 检查。
 `nsh package crates/hongguo-nsh --target macos|windows|android|ios|ios-simulator` 打包；Android 限定 `--abi arm64-v8a`。
 应用元数据与平台打包配置统一在 `crates/hongguo-nsh/nsh.json`；`nativeHost` 补丁仅接入框架尚未覆盖的独立宿主与媒体分发材料，通过 `tools/build` 的 Rust 工具执行，无需 Node.js。仓库根使用 `cargo build-tool <命令>` 准备 SDK、维护原生库与校验发版。使用前按 NSH 开发说明构建固定 CLI。
 格式检查使用 `cargo fmt -- --check`；`cargo build-tool enhancement-assets` 校验着色器源码、模型图及哈希，`--patch` 仅输出更新哈希的精确补丁。项目自身不依赖 Node.js/npm。
 `make lint` 与提交钩子检查当前宿主，`make lint-macos` 为可选交叉检查；工具通过 PATH 或显式环境变量定位，禁止写死个人安装目录或覆盖开发者已有的工具链配置。
-`cargo build --workspace` 与
-`cargo clippy --workspace --all-targets -- -D warnings -D clippy::allow_attributes` 验证 Rust；使用当前宿主 SDK 的动态库搜索路径。
+`cargo build --workspace` 与 `cargo clippy --workspace --all-targets -- -D warnings -D clippy::allow_attributes` 验证 Rust；使用当前宿主 SDK 的动态库搜索路径。
 仓库自有测试、离线预览、探针示例及测试专用接口已移除；第三方 vendor 源码保持原样。
 历史 Tauri/GPUI 文档只作研究背景；现行流程以 Makefile 与 NSH 开发说明为准。
