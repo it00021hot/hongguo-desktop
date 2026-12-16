@@ -430,21 +430,23 @@ pub async fn api_call_reading(
     api_call_full_with_headers(origin, pathname, body, biz_query, &headers, env).await
 }
 
-/// Use when the caller verifies an ambiguous result with a read, rather than replaying a write.
-pub(crate) async fn api_post_reading_once(
+/// One reading request without retrying an empty body. Used only when the
+/// caller has an equivalent fallback route that should be tried immediately.
+pub(crate) async fn api_call_reading_once(
     origin: &str,
     pathname: &str,
-    body: Vec<u8>,
+    body: Option<Vec<u8>>,
+    biz_query: &[(String, String)],
     env: &ApiEnv,
 ) -> AppResult<Vec<u8>> {
-    let (headers, body) = reading_payload(Some(body))?;
+    let (headers, body) = reading_payload(body)?;
     let client = build_client(&env.proxy)?;
     let response = send_once(
         &client,
         origin,
         pathname,
         body.as_deref(),
-        &[],
+        biz_query,
         &headers,
         env,
     )
@@ -453,6 +455,16 @@ pub(crate) async fn api_post_reading_once(
         return Err(AppError::EmptyResponse(format!("{origin}{pathname}")));
     }
     Ok(response.bytes)
+}
+
+/// Use when the caller verifies an ambiguous result with a read, rather than replaying a write.
+pub(crate) async fn api_post_reading_once(
+    origin: &str,
+    pathname: &str,
+    body: Vec<u8>,
+    env: &ApiEnv,
+) -> AppResult<Vec<u8>> {
+    api_call_reading_once(origin, pathname, Some(body), &[], env).await
 }
 
 type ReadingPayload = (Vec<(String, String)>, Option<Vec<u8>>);
@@ -524,7 +536,8 @@ pub async fn api_call_full_response(
     env: &ApiEnv,
 ) -> AppResult<ApiCallResponse> {
     let client = build_client(&env.proxy)?;
-    let mut last_err = String::new();
+    let mut last_error = None;
+    let mut consecutive_empty = 0_u32;
 
     for attempt in 0..MAX_RETRIES {
         match send_once(
@@ -540,21 +553,43 @@ pub async fn api_call_full_response(
         {
             Ok(resp) if !resp.bytes.is_empty() => return Ok(resp),
             Ok(_) => {
+                consecutive_empty += 1;
+                last_error = None;
                 log::warn!(
                     "[Api] 空响应：{origin}{pathname}（biz_query={} 项，body={} 字节）",
                     biz_query.len(),
                     body.as_deref().map(|b| b.len()).unwrap_or(0)
                 );
-                last_err = format!("{origin}{pathname}，连续 {MAX_RETRIES} 次空响应");
             }
-            Err(e) => last_err = e.to_string(),
+            Err(error) => {
+                consecutive_empty = 0;
+                last_error = Some(error);
+            }
         }
         if attempt + 1 < MAX_RETRIES {
             tokio::time::sleep(RETRY_BASE_DELAY * (attempt + 1)).await;
         }
     }
 
-    Err(AppError::EmptyResponse(last_err))
+    Err(exhausted_call_error(
+        origin,
+        pathname,
+        last_error,
+        consecutive_empty,
+    ))
+}
+
+fn exhausted_call_error(
+    origin: &str,
+    pathname: &str,
+    last_error: Option<AppError>,
+    consecutive_empty: u32,
+) -> AppError {
+    last_error.unwrap_or_else(|| {
+        AppError::EmptyResponse(format!(
+            "{origin}{pathname}，连续 {consecutive_empty} 次空响应"
+        ))
+    })
 }
 
 /// 请求视频 CDN 直链（下载与在线取流共用）：裸 UA 优先，403 补官网
@@ -1021,4 +1056,28 @@ async fn send_once(
         set_cookies,
         headers,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppError, exhausted_call_error};
+
+    #[test]
+    fn exhausted_calls_preserve_the_last_transport_error() {
+        let error = exhausted_call_error(
+            "https://example.invalid",
+            "/model",
+            Some(AppError::Transport("timed out".into())),
+            0,
+        );
+        assert!(matches!(error, AppError::Transport(message) if message == "timed out"));
+    }
+
+    #[test]
+    fn exhausted_calls_report_only_consecutive_empty_responses() {
+        let error = exhausted_call_error("https://example.invalid", "/model", None, 3);
+        assert!(
+            matches!(error, AppError::EmptyResponse(message) if message.ends_with("连续 3 次空响应"))
+        );
+    }
 }

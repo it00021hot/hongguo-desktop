@@ -16,7 +16,11 @@ use crate::client::ApiEnv;
 
 const SDI_ORIGIN: &str = "https://mssdk.zijieapi.com";
 const SDI_PATH: &str = "/sdi/get_token";
-const PLAY_FLAGS: u64 = 0x0504;
+/// Fresh anonymous playback sessions require Medusa field 10 and the matching
+/// x-gorgon flag bytes to be all zero. The old `0x0504` value still worked for
+/// some legacy sessions but is silently rejected (HTTP 200, empty body) for
+/// newly registered identities.
+const PLAY_FLAGS: u64 = 0;
 const SDI_FLAGS: u64 = 2;
 const COLD_COUNTER: i64 = 694_367;
 const SDK_ENVIRONMENT_CHANNEL: &[u8] = b"seo_laxin_pc_android";
@@ -419,5 +423,16 @@ impl SignatureState {
             environment,
             runtime_json,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PLAY_FLAGS, SDI_FLAGS};
+
+    #[test]
+    fn fresh_anonymous_playback_uses_clean_zero_flags() {
+        assert_eq!(PLAY_FLAGS.to_le_bytes(), [0; 8]);
+        assert_ne!(PLAY_FLAGS, SDI_FLAGS);
     }
 }

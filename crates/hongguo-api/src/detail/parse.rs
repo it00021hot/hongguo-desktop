@@ -205,6 +205,9 @@ fn episode_list_of_data(series_id: &str, video_data: &Value) -> AppResult<Episod
         return Err(AppError::Media("分集列表为空".into()));
     }
     episodes.sort_by_key(|e| e.vid_index);
+    // Stable sort keeps the first row for a repeated episode number. Duplicate
+    // keys otherwise collapse a tile in the keyed episode grid.
+    episodes.dedup_by_key(|e| e.vid_index);
 
     let cover = str_field_any(video_data, &["series_cover", "cover_url"]);
     Ok(EpisodeList {
@@ -391,6 +394,26 @@ mod episode_tests {
         let playback = episode.playback.expect("metadata from this archive");
         assert_eq!(playback.content_type, Some(1004));
         assert_eq!(playback.video_platform, Some(3));
+    }
+
+    #[test]
+    fn repeated_episode_numbers_collapse_to_the_first_row() {
+        let response = json!({"data": {"100": {"video_data": {
+            "video_list": [
+                {"vid":"episode-one", "vid_index":1},
+                {"vid":"episode-two", "vid_index":2},
+                {"vid":"episode-two-repeated", "vid_index":2},
+                {"vid":"episode-three", "vid_index":3}
+            ]
+        }}}});
+        let list = parse_episodes(&response, "100").expect("deduplicated episode archive");
+        assert_eq!(
+            list.episodes
+                .iter()
+                .map(|episode| (episode.vid_index, episode.vid.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "episode-one"), (2, "episode-two"), (3, "episode-three")]
+        );
     }
 
     #[test]

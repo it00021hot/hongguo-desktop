@@ -121,10 +121,50 @@ async fn fetch_episode_details(
     context: crate::params::SeriesMetaContext,
     env: &super::client::ApiEnv,
 ) -> AppResult<Value> {
-    let (path, payload) =
-        crate::params::detail_request_with_context(series_ids, policy, context)
-            .map_err(|error| AppError::Media(format!("分集请求序列化失败: {error}")))?;
-    let payload = serde_json::to_vec(&payload).map_err(|e| AppError::Media(e.to_string()))?;
+    if policy.scoped {
+        match fetch_episode_details_once(series_ids, policy, context, env).await {
+            Ok(value) => return Ok(value),
+            Err(AppError::EmptyResponse(reason)) => {
+                log::warn!(
+                    "[Detail] scoped episode endpoint returned an empty response ({reason}); retrying the unscoped endpoint"
+                );
+            }
+            Err(error) => return Err(error),
+        }
+        let fallback = DetailRequestPolicy {
+            scoped: false,
+            ..policy
+        };
+        return fetch_episode_details_with_retry(series_ids, fallback, context, env).await;
+    }
+    fetch_episode_details_with_retry(series_ids, policy, context, env).await
+}
+
+async fn fetch_episode_details_once(
+    series_ids: &str,
+    policy: DetailRequestPolicy,
+    context: crate::params::SeriesMetaContext,
+    env: &super::client::ApiEnv,
+) -> AppResult<Value> {
+    let (path, payload) = episode_detail_request(series_ids, policy, context)?;
+    let bytes = crate::client::api_call_reading_once(
+        crate::client::SINFONLINEC_API_ORIGIN,
+        path,
+        Some(payload),
+        &[],
+        env,
+    )
+    .await?;
+    parse_episode_details(bytes)
+}
+
+async fn fetch_episode_details_with_retry(
+    series_ids: &str,
+    policy: DetailRequestPolicy,
+    context: crate::params::SeriesMetaContext,
+    env: &super::client::ApiEnv,
+) -> AppResult<Value> {
+    let (path, payload) = episode_detail_request(series_ids, policy, context)?;
     let bytes = crate::client::api_call_reading(
         crate::client::SINFONLINEC_API_ORIGIN,
         path,
@@ -133,6 +173,22 @@ async fn fetch_episode_details(
         env,
     )
     .await?;
+    parse_episode_details(bytes)
+}
+
+fn episode_detail_request(
+    series_ids: &str,
+    policy: DetailRequestPolicy,
+    context: crate::params::SeriesMetaContext,
+) -> AppResult<(&'static str, Vec<u8>)> {
+    let (path, payload) =
+        crate::params::detail_request_with_context(series_ids, policy, context)
+            .map_err(|error| AppError::Media(format!("分集请求序列化失败: {error}")))?;
+    let payload = serde_json::to_vec(&payload).map_err(|e| AppError::Media(e.to_string()))?;
+    Ok((path, payload))
+}
+
+fn parse_episode_details(bytes: Vec<u8>) -> AppResult<Value> {
     serde_json::from_slice(&bytes)
         .map_err(|e| AppError::Media(format!("解析分集详情响应失败: {e}")))
 }

@@ -13,6 +13,6 @@ APK SHA-256: `b1ee6c1af73618adc69c92aca645b77b25dc3b59406efee68f488d3d1a6e8217`�
 | `license.txt` | `classes26.dex`，解压后偏移 / unpacked offset 1918408 | 304 | `584a01183f1e6783326bff49d4f1319f33fcce678afb93ca0dc8b60a56b65855` |
 | `image.bin` | `lib/arm64-v8a/libmetasec_ml.so`，解压内容 / unpacked content | 4501136 | `c6831ab265a0cb76dacfa3b7041e9ea0f706490106a74e12f39058671cc14fe3` |
 
-两份内容与项目原先使用的 7.4.3.32 材料逐字节相同；设备版本与签名契约不变。原生库作为受限字节码解释器的只读输入，不作为宿主动态库执行。来源内容归原权利人所有。
+两份内容与项目原先使用的 7.4.3.32 材料逐字节相同。2026-12-16 复核官网 7.4.9.32 / 74932 APK（SHA-256 `ecc5cfbb73d27575d064bee619d01171404b62a718e24fa07deb4fd1bf3d798c`），其中 `lib/arm64-v8a/libmetasec_ml.so` 及许可串仍与上述文件逐字节相同；应用版本身份与注册构建号由代码单独对齐。原生库作为受限字节码解释器的只读输入，不作为宿主动态库执行。来源内容归原权利人所有。
 
 Both files are byte-identical to the previously verified 7.4.3.32 material. Device identity and signing contracts remain unchanged. The image is read-only input for the bounded interpreter, never loaded as a host native library. Source contents remain the property of their original rights holders.
