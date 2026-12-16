@@ -29,7 +29,7 @@
 **设备注册 `POST log5-applog.fqnovel.com/service/2/device_register/`**（实现
 `hongguo-api::register`；TNC 把字面量 `log.snssdk.com` 派发到
 `log5-applog.fqnovel.com`。版本身份钉 `REGISTER_VERSION_*`，代际标记
-`REGISTER_REGIME = "74732:4.3.2-rc.44.1-bugfix"`。**applog 裸形态：无签名五件套**——
+`REGISTER_REGIME = "74932:4.3.2-rc.44.1-bugfix"`。**applog 裸形态：无签名五件套**——
 官方由 bdinstall SDK 发出、本不带业务签名）：
 
 - 入参 query（2026-11-10 官方 7.4.3.32 实抓）：依次为 `req_id`、
@@ -50,11 +50,11 @@
     derive[0..16]`、`iv = derive[16..32]`（**包内无 IV 字段，iv 不上线**）
   - `payload = sha512(gz) 完整 64 字节 ‖ gz`；gzip 头 XFL/OS 覆写 `00/00`
 - 注册 JSON 关键字段（全表见 `register_json_str`；版本和构建字段取自官网
-  **7.4.7.32 APK**，不把旧包的 HTTP 抓包当新版明文）：
-  版本身份 `74732/7.4.7.32`；bdinstall `j90.j`：`sdk_version: "4.3.2-rc.44.1-bugfix"`、
+  **7.4.9.32 APK**，不把旧包的 HTTP 抓包当新版明文）：
+  版本身份 `74932/7.4.9.32`；bdinstall `j90.j`：`sdk_version: "4.3.2-rc.44.1-bugfix"`、
   `sdk_version_code: 403024451`、`sdk_target_version: 30`、`git_hash: "30e8a4b"`、
   `sdk_flavor: "cnInner"`、`not_request_sender: 1`；`assets/ss.properties`：
-  `release_build: "0a352dc_20261126"`；`sig_hash` =
+  `release_build: "9aa530d_20261214"`；`sig_hash` =
   `md5(cert_der) = 56a962410c494bbaf0b58dba20cae56f`、`display_name:
   "红果免费短剧"`；无 `scene` 键。机型耦合字段取自指纹池
   （`fingerprint_for_cdid`）。身份字段：`cdid`/`clientudid`/`req_id` 各自
@@ -62,7 +62,7 @@
   确定性回拨 1~30 天。
 - 出参：`{"server_time","device_id","install_id","new_user","device_id_str",
   "install_id_str","device_token","klink_egdi"}` + Set-Cookie `install_id` / `ttreq`。
-  官方 7.4.7.32 的回执解析读取 `device_id_str` 和 `install_id_str`。番果用这两个字段激活档案，要求它们为非零十进制 ID。
+  官方 7.4.9.32 的回执解析读取 `device_id_str` 和 `install_id_str`。番果用这两个字段激活档案，要求它们为非零十进制 ID。
   `klink_egdi` 随当前档案存储，由同一身份的业务请求使用。
   `device_id: 0` = 被静默拒（格式或指纹有变）。
 
@@ -104,11 +104,12 @@ POST https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/
 POST https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/v1/
 ```
 
-- 官方 7.4.7.32 静态分析显示，首页候选预取用 `OUT_FEED`（`preload`）。开启首页下一集预取配置时，该路径也能在临近片尾时预取同剧下一集。独立播放器的 `INNER_FEED` 候选用 `player`。主动点播可按配置等待进行中的预取，需要发请求时可走单集接口。
+- 官方 7.4.9.32 静态分析显示，首页候选预取用 `OUT_FEED`（`preload`）。开启首页下一集预取配置时，该路径也能在临近片尾时预取同剧下一集。独立播放器的 `INNER_FEED` 候选用 `player`。主动点播可按配置等待进行中的预取，需要发请求时可走单集接口。
 - 番果主动点播先复用缓存。`recent_read_video_opt_v653` 启用等待时，在允许的入口按 `wait_model_time` 等待同一 VID 的在途预取，超时或仍缺模型时发单集取流。批量接口用于后台预取，场景由首页或独立播放器决定。首页同剧下一集由 `video_feed_preload_next_episode_v699` 控制，进入配置的片尾窗口才预取紧接的一集模型。自动切集和预加载媒体层仍按界面状态决定。
 - 签名头为 `x-khronos`、`x-ladon`、`x-argus`、`x-gorgon`、`x-helios`、`x-medusa`。签名使用最终 URL 和 gzip 后的 body。带 `x-ss-stub`、`x-ss-dp`、`lc`、`x-tt-store-region`、`x-tt-store-region-src`、`Content-Encoding: gzip` 与档案 cookie。实抓 query 将 `_rticket` 放在第 4 项。
+- **新匿名会话的播放 flags**：`x-medusa` 字段 10 与 `x-gorgon` 第 4–5 字节必须为全零；字段 21 为 `369`。旧 `0x0504` flags 只兼容部分历史会话，对新注册设备会得到 HTTP 200 / 0 字节。SDI 会话交换使用独立的 `SDI_FLAGS=2`，不能与播放 flags 混用。2026-12-16 用全新注册的 7.4.9.32 设备验证：修正 flags 后批量预取返回 25–27 KB 真实模型，并完成 720P 渐进流填充与首帧呈现。
 - `video_player_api_dr_scene` 选择带场景路由或无场景路由。`multi_video_model_opt_v668` 独立控制 ID 格式。两项均优先读取 AB，再读取普通设置，默认关闭。分组开启时批量按条目类型写入 `mixed_video_id_map`。分组关闭时仅无场景路由带逗号分隔的 `video_id`，有场景路由省略 ID 字段。批量 `video_platform=1024`。
-- 分集档案使用同一个场景开关。开启时路径段与 `dr_scene` 同值：预取与详情页走 `/novel/player/multi_video_detail/preload/v1` 发 `dr_scene=preload`，播放器内补拉走 `/novel/player/multi_video_detail/player/v1` 发 `dr_scene=player`（官方 7.4.7.32 `TrailerDataCenter` 实值）；关闭时走 `/novel/player/multi_video_detail/v1/` 并省略该字段。`digg_interface_opt_703` 控制批量详情的 `disable_digg_stat`，`short_video_relate_book_migrate_to_expand_data_v717` 控制批量详情及详情页元信息的 `disable_video_relate_book`。两个布尔字段默认 `false`。
+- 分集档案使用同一个场景开关。开启时路径段与 `dr_scene` 同值：预取与详情页走 `/novel/player/multi_video_detail/preload/v1` 发 `dr_scene=preload`，播放器内补拉走 `/novel/player/multi_video_detail/player/v1` 发 `dr_scene=player`（官方 `TrailerDataCenter` 实值）；关闭时走 `/novel/player/multi_video_detail/v1/` 并省略该字段。`digg_interface_opt_703` 控制批量详情的 `disable_digg_stat`，`short_video_relate_book_migrate_to_expand_data_v717` 控制批量详情及详情页元信息的 `disable_video_relate_book`。两个布尔字段默认 `false`。
 - 搜索结果打开时，单剧详情请求发送 `source=4`、`caller_scene=search` 和 `detail_page_version=0`，并从同一响应读取页头及当前剧的有效分集。单剧详情失败或缺少有效分集时，分集档案才以 `source=7` 和 `caller_scene=search` 补拉。可取得窗口尺寸时，两条请求使用窗口的实际像素宽度，并随 `screen_width_px` 一起发送缩略规格。详情标记 `disable_play=true` 的分集不参与在线取流或模型预取。
 - 单集始终带 `video_id`、`biz_param`。分组开启时带顶层 `content_type`，关闭时普通分集用 `biz_param.video_id_type=0`。独立播放器用选中分集档案里的 `content_type` 和 `video_platform`，缺省分别为 `1` 和 `3`。首页主动请求的 `source=9`，普通独立播放器 `source=4`。显式重拉启用 `use_os_player`。同一 VID 的主动请求有序执行。
 - 清晰度和 MP4 对齐开关读取 `series_resolution_v635`，默认分别为 `true` 和 `false`。模型有效期读取同一响应节点的 `expire_time`。番果优先用同源 HTTPS 响应的 `Date` 和本机单调时钟计算远端经过时间，缺少有效 `Date` 时使用本机时间。缺少有效截止时间时沿用 600 秒缓存。
@@ -1203,4 +1204,3 @@ body（**扁平** JSON，6 个字段恒在场；gzip；官方按 key 字母序�
    `DirectoryCertificateSrc: … open failed: EACCES`）；
 3. **SELinux 标签要 chcon 成 `system_security_cacerts_file`**——拷进
    `/data/local/tmp` 的默认标签是 `shell_data_file`，App 同样读不到。
-

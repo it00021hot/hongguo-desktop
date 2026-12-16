@@ -26,7 +26,10 @@ fn main() -> impl std::process::Termination {
             data_dir: std::env::var_os("GUAVA_DATA_DIR").map(std::path::PathBuf::from),
             app_id: metadata.id.clone(),
             #[cfg(target_os = "windows")]
-            output_color_mode: platform::OutputColorMode::Auto,
+            // Keep the stable BGRA8/sRGB canvas. The automatic FP16 scRGB path
+            // shifts SDR brightness on some Windows drivers when a presentation
+            // window enters borderless fullscreen.
+            output_color_mode: platform::OutputColorMode::Sdr,
             ..Default::default()
         },
     )

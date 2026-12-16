@@ -172,7 +172,7 @@ fn register_query(req_id: &str) -> String {
 /// 首次安装时间回拨天数上限：真实安装都是过去时（pm clear 不清 firstInstallTime），按 cdid 确定性取 1~30 天。
 const FIRST_INSTALL_BACK_MAX_DAYS: u64 = 30;
 
-/// 官方 App 身份字段（7.4.7.32 APK 实值；`sig_hash` = `md5(cert_der)`）。
+/// 官方 App 身份字段（7.4.9.32 APK 实值；`sig_hash` = `md5(cert_der)`）。
 /// bdinstall：`j90.j`（`sdk_version`/`git_hash`/`sdk_flavor`/`sdk_target_version`/
 /// `sdk_version_code`）+ `assets/ss.properties` 的 `release_build`。
 const OFFICIAL_DISPLAY_NAME: &str = "红果免费短剧";
@@ -182,11 +182,11 @@ const OFFICIAL_SDK_VERSION: &str = "4.3.2-rc.44.1-bugfix";
 const OFFICIAL_SDK_VERSION_CODE: i64 = 403_024_451;
 const OFFICIAL_SDK_TARGET_VERSION: i64 = 30;
 const OFFICIAL_SDK_FLAVOR: &str = "cnInner";
-const OFFICIAL_RELEASE_BUILD: &str = "0a352dc_20261126";
+const OFFICIAL_RELEASE_BUILD: &str = "9aa530d_20261214";
 
 /// 注册代际：`version_code` + bdinstall SDK 指纹。SDK 常量变更时 bump，
 /// 触发库内档案按全新安装语义迁移（旧指纹注册的设备会被静默拒发货）。
-pub const REGISTER_REGIME: &str = "74732:4.3.2-rc.44.1-bugfix";
+pub const REGISTER_REGIME: &str = "74932:4.3.2-rc.44.1-bugfix";
 
 /// 构造 AppLog 注册 JSON 明文（官方实流密文体逐字段对齐）。设备耦合字段
 /// 取池指纹；App 身份字段钉官方实值；`ipv6_list` 与首次安装时间按 cdid 确定性生成。
