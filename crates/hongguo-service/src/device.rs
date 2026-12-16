@@ -1,4 +1,4 @@
-//! 设备档案装载与注册。已有身份本地对齐当前版本，缺失身份才注册。
+//! 设备档案装载与注册。同代际已有身份本地对齐当前版本；缺失身份或旧代际注册身份需重新注册。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -333,11 +333,23 @@ fn is_new_device_db(path: &std::path::Path) -> bool {
         })
 }
 
-/// 本地装载档案并对齐当前版本，已有设备身份保持稳定。
+/// 本地装载档案并对齐当前版本。同代际的已注册身份保持稳定；旧代际注册身份已不能取流，
+/// 换成本地匿名档案后走全新注册，用户历史、账号等业务数据不随设备档案清除。
 pub(crate) fn adopt_sync(store: &Store) -> (DeviceProfile, &'static str) {
     match store.device_profile() {
         Ok(Some(p)) => {
             if hongguo_api::register::has_registered_ids(&p) {
+                let meta = read_meta(store);
+                if meta.source == "registered"
+                    && meta.register_regime != hongguo_api::register::REGISTER_REGIME
+                {
+                    log::warn!(
+                        "[Device] 正式版注册档案代际已失效（stored={} current={}），丢弃旧设备身份并重新注册",
+                        meta.register_regime,
+                        hongguo_api::register::REGISTER_REGIME
+                    );
+                    return (seed_anonymous(store), "anonymous");
+                }
                 return (heal_registered_profile(store, p), "adopted");
             }
             let mut p = p;
