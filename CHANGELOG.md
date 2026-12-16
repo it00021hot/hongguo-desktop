@@ -9,6 +9,16 @@
 - 只写用户可感知的变化：新功能、行为改进、修掉的问题。重构、依赖升级、纯文档不进这里
   （对用户有可感影响才提一句）。
 
+## [0.10.2] - 2026-12-16
+
+### 🐛 修复
+
+- 修复 0.10.1 无法播放、一直转圈或提示服务器未返回内容的问题。适配更新后的取流与分集接口；正式版旧设备档案升级后会自动重新注册，账号、观看历史、收藏和追剧数据保留。
+- 修复部分剧集详情刷新后已有分集或元数据丢失、集号重复的问题；网络中断时保留真实错误并继续重试。
+- 修复部分 Windows 设备进入无边框全屏时画面亮度异常的问题。
+
+English: Fixed playback failures and empty responses after the upstream API update. Existing installations automatically obtain a fresh device identity while keeping accounts, history, favorites and followed series. Also fixed series metadata loss/duplicate episodes and abnormal SDR brightness in borderless fullscreen on some Windows devices.
+
 ## [0.10.1] - 2026-12-11
 
 ### 🐛 Windows 修复
