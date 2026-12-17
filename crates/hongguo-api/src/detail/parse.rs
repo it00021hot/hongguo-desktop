@@ -229,6 +229,44 @@ fn episode_list_of_data(series_id: &str, video_data: &Value) -> AppResult<Episod
     })
 }
 
+/// 当前 UTC 毫秒；系统时钟不可用/早于纪元时退回 0（未知一律落未上线）。
+fn now_utc_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// 二态上线判定（无未知态）：只有正面证据才算已上线，其余一律未上线。
+/// 明确的未来排期（`online_time_ms > now_ms`）优先判未上线。
+fn derive_is_online(vd: &Value, online_time_ms: i64, now_ms: i64) -> bool {
+    if online_time_ms > now_ms {
+        return false;
+    }
+    if online_time_ms > 0 {
+        return true;
+    }
+    has_valid_episode(vd)
+}
+
+/// `video_list` 是否含至少一条有效分集（与 `episode_list_of_data` 同口径：
+/// 非空 `vid`、`vid_index` 可转 `u32` 且 >= 1；无效行不算上线证据）。
+fn has_valid_episode(vd: &Value) -> bool {
+    vd.get("video_list")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                let vid = item.get("vid").and_then(Value::as_str).unwrap_or_default();
+                !vid.trim().is_empty()
+                    && item
+                        .get("vid_index")
+                        .and_then(Value::as_u64)
+                        .and_then(|index| u32::try_from(index).ok())
+                        .is_some_and(|index| index > 0)
+            })
+        })
+}
+
 /// 解析 video_detail 响应。字段在 `data[series_id]` 下（与 preload 的
 /// `video_data` 包一层不同，这个端点是平铺的），两层都兜一下。
 pub fn parse_series_meta(response: &Value, series_id: &str) -> AppResult<SeriesMeta> {
@@ -267,6 +305,9 @@ pub fn parse_series_meta(response: &Value, series_id: &str) -> AppResult<SeriesM
     }
 
     let sid = str_field_any(vd, &["series_id_str", "series_id"]);
+    // 官方下发为 unix 秒；对外契约统一 UTC 毫秒
+    let online_time = int_field(vd, "online_time").saturating_mul(1_000);
+    let is_online = derive_is_online(vd, online_time, now_utc_ms());
     Ok(SeriesMeta {
         series_id: if sid.is_empty() {
             series_id.to_string()
@@ -313,7 +354,8 @@ pub fn parse_series_meta(response: &Value, series_id: &str) -> AppResult<SeriesM
         // 官方模型对照字段：防御性读取，缺席走默认值
         pay_info: vd.get("pay_info").cloned().unwrap_or(Value::Null),
         // 官方下发为 unix 秒；对外契约统一 UTC 毫秒
-        online_time: int_field(vd, "online_time") * 1000,
+        online_time,
+        is_online,
         update_tag: str_field_any(vd, &["episode_right_text", "update_tag"]),
         // 追更按钮显隐判定：0=连载中 1=已完结；缺席按连载中处理
         series_status: int_field(vd, "series_status"),
@@ -445,5 +487,114 @@ mod episode_tests {
             assert!(playback.disable_play);
             assert!(parse_single_detail_episodes(&response, "200").is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod series_meta_tests {
+    use super::{derive_is_online, now_utc_ms, parse_series_meta};
+    use crate::detail::model::SeriesMeta;
+    use serde_json::{Value, json};
+
+    const NOW_MS: i64 = 1_800_000_000_000;
+
+    fn detail(video_data: Value) -> Value {
+        json!({"code": 0, "data": {"100": {"video_data": video_data}}})
+    }
+
+    #[test]
+    fn released_series_with_positive_evidence_are_online() {
+        assert!(derive_is_online(&json!({}), 1, NOW_MS));
+        assert!(derive_is_online(
+            &json!({"video_list": [{"vid": "ep-1", "vid_index": 1}]}),
+            0,
+            NOW_MS
+        ));
+        // 有效分集混在无效行里仍算正面证据。
+        assert!(derive_is_online(
+            &json!({"video_list": [
+                {"vid": " ", "vid_index": 1},
+                {"vid": "ep-2", "vid_index": 2}
+            ]}),
+            0,
+            NOW_MS
+        ));
+    }
+
+    #[test]
+    fn missing_unreleased_and_invalid_evidence_default_to_upcoming() {
+        assert!(!derive_is_online(&json!({}), 0, NOW_MS));
+        // 无已上线语义把握的计数字段不单独作为正面证据。
+        assert!(!derive_is_online(
+            &json!({"online_time": 0, "episode_cnt": 12, "episode_total_cnt": 80,
+                "series_status": 1}),
+            0,
+            NOW_MS
+        ));
+        assert!(!derive_is_online(
+            &json!({"online_time": 0, "episode_cnt": 0, "episode_total_cnt": 80}),
+            0,
+            NOW_MS
+        ));
+        // 明确的未来排期即使带计数也判未上线。
+        assert!(!derive_is_online(
+            &json!({"episode_cnt": 12, "episode_total_cnt": 80,
+                "video_list": [{"vid": "ep-1", "vid_index": 1}]}),
+            NOW_MS + 1,
+            NOW_MS
+        ));
+        // 无效分集行不算证据（空 vid / vid_index=0 / 超出 u32 / 负数）。
+        assert!(!derive_is_online(
+            &json!({"video_list": [
+                {"vid": "  ", "vid_index": 1},
+                {"vid": "zero", "vid_index": 0},
+                {"vid": "overflow", "vid_index": 4294967297_u64},
+                {"vid": "negative", "vid_index": -1}
+            ]}),
+            0,
+            NOW_MS
+        ));
+    }
+
+    #[test]
+    fn parse_series_meta_maps_online_time_and_defaults_to_upcoming() {
+        let now_secs = now_utc_ms() / 1_000;
+
+        let upcoming = parse_series_meta(
+            &detail(json!({"series_title": "待播剧", "episode_total_cnt": 80})),
+            "100",
+        )
+        .unwrap();
+        assert_eq!(upcoming.online_time, 0);
+        assert!(!upcoming.is_online);
+        let wire = serde_json::to_value(&upcoming).unwrap();
+        assert_eq!(wire["isOnline"], json!(false));
+        assert!(!SeriesMeta::default().is_online, "默认必须是未上线");
+
+        let future_secs = now_secs + 86_400;
+        let scheduled = parse_series_meta(
+            &detail(json!({"series_title": "排期剧", "online_time": future_secs})),
+            "100",
+        )
+        .unwrap();
+        assert_eq!(scheduled.online_time, future_secs * 1_000);
+        assert!(!scheduled.is_online);
+
+        let released = parse_series_meta(
+            &detail(json!({"series_title": "已上线", "online_time": 1_700_000_000})),
+            "100",
+        )
+        .unwrap();
+        assert_eq!(released.online_time, 1_700_000_000_000);
+        assert!(released.is_online);
+
+        let with_episodes = parse_series_meta(
+            &detail(json!({"series_title": "已上线无时间戳",
+                "video_list": [{"vid": "ep-1", "vid_index": 1}]})),
+            "100",
+        )
+        .unwrap();
+        assert_eq!(with_episodes.online_time, 0);
+        assert!(with_episodes.is_online);
     }
 }

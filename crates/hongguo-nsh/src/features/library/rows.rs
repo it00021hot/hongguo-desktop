@@ -55,6 +55,14 @@ pub(super) fn build(
                                 keys.insert(item.key);
                             }
                         });
+                    } else if let Some(reservation) = item
+                        .reservation
+                        .as_ref()
+                        .filter(|reservation| !reservation.is_online)
+                    {
+                        rows.nav.detail(
+                            crate::features::detail::DetailPrefill::from_calendar(reservation),
+                        );
                     } else {
                         rows.nav.push(Route::Detail(item.series_id));
                     }
