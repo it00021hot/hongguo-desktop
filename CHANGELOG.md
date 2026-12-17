@@ -9,6 +9,15 @@
 - 只写用户可感知的变化：新功能、行为改进、修掉的问题。重构、依赖升级、纯文档不进这里
   （对用户有可感影响才提一句）。
 
+## [0.10.4] - 2026-12-17
+
+### 🐛 修复
+
+- 修复从「我的 → 预约 → 待上线」点进未上线短剧时，详情页标题与封面空白、提示「视频处理失败」且不显示预约按钮的问题；现正常显示封面、标题、简介与「即将上线」「预约/取消预约」。
+- 修复未上线或未定档的短剧从其它入口进入详情页时被当作已上线剧集处理、出现分集报错的问题。
+
+English: Fixed the broken detail page when opening an un-aired drama from the Reservations list: cover, title, synopsis and reservation actions now display correctly. Also fixed un-aired or undated dramas opened from other entries being treated as live series and showing episode errors.
+
 ## [0.10.3] - 2026-12-16
 
 ### 🐛 修复
