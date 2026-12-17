@@ -1,5 +1,6 @@
 use super::{DetailState, creators, hero, related};
 use crate::{features::error_state, i18n::tr, navigation::Route, ui};
+use nsh_base::theme;
 use nsh_core::prelude::*;
 
 pub(super) fn render(state: DetailState) -> View {
@@ -235,6 +236,18 @@ pub(super) fn render(state: DetailState) -> View {
                     move || social.like(),
                 )
             },
+        ))
+        .child(ui::confirmation(
+            reservation.confirm_open,
+            move || tr("detail.seriesReservePrompt"),
+            move || tr("common.confirm"),
+            move || {
+                text(move || tr("detail.seriesReserveHint"))
+                    .text_sm()
+                    .line_height(px(20.0))
+                    .text_color(move || theme().muted_foreground)
+            },
+            move || reservation.confirm(),
         ))
 }
 

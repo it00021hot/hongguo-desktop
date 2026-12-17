@@ -1000,6 +1000,10 @@
     "reviewsEmpty": "No reviews yet",
     "deleteReplyTitle": "Delete this reply?",
     "deleteReviewTitle": "Delete this review?",
-    "deleteDesc": "This cannot be undone."
+    "deleteDesc": "This cannot be undone.",
+    "seriesReservePrompt": "This season is reserved. Reserve every season in this series?",
+    "seriesReserveHint": "Confirm to reserve every season in this series. Cancel keeps only this season reserved.",
+    "seriesReserveDone": "All seasons in this series are reserved",
+    "seriesReserveCancelled": "Series reservation cancelled"
   }
 }

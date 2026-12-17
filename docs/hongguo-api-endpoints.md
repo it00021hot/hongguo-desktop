@@ -447,6 +447,18 @@ POST /reading/bookapi/search/uncover_subscribe/v
 - query 只放设备指纹；reading 轻签名头（x-ss-dp/lc/x-reading-request）；
   **必须带登录 cookie**，响应 `code==0` 即成功
   （操作完记得还原用户的原代理）
+- 响应可带 `subscribe_series_album_detail`（对象 map，键为请求的 `item_id` 十进制字符串），
+  条目为 `{"RelatedAlbumID": "<系列剧集 ID 字符串>", "SeasonIndex": <整数季号>}`。
+  `SeasonIndex <= 0` 视为未知季号；`RelatedAlbumID` 缺失/空白不弹整季确认。
+  单季预约响应命中条目且 `RelatedAlbumID` 非空白时，官方弹「本季预约成功，为你预约该系列全部季？」确认。
+- 用户确认整季后对**同一端点**再发一次请求：body 形状同上，
+  `{"item_id": <RelatedAlbumID 正整数>, "item_type": 18, "op_type": 1,
+  "shark_param": 同上, "wish_list_all_del": 0}`；该次请求不再触发二次确认。
+  `RelatedAlbumID` 非正整数属于脏数据：本端直接拒绝，不发 `item_id=0` 的兜底请求。
+- 取消预约只对当季发 `item_type=1, op_type=2`（不调 `item_type=18`）；取消响应仍带
+  `subscribe_series_album_detail[item_id]` 条目时，官方据此提示系列预约已取消。
+- 整季确认流程依据官方 APP 7.4.9.32 静态反编译（`SearchUncoverSubscribeResponse` /
+  `SubscribeSeriesAlbumDetail` / `subscribe/d.java` 确认回调），非抓包实测。
 - 「我的 → 预约」的行内取消沿用单条接口。「管理 → 删除选中」按 Android APK 的 `MineReservationViewModel.deleteSelected` 走 `POST /reading/user/subscribe/delete/v`。请求 `{"item_id":["<预约条目 ID>"],"not_del_item_id":[],"all_select":false,"is_online":<当前页签>,"tab_type":13}`。两个 ID 数组均为字符串（`DelUserSubscribeItemRequest`），不能转换成 JSON 数字。只删除显式选中的条目，不使用服务端全选。
 - 批量取消的 ID 取列表每行外层的 `item_id`，不是已上线条目的 `subscribe_data.series_id`。写入响应 `code=0` 只表明请求已受理；「我的预约」从两个页签分别用新会话拉全并复核，只有原记录和剧集都不再出现才算已取消。分页不完整时不报成功。
 

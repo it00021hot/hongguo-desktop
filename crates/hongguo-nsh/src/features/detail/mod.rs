@@ -8,6 +8,7 @@ mod prefill;
 pub(crate) mod presentation;
 mod related;
 mod reservation;
+mod reservation_gateway;
 pub(crate) use prefill::DetailPrefill;
 
 pub(super) fn page(session: SessionHandle, nav: Navigation, id: String) -> NavPage {
