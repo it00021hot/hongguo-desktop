@@ -20,7 +20,9 @@ mod app_settings;
 mod audio;
 mod clipboard;
 mod desktop;
+mod desktop_files;
 mod device;
+mod extensions;
 mod fonts;
 mod fps;
 pub(crate) mod fs;
@@ -38,6 +40,7 @@ mod url_scheme;
 mod websocket;
 mod webview;
 
+pub use extensions::{ExtensionInfo, ExtensionState};
 pub use fs::grant_user_files;
 pub use updater::{
     PackageVersion, UpdatePrompt, UpdatePromptOptions, UpdaterHost, UpdaterSink, UpdaterTransport,
@@ -67,7 +70,9 @@ pub fn registries() -> &'static [Registry] {
     static REGISTRIES: OnceLock<Vec<Registry>> = OnceLock::new();
     REGISTRIES.get_or_init(|| {
         let mut desktop = Registry::runtime("nsh/desktop");
-        desktop.module::<desktop::Application>();
+        desktop
+            .module::<desktop::Application>()
+            .module::<desktop_files::DesktopFiles>();
         // `nsh`'s modules written in Rust; the rest of `nsh` is `nsh-js`'s.
         let mut nsh = Registry::runtime("nsh");
         nsh.module::<crate::element::Keyboard>()

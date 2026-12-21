@@ -2,7 +2,7 @@
 //! (as a frontend build does), and the dev server serves a web host page
 //! (`nsh run --target web`).
 //!
-//! A packaged site, `<out>/<name>/`:
+//! A packaged site, `<out>/<stem>/` ([`crate::package::output_stem`]):
 //!
 //! ```text
 //! index.html                       the app's page (the only file that changes in place)
@@ -83,8 +83,9 @@ const DIGEST_LEN: usize = 10;
 /// Ports `--run` tries first (the next free one is used).
 const PORT: u16 = 4173;
 
-/// Writes the site `<out>/<name>/` and, with `--run`, serves it on this
-/// machine (the address is printed for the user to open).
+/// Writes the site `<out>/<stem>/` ([`crate::package::output_stem`])
+/// and, with `--run`, serves it on this machine (the address is printed
+/// for the user to open).
 pub(crate) fn package(
     options: &PackageOptions<'_>,
     config: &AppConfig,
@@ -129,7 +130,7 @@ pub(crate) fn package(
             "--shared-runtime needs nsh's own runtime: an app with Rust components or wasm-bindgen glue has a runtime of its own"
         );
     }
-    let dir = options.out.join(name);
+    let dir = crate::package::output_dir(options.out, name);
     let step = ui::Step::start(format!("packaging {}", ui::path(&dir)));
 
     if dir.exists() {
@@ -397,16 +398,21 @@ fn shared_split(exports: &[String]) -> (Vec<&str>, Vec<&str>) {
 /// chunk loads later is lazy ([`GatePlan::lazy`]).
 ///
 /// A Rust app's runtime splits off the gates it loads on demand
-/// ([`rust_on_demand`]) whatever the plan, and leaves out those the app
-/// never needs, with the code only they reach ([`prune::unused_gates`]),
-/// rather than publishing side modules no page loads.
+/// ([`rust_on_demand`], and the parts of its own UI sets whose component
+/// it makes only by name, [`GatePlan::app_parts`]) whatever the plan, and
+/// leaves out those the app never needs, with the code only they reach
+/// ([`prune::unused_gates`]), rather than publishing side modules no page
+/// loads. A part of its own sets whose component it also makes by type
+/// ([`prune::made_by_type`]) stays in the main module, which has its code
+/// anyway, and registers before the app starts.
 fn app_split<'a>(
     built: &Built,
     plan: &GatePlan,
     linkable: &[u8],
     exports: &'a [String],
 ) -> anyhow::Result<(Vec<&'a str>, Vec<&'a str>)> {
-    let rust_part = |name: &str| built.rust_root && rust_on_demand(name);
+    let app_part = |name: &str| plan.app_parts.iter().any(|g| g == name);
+    let rust_part = |name: &str| built.rust_root && (rust_on_demand(name) || app_part(name));
     let mut keep: Vec<&str> = exports
         .iter()
         .map(String::as_str)
@@ -419,7 +425,24 @@ fn app_split<'a>(
         .collect();
     lazy.extend(exports.iter().map(String::as_str).filter(|n| rust_part(n)));
     if built.rust_root {
-        let unused = prune::unused_gates(linkable)?;
+        let app_parts: Vec<&str> = lazy.iter().copied().filter(|g| app_part(g)).collect();
+        let kept = prune::made_by_type(linkable, &keep, &app_parts)?;
+        if !kept.by_type.is_empty() {
+            ui::debug(format!(
+                "web runtime: kept the parts of the app's UI sets it makes by type: {}",
+                kept.by_type.join(", ")
+            ));
+        }
+        if !kept.no_make.is_empty() {
+            ui::debug(format!(
+                "web runtime: kept the parts of the app's UI sets whose gate reaches no component's make (no make found): {}",
+                kept.no_make.join(", ")
+            ));
+        }
+        lazy.retain(|g| !kept.contains(g));
+        keep.extend(app_parts.iter().copied().filter(|g| kept.contains(g)));
+        let app_parts: Vec<&str> = lazy.iter().copied().filter(|g| app_part(g)).collect();
+        let unused = prune::unused_gates(linkable, &app_parts)?;
         if !unused.is_empty() {
             ui::debug(format!(
                 "web runtime: left out the gates the app does not need: {}",
@@ -429,6 +452,15 @@ fn app_split<'a>(
             keep.retain(used);
             lazy.retain(used);
         }
+        let on_demand: Vec<&str> = lazy.iter().copied().filter(|g| app_part(g)).collect();
+        if !on_demand.is_empty() {
+            ui::debug(format!(
+                "web runtime: loads the parts of the app's UI sets it makes by name on demand: {}",
+                on_demand.join(", ")
+            ));
+        }
+    } else if exports.iter().any(|e| e == APP_PARTS_GATE) {
+        tsx_app_parts(plan, linkable, exports, &mut keep, &mut lazy)?;
     }
     if !keep.contains(&SHADER_GATE) && !lazy.contains(&SHADER_GATE) {
         keep.retain(|name| {
@@ -436,6 +468,56 @@ fn app_split<'a>(
         });
     }
     Ok((keep, lazy))
+}
+
+/// The gate of a TSX app's runtime that tells it which parts of the app's
+/// own UI sets register which components and installs the requester that
+/// loads them (`nsh_platform_web::ui_set_parts_on_demand`).
+pub(crate) const APP_PARTS_GATE: &str = "nsh_feature_app_parts";
+
+/// For a TSX app's runtime, [`app_split`] of the parts of the app's own UI
+/// sets its imports do not link ([`GatePlan::app_parts`]): those whose
+/// component the code the plan links (`keep` and `lazy`) makes by name
+/// (`ComponentElement::by_name`), and so do the parts that stay, are split
+/// off as side modules the page loads the first time one is made, with
+/// [`APP_PARTS_GATE`] in the main module; the others stay out, as before.
+/// An app whose Rust code makes none of them by name links nothing more.
+/// The parts of `nsh/base` and the shader gate still follow the app's
+/// imports ([`prune::unused_app_parts`]).
+fn tsx_app_parts<'a>(
+    plan: &GatePlan,
+    linkable: &[u8],
+    exports: &'a [String],
+    keep: &mut Vec<&'a str>,
+    lazy: &mut Vec<&'a str>,
+) -> anyhow::Result<()> {
+    let parts: Vec<&str> = exports
+        .iter()
+        .map(String::as_str)
+        .filter(|e| plan.app_parts.iter().any(|g| g == e))
+        .filter(|e| !keep.contains(e) && !lazy.contains(e))
+        .collect();
+    if parts.is_empty() {
+        return Ok(());
+    }
+    let linked: Vec<&str> = keep.iter().chain(lazy.iter()).copied().collect();
+    let unused = prune::unused_app_parts(linkable, &linked, &parts)?;
+    let on_demand: Vec<&str> = parts
+        .into_iter()
+        .filter(|g| !unused.iter().any(|u| u == g))
+        .collect();
+    if on_demand.is_empty() {
+        return Ok(());
+    }
+    ui::debug(format!(
+        "web runtime: loads the parts of the app's UI sets its Rust code makes by name on demand: {}",
+        on_demand.join(", ")
+    ));
+    lazy.extend(on_demand);
+    if let Some(gate) = exports.iter().find(|e| *e == APP_PARTS_GATE) {
+        keep.push(gate);
+    }
+    Ok(())
 }
 
 /// The URLs of side modules `names` of the page's `sides`, each after the
@@ -502,6 +584,26 @@ const EMOJI_GATE: &str = "nsh_part_emoji_picker";
 /// (naga) loads when the app first shows one.
 fn rust_on_demand(name: &str) -> bool {
     name.starts_with("nsh_part_") || name == SHADER_GATE
+}
+
+/// The gates of the parts of a Rust app's own UI sets (`app_sets`, as its
+/// description has them) its runtime may load on demand, as
+/// [`rust_on_demand`]'s: a part per component a set registers in a
+/// statement of its own (`#[native_module]`), loaded the first time the
+/// app makes the component by name. A part for the set as a whole
+/// (`__set`: setups, tokens, submodules) is not among them: it registers
+/// before the app starts. Which of them the app makes by type, and keeps
+/// in its main module, the runtime's code tells ([`app_split`]).
+fn rust_on_demand_parts(app_sets: &[AppSet]) -> Vec<String> {
+    app_sets
+        .iter()
+        .flat_map(|set| {
+            set.parts
+                .iter()
+                .filter(|part| !part.set_level)
+                .map(|part| ui_set_part_gate(&set.specifier, &part.name))
+        })
+        .collect()
 }
 
 /// Shaders: the core's compiler of their sources and their translation to
@@ -931,6 +1033,10 @@ struct GatePlan {
     /// side module the runtime asks for with the first such font, unless
     /// `main` has it ([`GatePlan::place_woff`]).
     woff_later: bool,
+    /// The gates of the parts of the app's own UI sets its runtime may load
+    /// on demand ([`GatePlan::on_demand_parts`]): in a TSX app's, those its
+    /// imports do not link.
+    app_parts: Vec<String>,
 }
 
 /// Components of one of an app's UI sets that every import of the set
@@ -1134,7 +1240,9 @@ impl GatePlan {
                 unmatched,
                 kept_with_set: kept_with_set(&uses, app_sets),
                 woff_later: false,
+                app_parts: Vec::new(),
             };
+            plan.app_parts = plan.on_demand_parts(built, app_sets);
             plan.place_woff(built, &uses, app_sets, false);
             return plan;
         };
@@ -1213,9 +1321,27 @@ impl GatePlan {
             unmatched,
             kept_with_set,
             woff_later: false,
+            app_parts: Vec::new(),
         };
+        plan.app_parts = plan.on_demand_parts(built, app_sets);
         plan.place_woff(built, &every, app_sets, true);
         plan
+    }
+
+    /// [`GatePlan::app_parts`] for `built`, whose own UI sets are
+    /// `app_sets`: every part a component of which its code may make only
+    /// by name ([`rust_on_demand_parts`]) in a Rust app's runtime; in a TSX
+    /// app's, those the plan does not link already, in `main` or with a
+    /// chunk, by the app's imports. Which of them Rust code does make by
+    /// name, the runtime's code tells ([`app_split`]).
+    fn on_demand_parts(&self, built: &Built, app_sets: &[AppSet]) -> Vec<String> {
+        let mut parts = rust_on_demand_parts(app_sets);
+        if !built.rust_root {
+            parts.retain(|gate| {
+                !self.main.contains(gate) && !self.chunks.values().flatten().any(|g| g == gate)
+            });
+        }
+        parts
     }
 
     /// Places the WOFF decoder's gate ([`WOFF_GATE`]) for `built`, whose
@@ -1227,6 +1353,12 @@ impl GatePlan {
     /// that names one otherwise. A font the app registers while it runs
     /// ([`registers_fonts`]) loads the gate on demand ([`GatePlan::lazy`]).
     /// An app that does neither leaves the decoder out.
+    ///
+    /// A Rust app's runtime (`rust_root`) has every gate in `main`, its
+    /// code's use not being known, but only the fonts it ships need the
+    /// decoder as it starts: any of its code may register one while it
+    /// runs, as a UI set's Rust code may, so the gate loads on demand
+    /// otherwise.
     fn place_woff(
         &mut self,
         built: &Built,
@@ -1234,6 +1366,9 @@ impl GatePlan {
         app_sets: &[AppSet],
         per_chunk: bool,
     ) {
+        if built.rust_root {
+            self.main.retain(|g| g != WOFF_GATE);
+        }
         if self.main.iter().any(|g| g == WOFF_GATE) {
             return;
         }
@@ -1257,7 +1392,7 @@ impl GatePlan {
                 gates.push(WOFF_GATE.to_owned());
             }
         }
-        self.woff_later = uses.iter().any(|u| registers_fonts(u, app_sets));
+        self.woff_later = built.rust_root || uses.iter().any(|u| registers_fonts(u, app_sets));
     }
 
     /// Every gate some chunk loads later, each once, sorted.
@@ -1279,12 +1414,17 @@ impl GatePlan {
     /// of those `published`, which the page loads before the app starts.
     /// None but in a shared runtime, whose main module has no gate, and
     /// none in a Rust app's runtime (`rust_root`): the gates it splits off
-    /// ([`rust_on_demand`]) load when the app first makes a component of
-    /// their part by name or first shows a shader.
+    /// ([`rust_on_demand`], [`GatePlan::app_parts`]) load when the app
+    /// first makes a component of their part by name or first shows a
+    /// shader.
     fn entry_sides(&self, published: &BTreeSet<String>, rust_root: bool) -> Vec<String> {
         self.main
             .iter()
-            .filter(|gate| published.contains(*gate) && !(rust_root && rust_on_demand(gate)))
+            .filter(|gate| {
+                published.contains(*gate)
+                    && !(rust_root
+                        && (rust_on_demand(gate) || self.app_parts.iter().any(|g| g == *gate)))
+            })
             .cloned()
             .collect()
     }
@@ -1646,6 +1786,10 @@ fn linked_gates_of(uses: Option<&nsh_bundler::NativeUse>, app_sets: &[AppSet]) -
                     add(IMAGESIZE_GATE.into());
                     // The app's own Rust components may call `nsh_core::element`'s audio API.
                     add(AUDIO_GATE.into());
+                    // They may also mount a shader view of their own, which the
+                    // bundle's code never spells: without the gate its layer
+                    // encodes as `null` and the view draws nothing.
+                    add("nsh_feature_shader".into());
                 }
             }
         }
@@ -2581,10 +2725,14 @@ mod tests {
 
     #[test]
     fn a_rust_app_loads_a_part_when_it_first_makes_one_of_its_components() {
-        let marker = nsh_core::element::__private::BY_NAME_MARKER;
-        let wasm = prune::tests::module_named(
+        let marker = nsh_core::element::__private::TYPE_ID_MARKER;
+        // The gate registers the component the entry makes by name.
+        let wasm = prune::tests::module_linking(
             "nsh_part_plot",
-            &format!("nsh_core::element::component::{marker}"),
+            "a",
+            &format!("nsh_core::element::component::{marker}::<nsh_base::Plot>"),
+            true,
+            true,
         );
         let exports = prune::exports(&wasm).unwrap();
         let built = crate::build::rust_root();
@@ -2603,6 +2751,120 @@ mod tests {
             plan.entry_sides(&published, false),
             ["nsh_part_plot", SHADER_GATE]
         );
+    }
+
+    /// A Rust app's own set `app/ui` in parts: `__set`, then `Editor`.
+    fn rust_app_set() -> AppSet {
+        AppSet {
+            specifier: "app/ui".to_owned(),
+            parts: vec![set_level_part("__set", &[]), part("Editor", &["Editor"])],
+            ..AppSet::default()
+        }
+    }
+
+    #[test]
+    fn a_rust_app_may_load_the_parts_of_its_own_sets_on_demand() {
+        let set = rust_app_set();
+        // `__set` registers for the set as a whole: always before the start.
+        assert_eq!(
+            rust_on_demand_parts(std::slice::from_ref(&set)),
+            ["nsh_ui_set_app_ui__Editor"]
+        );
+        let built = crate::build::rust_root();
+        let plan = GatePlan::with_sets(&built, std::slice::from_ref(&set));
+        assert_eq!(plan.app_parts, ["nsh_ui_set_app_ui__Editor"]);
+        // Every gate is the entry's, as for `nsh/base`'s parts, and the
+        // part's side module waits for its first use.
+        assert!(plan.main.iter().any(|g| g == "nsh_ui_set_app_ui__Editor"));
+        let published = BTreeSet::from(["nsh_ui_set_app_ui__Editor".to_owned()]);
+        assert!(plan.entry_sides(&published, true).is_empty());
+        // A TSX app whose imports are not known links every part: none is
+        // on demand.
+        let mut tsx = crate::build::rust_root();
+        tsx.rust_root = false;
+        assert!(
+            GatePlan::with_sets(&tsx, std::slice::from_ref(&set))
+                .app_parts
+                .is_empty()
+        );
+        // One that imports the part links it in `main`: not on demand either.
+        tsx.entry_native_use = Some(uses(&[("app/ui", Some(&["Editor"]))]));
+        let plan = GatePlan::with_sets(&tsx, std::slice::from_ref(&set));
+        assert!(plan.main.iter().any(|g| g == "nsh_ui_set_app_ui__Editor"));
+        assert!(plan.app_parts.is_empty());
+        // One that does not import it may still make it by name from Rust
+        // code (#6538): a candidate, which `app_split` keeps when it does.
+        tsx.entry_native_use = Some(uses(&[("nsh", Some(&["View"]))]));
+        let plan = GatePlan::with_sets(&tsx, &[set]);
+        assert_eq!(plan.app_parts, ["nsh_ui_set_app_ui__Editor"]);
+    }
+
+    #[test]
+    fn a_tsx_app_loads_the_parts_of_its_own_sets_rust_code_makes_by_name_on_demand() {
+        let gate = "nsh_ui_set_app_ui__Editor";
+        let editor = format!(
+            "nsh_core::element::component::{}::<app::Editor>",
+            nsh_core::element::__private::TYPE_ID_MARKER
+        );
+        let mut tsx = crate::build::rust_root();
+        tsx.rust_root = false;
+        tsx.entry_native_use = Some(uses(&[("nsh", Some(&["View"]))]));
+        let plan = GatePlan::with_sets(&tsx, &[rust_app_set()]);
+        // The runtime as `write_web_lib` makes it: the part's gate, the
+        // requester's gate and the code the app links (`a`), which makes
+        // the part's component by name.
+        let split = |wasm: &[u8]| {
+            let mut exports = prune::exports(wasm).unwrap();
+            exports.push(APP_PARTS_GATE.to_owned());
+            let (keep, lazy) = app_split(&tsx, &plan, wasm, &exports).unwrap();
+            let own = |v: Vec<&str>| v.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            (own(keep), own(lazy))
+        };
+        let wasm = prune::tests::module_linking(gate, "a", &editor, true, true);
+        let (keep, lazy) = split(&wasm);
+        assert_eq!(keep, ["a", APP_PARTS_GATE]);
+        assert_eq!(lazy, [gate]);
+        // The part loads when the component is first made, not at the start.
+        let published = BTreeSet::from([gate.to_owned()]);
+        assert!(plan.entry_sides(&published, false).is_empty());
+        assert!(plan.chunk_sides(&published).is_empty());
+        // Nothing makes it by name: the part and the requester stay out, as
+        // before.
+        let wasm = prune::tests::module_linking(gate, "a", &editor, true, false);
+        let (keep, lazy) = split(&wasm);
+        assert_eq!(keep, ["a"]);
+        assert!(lazy.is_empty());
+        // A runtime without the requester's gate (built before it) has no
+        // way to load it: nothing changes.
+        let wasm = prune::tests::module_linking(gate, "a", &editor, true, true);
+        let exports = prune::exports(&wasm).unwrap();
+        let (keep, lazy) = app_split(&tsx, &plan, &wasm, &exports).unwrap();
+        assert_eq!(keep, ["a"]);
+        assert!(lazy.is_empty());
+    }
+
+    #[test]
+    fn a_rust_app_keeps_the_parts_of_its_own_sets_it_makes_by_type() {
+        let gate = "nsh_ui_set_app_ui__Editor";
+        let make = format!(
+            "nsh_core::element::component::{}::<app::Editor>",
+            nsh_core::element::__private::MAKE_MARKER
+        );
+        let built = crate::build::rust_root();
+        let plan = GatePlan::with_sets(&built, &[rust_app_set()]);
+        // The root makes the component by type: its code is the main
+        // module's, and so is the gate, which registers it before the start.
+        let wasm = prune::tests::module_linking(gate, "a", &make, true, true);
+        let exports = prune::exports(&wasm).unwrap();
+        let (keep, lazy) = app_split(&built, &plan, &wasm, &exports).unwrap();
+        assert_eq!(keep, ["a", gate]);
+        assert!(lazy.is_empty());
+        // Nothing makes it by type, nor anything by name: left out.
+        let wasm = prune::tests::module_linking(gate, "a", &make, true, false);
+        let exports = prune::exports(&wasm).unwrap();
+        let (keep, lazy) = app_split(&built, &plan, &wasm, &exports).unwrap();
+        assert_eq!(keep, ["a"]);
+        assert!(lazy.is_empty());
     }
 
     #[test]
@@ -2766,6 +3028,27 @@ mod tests {
         built.entry_native_use = None;
         built.native_use = None;
         assert_eq!(split(&built), linked);
+
+        // A Rust app, whose use is not known either: its code may register
+        // a font while it runs, so the runtime asks for the decoder with the
+        // first WOFF font, and the page does not load it before the start.
+        let mut rust_app = crate::build::rust_root();
+        rust_app.assets.clear();
+        let plan = GatePlan::of(&rust_app);
+        assert!(!plan.main.iter().any(|g| g == WOFF_GATE));
+        assert!(plan.lazy().contains(&WOFF_GATE));
+        assert_eq!(split(&rust_app), on_demand);
+        assert!(plan.entry_sides(&published, true).is_empty());
+        // A TrueType font of its own changes nothing.
+        rust_app.assets.push(asset("fonts/Body.ttf", &ttf));
+        assert_eq!(split(&rust_app), on_demand);
+        // One that ships a WOFF2 font registers it as it starts: the decoder
+        // is in the main module.
+        rust_app.assets.push(asset("fonts/Brand.woff2", &woff2));
+        let plan = GatePlan::of(&rust_app);
+        assert!(plan.main.iter().any(|g| g == WOFF_GATE));
+        assert!(!plan.lazy().contains(&WOFF_GATE));
+        assert_eq!(split(&rust_app), linked);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3198,6 +3481,8 @@ mod tests {
         );
         assert!(gates.contains(&"nsh_ui_set_app_charts".to_owned()));
         assert!(!gates.contains(&"nsh_ui_set_app_storage".to_owned()));
+        // The set's Rust components may mount a shader view the bundle never spells.
+        assert!(gates.contains(&"nsh_feature_shader".to_owned()));
         // Not known: every set.
         let all = linked_gates_of(None, &sets);
         assert!(all.contains(&"nsh_ui_set_app_charts".to_owned()));
@@ -4462,6 +4747,36 @@ mod tests {
         assert!(
             html.contains("<link rel=\"manifest\" href=\"/apps/counter/manifest.webmanifest\">")
         );
+    }
+
+    /// iOS Safari zooms the page into a focused field whose text is under
+    /// 16px (a 14px `Input`), and while zoomed the keyboard inset is 0, so
+    /// content docked above the keyboard went under it (#6401).
+    /// `maximum-scale=1` turns that zoom off; a pinch could not zoom the
+    /// page anyway (`touch-action: none` on the root).
+    #[test]
+    fn the_pages_do_not_zoom_into_a_focused_field() {
+        let html = page(&PageParts {
+            name: "A",
+            appearance: Appearance::Light,
+            base: None,
+            icons: &Icons::default(),
+            runtime: "./nsh.0123456789.js",
+            wasm: "nsh.0123456789.wasm",
+            entry_sides: &[],
+            glue: None,
+            code: "app.1.js",
+            fonts: &[],
+            app: &serde_json::json!({}),
+            connect: None,
+            style: "nsh-page.1.css",
+            prefetch: "nsh-prefetch.1.js",
+            start: "nsh-start.1.js",
+        });
+        let viewport = "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover\">";
+        assert!(html.contains(viewport), "{html}");
+        assert!(DEV_PAGE.contains(viewport));
+        assert!(include_str!("../../nsh-platform-web/web/index.html").contains(viewport));
     }
 
     #[test]

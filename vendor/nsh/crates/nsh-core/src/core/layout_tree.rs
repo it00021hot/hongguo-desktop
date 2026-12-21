@@ -231,6 +231,9 @@ pub(crate) struct LayoutTree<C> {
     /// How many layouts were computed rather than taken from a cache
     /// ([`crate::WorkCounts::layouts`]).
     pub(super) computed: u64,
+    /// How many layouts were asked of the cache, computed or not
+    /// ([`crate::WorkCounts::layout_cache_hits`]).
+    pub(super) lookups: u64,
 }
 
 /// Number of sets in [`LayoutTree::shared`]: 128 sets × 4 ways = 512 cached
@@ -276,6 +279,7 @@ impl<C> LayoutTree<C> {
             default_style: Rc::new(crate::style::unstyled_layout()),
             baseline_nodes: 0,
             computed: 0,
+            lookups: 0,
         }
     }
 
@@ -1117,10 +1121,35 @@ impl<C> LayoutTree<C> {
         self.nodes[key(node)].cache.is_empty()
     }
 
+    /// Calls `f` with each node under `root` (itself too) that has a
+    /// context and whose cached layouts are gone: the leaves a layout of
+    /// `root` is going to measure. A clean node's subtree is skipped, as
+    /// the layout skips it.
+    pub(crate) fn each_dirty_context(&self, root: NodeId, mut f: impl FnMut(NodeId, &C)) {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            let Some(n) = self.nodes.get(key(node)) else {
+                continue;
+            };
+            if !n.cache.is_empty() {
+                continue;
+            }
+            if let Some(cx) = n.context.as_deref() {
+                f(node, cx);
+            }
+            stack.extend(n.children.iter().rev().copied());
+        }
+    }
+
     /// `node`'s layout as the algorithms computed it, relative to its
     /// parent, unrounded.
     pub(crate) fn unrounded_layout(&self, node: NodeId) -> &Layout {
         &self.nodes[key(node)].unrounded
+    }
+
+    /// The boundaries [`Self::relayout_boundaries`] is going to lay out.
+    pub(crate) fn dirty_boundaries(&self) -> &[NodeId] {
+        &self.dirty_boundaries
     }
 
     /// Lays out the boundaries a change inside made dirty, each with what
@@ -1732,6 +1761,7 @@ where
             return compute_hidden_layout(self, node);
         }
         let keyed = self.keyed(node, inputs);
+        self.tree.lookups += 1;
         let output = compute_cached_layout(self, node, keyed, |view, node, _| {
             view.tree.computed += 1;
             if let Some(grid) = view.tree.grid() {

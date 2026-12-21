@@ -558,6 +558,22 @@ impl<'r, 'js> HostInput for Js<'r, 'js> {
     fn node(&self) -> Option<NodeId> {
         crate::dom::node_id(self.value.ctx().as_raw().as_ptr(), self.value.as_raw())
     }
+
+    fn json(&self) -> Option<nsh_core::JsonValue> {
+        // A value JSON cannot hold throws: the prop is refused with a
+        // warning, not an uncaught exception.
+        to_json(&self.value)
+            .inspect_err(|_| {
+                let _ = crate::web::js::take_exception(self.value.ctx().as_raw().as_ptr());
+            })
+            .ok()
+    }
+
+    fn callback(&self) -> Option<std::rc::Rc<dyn nsh_core::element::CallbackHandle>> {
+        let cx = self.value.ctx().as_raw().as_ptr();
+        let v = self.value.as_raw();
+        crate::web::js::is_function(cx, v).then(|| crate::classes::new_callback(cx, v))
+    }
 }
 
 /// The op setting prop `name` to `value`: a style, a registered native
@@ -1427,19 +1443,15 @@ fn decode_composite(
                 nsh_core::js::animation::keyframes_composite(input, node)
             })?
         }
-        // A motion's `play`: its channels' nodes (by `MotionChannel::ALL`) and
-        // the motion; `reduced` lands it at its end without moving.
+        // A motion's `play`: the tracks select the channels to materialize.
         "motion" => {
-            let list: Array = o.get("nodes")?;
-            let mut nodes = [0 as nsh_core::animation::NodeId; 9];
-            let len = take_len(&list, &mut r.budget)? as usize;
-            for (i, node) in nodes.iter_mut().enumerate().take(len) {
-                *node = list.get::<f64>(i)? as _;
-            }
+            let channels: Array = o.get("channels")?;
+            take_len(&channels, &mut r.budget)?;
             let motion = decode_host(o.get("motion")?, &mut r.budget, |input| {
                 nsh_core::js::animation::motion_spec(input)
             })?
             .ok_or_else(|| Exception::throw_type(r.cx, "motion: unknown motion"))?;
+            let nodes = crate::animated::motion_nodes(channels, &motion)?;
             motion.composite(
                 &nodes,
                 o.get::<_, Option<bool>>("reduced")?.unwrap_or(false),
@@ -1573,6 +1585,99 @@ mod decode_bench {
                 best = best.min(t.elapsed());
             }
             eprintln!("decode 17500 calls: best {best:?}");
+        });
+    }
+
+    /// `Rows` read from arrays of `{t, open, close, volume}` (a series of
+    /// candles), and of the same with a string field: the cost of a data
+    /// set a component takes, which JS replaces whole on every update.
+    /// The best of a few reads (each through a new call's host, as a prop
+    /// set reads it), and the rows, columns and fields read.
+    #[test]
+    #[ignore]
+    fn bench_rows_decode() {
+        use nsh_core::element::{JsIn, JsValue, Rows};
+        let host = crate::Host::with_options(crate::HostOptions::default()).unwrap();
+        for (name, row, sizes) in [
+            (
+                "{t, open, close, volume}",
+                "{t: i, open: i * 0.5, close: i * 0.5 + 1, volume: i * 10}",
+                &[1_000, 10_000, 100_000][..],
+            ),
+            (
+                "{t, open, close, volume, symbol}",
+                "{t: i, open: i * 0.5, close: i * 0.5 + 1, volume: i * 10, symbol: 'S' + (i % 8)}",
+                &[1_000, 10_000, 50_000][..],
+            ),
+        ] {
+            for &n in sizes {
+                host.eval_script(
+                    "rows",
+                    &format!(
+                        "globalThis.__rows = Array.from({{length: {n}}}, (_, i) => ({row})); true"
+                    ),
+                )
+                .unwrap();
+                host.with_raw(|cx| {
+                    let global = crate::web::js::global(cx);
+                    let rows = crate::web::js::get(cx, global.raw(), "__rows").unwrap();
+                    let runs = if n >= 50_000 { 10 } else { 30 };
+                    let mut best = std::time::Duration::MAX;
+                    let mut shape = (0, 0, 0);
+                    for _ in 0..runs {
+                        let call = crate::classes::host_outside_calls(cx);
+                        let t = std::time::Instant::now();
+                        let read = Rows::from_js(JsIn::new(&call, crate::classes::to_raw(rows.raw())))
+                            .unwrap();
+                        best = best.min(t.elapsed());
+                        let numbers = read.keys().count();
+                        shape = (read.len(), numbers, read.len() * numbers);
+                        std::hint::black_box(read);
+                    }
+                    let (len, columns, fields) = shape;
+                    eprintln!(
+                        "rows {name} x{n}: best {best:?} ({len} rows, {columns} number columns, {fields} numbers)"
+                    );
+                });
+            }
+        }
+    }
+
+    /// `n` arcs, each with an animated value of its own as its radius (a
+    /// plot's dots, each dimming or appearing on its own), decoded: the
+    /// cost of finding each value's slot as the drawing grows.
+    #[test]
+    #[ignore]
+    fn bench_canvas_decode_animated_slots() {
+        let rt = Runtime::new().unwrap();
+        let cx = Context::full(&rt).unwrap();
+        cx.with(|cx| {
+            for n in [1_000, 10_000, 40_000] {
+                // beginPath, arc(x, y, radius, 0, 2π), fill.
+                let list: Array = cx
+                    .eval(format!(
+                        "(() => {{ const out = []; for (let i = 0; i < {n}; i++) {{ out.push(7, 12, i, \
+                         i, {{ __av: i + 1 }}, 0, 6.28, false, 18, null, 'nonzero'); }} return out; }})()"
+                    ))
+                    .unwrap();
+                let reads = super::Reads::new();
+                let len = super::length(&list).unwrap();
+                let runs = if n > 10_000 { 3 } else { 10 };
+                let mut best = std::time::Duration::MAX;
+                for _ in 0..runs {
+                    let t = std::time::Instant::now();
+                    let records = super::JsList {
+                        array: list.clone(),
+                        len,
+                        reads: &reads,
+                    };
+                    let drawing = nsh_core::js::canvas::decode(&records, 0, len as usize).unwrap();
+                    assert_eq!(drawing.slots.len(), n);
+                    std::hint::black_box(drawing);
+                    best = best.min(t.elapsed());
+                }
+                eprintln!("decode {n} arcs, an animated value each: best {best:?}");
+            }
         });
     }
 

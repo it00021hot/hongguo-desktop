@@ -64,6 +64,8 @@ pub(crate) fn request(surface: &Rc<Surface>, id: u32, request: &FileRequest) {
 
 /// Runs `f` in a single-threaded COM apartment of this thread.
 pub(crate) fn with_com<T>(f: impl FnOnce() -> T) -> windows::core::Result<T> {
+    // Dialogs open on it.
+    let _cover = crate::headless::cover_thread();
     // SAFETY: COM is initialized for this thread and uninitialized after
     // `f`, which released every interface it made.
     unsafe {
@@ -185,9 +187,10 @@ unsafe fn show(dialog: &IFileDialog, owner: HWND) -> windows::core::Result<bool>
     }
 }
 
-/// `Picker.pickFiles`: the shell's open dialog for `request`, on a thread of
-/// its own as every request's; the files picked are read there and answer
-/// pick `id` as a root `Pick` event.
+/// `Picker.pickFiles` and `Picker.pickFolder`: the shell's open dialog for
+/// `request`, on a thread of its own as every request's; the files picked,
+/// or those in the folder picked, are read there and answer pick `id` as a
+/// root `Pick` event.
 pub(crate) fn pick_files(surface: &Rc<Surface>, id: u32, request: &FilePickRequest) {
     let mut control = None;
     surface.control(|c| control = Some(c.clone()));

@@ -51,6 +51,17 @@ pub trait HostInput: Sized {
     fn node(&self) -> Option<crate::NodeId> {
         None
     }
+    /// The value as JSON (`JSON.stringify`'s view of it): a drag's value
+    /// (`dragValue`). `None` where the host reads no JSON.
+    fn json(&self) -> Option<crate::JsonValue> {
+        None
+    }
+    /// The function this value is, kept for Rust to call later (a drop
+    /// destination's `canDrop`). `None` for another value, and where the
+    /// host keeps no functions.
+    fn callback(&self) -> Option<std::rc::Rc<dyn crate::element::CallbackHandle>> {
+        None
+    }
     /// The native animation node this value is (`AnimatedNode.__av`).
     fn animated_node(&self) -> Option<crate::animation::NodeId> {
         self.field("__av")
@@ -582,6 +593,8 @@ export interface KeyEvent {
   timestamp: number;
   /** Whether the platform cancelled this key release rather than ending the press normally (for example Android's `FLAG_CANCELED` or `onBackCancelled`). Always `false` on `onKeyDown`. */
   cancelled: boolean;
+  /** Whether an input method is composing when this transition happened (matching the W3C `KeyboardEvent.isComposing` flag). `false` when no composition is active. */
+  isComposing: boolean;
 }
 
 /** Where the core placed an overlay: the payload of `onPosition`. */
@@ -667,6 +680,10 @@ export interface PinchEvent {
 
 /** A mouse button (GPUI's `MouseButton`). */
 export type MouseButton = "left" | "right" | "middle" | "back" | "forward";
+
+/** A non-primary mouse button click: the payload of `onAuxClick` (`nsh_core::AuxClickEvent`). */
+export type AuxClickEvent = Pick<MouseEvent, "position" | "pagePosition" | "modifiers"> &
+  ({ button: Exclude<MouseButton, "left"> } | { button: "other"; nativeButton: number });
 
 /** The kind of pointer behind an event (the DOM's `pointerType`). */
 export type PointerType = "mouse" | "pen" | "touch";
@@ -839,6 +856,12 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         "A mouse button was released over the view (or a view inside it): which button (`e.button`), where, and with the modifiers. The primary button's release also reports `onPressUp`. Desktops, the terminal and the web; a release outside the view is not reported.",
     ),
     (
+        EventKind::AuxClick,
+        on::ALL,
+        "(e: AuxClickEvent) => void",
+        "A non-primary mouse button was pressed and released within the press slop without an existing action (such as a context menu or back navigation) taking either transition: which button (`e.button`, with `e.nativeButton` when `\"other\"`), where, and with the modifiers. Dispatched after `onMouseUp`, bubbling inside out from the nearest live view shared by the press and release hit paths to enabled listening ancestors. Desktops, the terminal and the web.",
+    ),
+    (
         EventKind::ContextMenu,
         on::ALL,
         "(e: ContextMenuEvent) => void",
@@ -861,6 +884,30 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         on::ALL,
         "(e: { uris: string[]; mimeTypes: string[]; pagePosition?: { x: number; y: number }; files: { file: File | null; name: string; type: string; size: number; status: \"read\" | \"tooLarge\" }[]; links: string[] }) => void",
         "Local file URLs or web links dropped on this destination (desktops, iOS, Android and the Web), with each one's MIME type by its name (`\"\"` when the name says none); `pagePosition`: where, in the window's coordinates as a mouse event's (macOS, Windows, Linux, iOS, Android and the Web; absent on the GPUI backend). On the Web `uris` is empty and `files` holds the dropped regular files with their contents (`status` `\"tooLarge\"` past 512 MiB a drop; at most 100); elsewhere `files` is empty. `links` holds the `http:` and `https:` links dropped (a link or an image dragged out of a web page), never in `uris`; an item also offered as a file arrives as that file only.",
+    ),
+    (
+        EventKind::DragEnter,
+        on::ALL,
+        "(e: { value: unknown }) => void",
+        "A drag this drop destination takes (`canDrop`) came over it; `data-drag-over:` styles it until it leaves.",
+    ),
+    (
+        EventKind::DragOver,
+        on::ALL,
+        "(e: { value: unknown; x: number; y: number; width: number; height: number }) => void",
+        "A drag this drop destination takes moved over it, and as it came: `x`, `y`, the pointer in logical points from the destination's top left corner as laid out (scrolling counted, its transforms not), in a box `width` by `height` (an insertion line goes before it while `y < height / 2`).",
+    ),
+    (
+        EventKind::DragLeave,
+        on::ALL,
+        "(e: { value: unknown }) => void",
+        "The drag left this drop destination without dropping on it: it moved away, ended elsewhere or was cancelled.",
+    ),
+    (
+        EventKind::Drop,
+        on::ALL,
+        "(e: { value: unknown; x: number; y: number; width: number; height: number }) => void",
+        "A drag this view takes was let go over it, with where (as `onDragOver`'s). Listening makes the view a drop destination; of nested destinations the innermost under the pointer that takes the value gets the drag.",
     ),
     (
         EventKind::Layout,
@@ -1016,6 +1063,12 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
     (EventKind::Refresh, on::SCROLL | on::LIST, "() => void", ""),
     (EventKind::LoadMore, on::LIST, "() => void", ""),
     (
+        EventKind::Prefetch,
+        on::LIST,
+        "(e: { first: number; last: number }) => void",
+        "Rows came within a few rows past those the list renders, in the direction it scrolls: items `first` to `last` (inclusive) are next, so warm their images or parse their text now. Each row once as it enters; one that leaves and comes back is reported again.",
+    ),
+    (
         EventKind::LoadMoreAtStart,
         on::LIST,
         "() => void",
@@ -1091,13 +1144,13 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::KeyDown,
         on::ALL,
         "(e: KeyEvent) => void",
-        "A hardware key went down on the focused view or a view inside it on desktop and Web. It bubbles to enabled listening ancestors within the same native window. `defaultPrevented` is the mounted `captureKeys` decision for this transition. A focused native input reports none, to itself or around it: it keeps the keys that edit it. Bind the keys a hidden input's component reacts to with `keymap.bind` and `forFocus` while it has the focus, or read `onKeyPress`.",
+        "A hardware key went down on the focused view or a view inside it on desktop and Web. It bubbles to enabled listening ancestors within the same native window. `defaultPrevented` is the mounted `captureKeys` decision for this transition. A focused native input reports only the keys it does not use (a function key, or Tab on a single-line input), to itself and around it: it keeps the keys that edit it. Bind the keys a hidden input's component reacts to with `keymap.bind` and `forFocus` while it has the focus, or read `onKeyPress`.",
     ),
     (
         EventKind::KeyUp,
         on::ALL,
         "(e: KeyEvent) => void",
-        "A hardware key came up on the focused view, with this transition's `defaultPrevented` decision and `cancelled` when the platform cancelled the release (for example Android's `FLAG_CANCELED`); it bubbles as `onKeyDown` does. A window that loses the focus invents no releases, so not every key down gets its up: when `lifecycle()` leaves `active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released. A focused native input reports none.",
+        "A hardware key came up on the focused view, with this transition's `defaultPrevented` decision and `cancelled` when the platform cancelled the release (for example Android's `FLAG_CANCELED`); it bubbles as `onKeyDown` does. A window that loses the focus invents no releases, so not every key down gets its up: when `lifecycle()` leaves `active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released. A focused native input reports only the keys it lets through, as `onKeyDown` says.",
     ),
     (
         EventKind::CompositionChange,
@@ -1110,6 +1163,12 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         on::INPUT,
         "(e: { size: Size }) => void",
         "The size of the text (at the input's width when `multiline`; one empty line's while it is empty, whatever its placeholder): grow a multiline input with it.",
+    ),
+    (
+        EventKind::ContentSizeChange,
+        on::LIST,
+        "(e: { size: Size }) => void",
+        "The list's laid-out content size changed (in points): reported at most once per commit without requiring a scroll, after visible rows finish measuring.",
     ),
     (
         EventKind::Message,
@@ -1146,13 +1205,31 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::Cancel,
         on::OVERLAY,
         "() => void",
-        "Escape or the Android back button, while this is the top overlay listening to it (it takes the key from the overlays below, the pages and `BackHandler`). A `Dialog` shown above takes the key first: this hears it once no dialog is above. Closing is the app's.",
+        "Escape or the Android back button, while this is the top overlay listening to it in its window (it takes the key from the overlays below, the pages and `BackHandler`; Escape pressed in another window goes to that window's). A `Dialog` shown above takes the key first: this hears it once no dialog is above. Closing is the app's.",
     ),
     (
         EventKind::DetentChange,
         on::MODAL,
         "(e: { detent: SheetDetent }) => void",
         "The user moved an iOS sheet to another of its `detents` (dragging it, its grabber, a scroll at its edge, a screen reader): set `detent` to it to keep the app's value in step.",
+    ),
+    (
+        EventKind::TransitionStart,
+        on::SCREEN,
+        "(e: { closing: boolean }) => void",
+        "The page started to come in (`closing` false: pushed) or go (`closing` true: popped, or a back gesture began). Followed by `onTransitionEnd`, or `onGestureCancel` when the user lets a back gesture go; a page that changes at once hears both together.",
+    ),
+    (
+        EventKind::TransitionEnd,
+        on::SCREEN,
+        "(e: { closing: boolean }) => void",
+        "The page finished coming in or going: its motion ended (`onDismiss` says its route is gone).",
+    ),
+    (
+        EventKind::GestureCancel,
+        on::SCREEN,
+        "(e: { closing: boolean }) => void",
+        "The user let a back gesture go without popping the page, which stays.",
     ),
     (
         EventKind::Position,
@@ -1192,6 +1269,7 @@ pub const INTERNAL_EVENTS: &[EventKind] = &[
     EventKind::Notification,
     EventKind::UrlScheme,
     EventKind::SecondInstance,
+    EventKind::ShareText,
     EventKind::Audio,
     EventKind::Window,
     EventKind::EditAction,

@@ -104,6 +104,11 @@ pub trait Host {
     fn run_posted(&self);
     /// Whether callbacks remain queued.
     fn has_posted(&self) -> bool;
+    /// Whether JS committed ops nothing has taken yet ([`Host::take_ops`]):
+    /// what a callback queued while the platform applied a batch.
+    fn has_pending_ops(&self) -> bool {
+        false
+    }
     /// Update the device environment.
     fn set_environment(&self, environment: &Environment);
     /// Update what the user last gave the surface input with
@@ -158,7 +163,7 @@ pub trait Host {
     fn stop(&self, reason: String);
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     static NEXT: RefCell<Option<Rc<dyn Host>>> = RefCell::new(None);
 }
 
@@ -322,6 +327,9 @@ impl Script {
     pub(crate) fn has_posted(&self) -> bool {
         self.0.has_posted()
     }
+    pub(crate) fn has_pending_ops(&self) -> bool {
+        self.0.has_pending_ops()
+    }
     // Browser timers and promise jobs run in the browser event loop, except
     // those of a realm on a manual clock, which the host keeps.
     pub(crate) fn next_timer(&self) -> Option<Instant> {
@@ -334,7 +342,8 @@ impl Script {
     pub(crate) fn wants_frame(&self) -> bool {
         self.0.wants_frame()
     }
-    pub(crate) fn run_frame(&self) {
+    // The browser's frames carry their own time (its rAF timestamp).
+    pub(crate) fn run_frame(&self, _: Instant) {
         self.0.run_frame();
     }
     pub(crate) fn set_environment(&self, value: &Environment) {
@@ -369,8 +378,14 @@ impl Script {
         self.0.fetch_refused(id, message, url);
     }
     pub(crate) fn collect_garbage(&self) {}
+    pub(crate) fn take_auto_gcs(&self) -> (u32, std::time::Duration) {
+        (0, std::time::Duration::ZERO)
+    }
     pub(crate) fn heap_usage(&self) -> (u64, u64) {
         (0, 0)
+    }
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        0
     }
     pub(crate) fn fatal(&self) -> Option<String> {
         self.0.fatal()

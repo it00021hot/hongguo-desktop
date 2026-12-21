@@ -109,9 +109,9 @@ public class NshView extends FrameLayout {
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
         android.view.MotionEvent t = mounter.keyboardTap(e);
         boolean tracking = touches.onTouch(t);
-        // A tracked finger went down: hear the rest of the gesture even if
-        // no view takes it.
-        boolean handled = super.dispatchTouchEvent(t) || tracking;
+        // A tracked finger went down, or one that holds glass: hear the rest
+        // of the gesture even if no view takes it.
+        boolean handled = super.dispatchTouchEvent(t) || tracking || mounter.holdsGlass();
         if (t != e) t.recycle();
         return handled;
     }
@@ -166,6 +166,19 @@ public class NshView extends FrameLayout {
     }
 
     private final Handler main = new Handler(Looper.getMainLooper());
+
+    /**
+     * Runs {@code r} on the UI thread, as an asynchronous message: after a view invalidates, ViewRootImpl holds
+     * ordinary messages behind a sync barrier until its next traversal, so a batch posted plainly would mount a frame
+     * late. Everything the engine sends goes this way, in the order it was sent (`appStopped` after the old app's
+     * batches, a host call after the batches before it).
+     */
+    private void toUi(Runnable r) {
+        android.os.Message m = android.os.Message.obtain(main, r);
+        m.setAsynchronous(true);
+        main.sendMessage(m);
+    }
+
     private ErrorListener errorListener;
     /** Where `asset:/…` files come from: an http base, a directory, or APK assets. */
     private volatile String assetHttp;
@@ -245,6 +258,11 @@ public class NshView extends FrameLayout {
                 mounter.components.put(name, c -> new RustComponent(this, handle, c, name));
             }
         }
+        // The app starts as the view is first sized, before its first layout
+        // reports the environment. In a window already open no insets come
+        // sooner either, and what an app reads once as it starts (`platform`)
+        // would keep the defaults: version 0, and a phone.
+        publishEnvironment(null);
     }
 
     /**
@@ -413,6 +431,23 @@ public class NshView extends FrameLayout {
      */
     public void setFontScale(float scale) {
         hostFontScale = scale;
+        publishEnvironment(getRootWindowInsets());
+    }
+
+    /**
+     * How many times as large as Android's density-independent pixels the
+     * apps are drawn (1, the default), as an interface zoom does: text,
+     * spacing, sizes, radii, borders, images and icons grow together, and the
+     * app lays out in a view that many times smaller (its breakpoints
+     * follow). With {@link #setFontScale} text grows by both. Views keep their
+     * state, focus and scroll positions; it applies at once and to every app
+     * loaded later.
+     *
+     * @param scale the scale, held to 0.5–3; one that is not finite and
+     *     positive is 1
+     */
+    public void setUiScale(float scale) {
+        hostUiScale = scale;
         publishEnvironment(getRootWindowInsets());
     }
 
@@ -634,6 +669,16 @@ public class NshView extends FrameLayout {
     }
 
     /**
+     * A component's {@link NshComponentContext#focusNext} / {@code focusPrevious}: any thread, as
+     * {@link #componentEvent}; the focus moves on the UI thread.
+     */
+    void componentFocusMove(int id, boolean forward) {
+        toUi(() -> {
+            if (handle != 0) mounter.focusFrom(id, forward);
+        });
+    }
+
+    /**
      * Handles the app's calls ({@code await host.call(name, data)}) and posts
      * ({@code host.post(name, data)}) of {@code name} on the UI thread,
      * replacing the handler it had; null removes it. The app's calls of a
@@ -689,6 +734,20 @@ public class NshView extends FrameLayout {
     }
 
     /**
+     * Hands the app text another app shared to it, as its {@code openText} event ({@code Application.on("openText")}):
+     * the text and the subject the sender gave it ({@code ""} for none). Text given before the app listens is kept
+     * until it does. UI thread.
+     *
+     * @param text the shared text
+     * @param subject the sender's subject, {@code ""} for none
+     */
+    public void openText(String text, String subject) {
+        if (text == null || text.isEmpty() || handle == 0) return;
+        mounter.eventMap(1, Native.SHARE_TEXT, new String[] {"text", "subject"},
+                new Object[] {text, subject == null ? "" : subject});
+    }
+
+    /**
      * Hands the app the URL {@code intent} carries, if it is an {@code ACTION_VIEW} intent with one ({@link #openUrl}).
      * The activity showing this view calls it from {@code onCreate} (with the launch intent, when it is not being
      * recreated) and {@code onNewIntent}.
@@ -703,7 +762,7 @@ public class NshView extends FrameLayout {
 
     /** A URL the app opens ({@code request}, answered once); called by libnsh on the engine thread. */
     void openUrlMessage(String url, long request) {
-        main.post(() -> {
+        toUi(() -> {
             OpenUrlHandler handler = openUrlHandler;
             boolean handled = false;
             try {
@@ -716,7 +775,7 @@ public class NshView extends FrameLayout {
 
     /** A call ({@code call} != 0) or post of the app; called by libnsh on the engine thread. */
     void hostMessage(String name, String json, long call) {
-        main.post(() -> {
+        toUi(() -> {
             HostHandler handler = hostHandlers.get(name);
             NshHostReply reply = new NshHostReply(call);
             if (handler == null) {
@@ -808,7 +867,7 @@ public class NshView extends FrameLayout {
      * before the new app's first batch.
      */
     void appStopped() {
-        main.post(() -> {
+        toUi(() -> {
             mounter.destroyComponents();
             mounter.cancelAnimations();
             endShaders();
@@ -838,6 +897,9 @@ public class NshView extends FrameLayout {
     public void onDescendantInvalidated(View child, View target) {
         super.onDescendantInvalidated(child, target);
         if (screen != null) screen.surfaceChanged();
+        // Backdrop needs API 31; checking first keeps older systems from loading it.
+        BackdropWatch.changed(this, target, android.os.Build.VERSION.SDK_INT >= 31
+                && target == Backdrop.inside && !Backdrop.any());
     }
 
     @Override
@@ -875,9 +937,13 @@ public class NshView extends FrameLayout {
     private final Runnable appFocusChanged = this::updateLifecycle;
     /** How long the keyboard's last move took (ms; `keyboardFrame().duration`). */
     long keyboardDuration = 250;
-    /** The host app's locale and text size ({@link #setLocale}, {@link #setFontScale}). */
+    /**
+     * The host app's locale, text size and UI scale ({@link #setLocale},
+     * {@link #setFontScale}, {@link #setUiScale}).
+     */
     private java.util.Locale hostLocale;
     private float hostFontScale;
+    private float hostUiScale = 1;
 
     @Override
     public WindowInsets onApplyWindowInsets(WindowInsets insets) {
@@ -1005,6 +1071,7 @@ public class NshView extends FrameLayout {
             android.text.format.DateFormat.is24HourFormat(getContext()) ? 1 : 0,
             // `network()`: the process's default network.
             network.kind, network.expensive ? 1 : 0, network.constrained ? 1 : 0,
+            hostUiScale,
         }, dark, locale.toLanguageTag(), timeZone,
                 // The user's list (an app's own language first, Android 13's
                 // per-app language included), after the embedding app's own.
@@ -1012,7 +1079,14 @@ public class NshView extends FrameLayout {
                 // The system's, whatever the embedding app's language: Android
                 // 14 keeps the first day of the week and the temperature unit
                 // in its extension.
-                java.util.Locale.getDefault(java.util.Locale.Category.FORMAT).toLanguageTag());
+                java.util.Locale.getDefault(java.util.Locale.Category.FORMAT).toLanguageTag(),
+                shortDatePattern(),
+                // `accentColor()`: the dynamic colors' primary in light and
+                // in dark (Material 3's tones 40 and 80), Android 12 on.
+                Build.VERSION.SDK_INT >= 31 ? new int[] {
+                    getContext().getColor(android.R.color.system_accent1_600),
+                    getContext().getColor(android.R.color.system_accent1_200),
+                } : null);
         // What the keyboard covers is measured once the app answered its height.
         if (settle) Native.settleKeyboard(handle);
         // Screens report their own insets only when their options change, so
@@ -1031,6 +1105,28 @@ public class NshView extends FrameLayout {
         if (modalKeyboard == px) return;
         modalKeyboard = px;
         publishEnvironment(getRootWindowInsets());
+    }
+
+    /** {@link #shortDatePattern}'s last answer, and the locales it was read for. */
+    private String shortDate = "";
+    private String shortDateLocales;
+
+    /**
+     * The user's short date format as a pattern (`localeSettings()`'s `shortDatePattern`):
+     * {@code DateFormat.getDateFormat}'s, which follows the system's date format setting where the
+     * system has one, else the locale's short date. Empty when it is no pattern. Read again only when
+     * the locales change, as the environment is published on every inset change.
+     */
+    private String shortDatePattern() {
+        String locales = java.util.Locale.getDefault(java.util.Locale.Category.FORMAT).toLanguageTag() + ";"
+                + getResources().getConfiguration().getLocales().toLanguageTags();
+        if (!locales.equals(shortDateLocales)) {
+            java.text.DateFormat format = android.text.format.DateFormat.getDateFormat(getContext());
+            shortDate = format instanceof java.text.SimpleDateFormat
+                    ? ((java.text.SimpleDateFormat) format).toPattern() : "";
+            shortDateLocales = locales;
+        }
+        return shortDate;
     }
 
     /** The system's time zone's ID (`localeSettings()`'s `timeZone`). */
@@ -1474,9 +1570,9 @@ public class NshView extends FrameLayout {
     private final android.graphics.Rect sightRect = new android.graphics.Rect();
 
     /**
-     * Which of the shader views {@code ids} can be seen: shown, and not
-     * entirely clipped away by an ancestor (scrolled out of a scroll view).
-     * Called by libnsh on the UI thread during {@link Native#tick}.
+     * Which of the shader or GPU views {@code ids} can be seen: shown, and
+     * not entirely clipped away by an ancestor (scrolled out of a scroll
+     * view). Called by libnsh on the UI thread during {@link Native#tick}.
      */
     boolean[] shadersInSight(int[] ids) {
         boolean[] shown = new boolean[ids.length];
@@ -1514,27 +1610,39 @@ public class NshView extends FrameLayout {
      * plain post would register the callback one vsync late and drop a frame.
      */
     void requestJsFrame() {
-        android.os.Message request = android.os.Message.obtain(main, postJsFrame);
-        request.setAsynchronous(true);
-        main.sendMessage(request);
+        toUi(postJsFrame);
+    }
+
+    private final Runnable gpuFrames = () -> {
+        if (handle != 0) requestFrames();
+    };
+
+    /**
+     * A GPU view's renderer has frames or events for the UI thread while no
+     * frame is asked for (libnsh's render thread): the next display frame
+     * takes them. Asynchronous, as {@link #requestJsFrame}; a window that
+     * does not show parks it ({@link #requestFrames}).
+     */
+    void gpuReady() {
+        toUi(gpuFrames);
     }
 
     void submit(byte[] ops, Object[] objects, long seq) {
-        main.post(() -> {
+        toUi(() -> {
             if (handle != 0) mounter.apply(ops, objects, seq);
         });
     }
 
     /** The engine handled the keyboard's move: the batches the app answered with are posted before this. */
     void keyboardSettled() {
-        main.post(() -> {
+        toUi(() -> {
             if (handle != 0) mounter.keyboardSettled();
         });
     }
 
     /** The app's functions for the UI thread wait in Rust: run them after the batches before. */
     void runMainThreadTasks() {
-        main.post(() -> {
+        toUi(() -> {
             if (handle != 0) Native.runMainThreadTasks(handle);
         });
     }
@@ -1555,7 +1663,7 @@ public class NshView extends FrameLayout {
 
     void reportError(String message) {
         android.util.Log.e("nsh", message);
-        main.post(() -> {
+        toUi(() -> {
             if (errorListener != null) errorListener.onError(message);
         });
     }
@@ -1658,7 +1766,7 @@ public class NshView extends FrameLayout {
 
     /** Development: a status line over the app, or none. */
     void devStatus(String text) {
-        main.post(() -> {
+        toUi(() -> {
             if (text == null) {
                 if (status != null) removeView(status);
                 status = null;
@@ -1684,7 +1792,7 @@ public class NshView extends FrameLayout {
      * none. With {@code prose} the message wraps to the screen; otherwise its lines are kept
      * (code frames, stack traces) and it scrolls sideways. */
     void devError(String title, String message, boolean prose) {
-        main.post(() -> {
+        toUi(() -> {
             if (errorView != null) removeView(errorView);
             errorView = null;
             if (title == null) return;

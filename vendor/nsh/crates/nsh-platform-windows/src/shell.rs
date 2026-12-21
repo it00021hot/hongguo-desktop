@@ -23,8 +23,8 @@ use std::cell::Cell;
 
 use nsh_core::{
     desktop::{
-        Backdrop, CloseReason, ProgressState, ResizeEdge, TitleBarOptions, TitleBarStyle,
-        WindowAttributes, WindowControl, WindowFrameStyle, WindowKind, WindowLevel,
+        Backdrop, CloseReason, ProgressState, ResizeEdge, TitleBarControls, TitleBarOptions,
+        TitleBarStyle, WindowAttributes, WindowControl, WindowFrameStyle, WindowKind, WindowLevel,
         WindowPointerEvents, WindowProgress, WindowRequest,
     },
     geometry::{Edges, Points, Size},
@@ -177,8 +177,12 @@ impl Attrs {
 }
 
 /// The caption buttons a hidden title bar draws, from the right: close,
-/// maximize (when it can), minimize (when it can).
+/// maximize (when it can), minimize (when it can); none when the app draws
+/// its own (`controls: "app"`).
 pub(crate) fn caption_buttons(attrs: &Attrs) -> Vec<u32> {
+    if attrs.title_bar.controls == TitleBarControls::App {
+        return Vec::new();
+    }
     let mut buttons = vec![HTCLOSE];
     if attrs.can_maximize() {
         buttons.push(HTMAXBUTTON);
@@ -219,6 +223,27 @@ pub(crate) fn styles(kind: WindowKind, attrs: &Attrs, owned: bool) -> (u32, u32)
     };
     if attrs.resizable {
         style |= WS_THICKFRAME.0;
+    }
+    if attrs.frameless()
+        && attrs.shadow
+        && !attrs.transparent
+        && matches!(
+            kind,
+            WindowKind::Normal | WindowKind::Dialog | WindowKind::Panel
+        )
+    {
+        // DWM gives a window without a frame style no shadow, rounded
+        // corners or border. `WS_CAPTION` (not `WS_THICKFRAME`, which
+        // would let Snap resize it) keeps them; `WM_NCCALCSIZE` still
+        // makes the whole window client area, and the hit test and
+        // `SC_SIZE` keep it from being resized. Windows also animates
+        // only a captioned window as it is maximized, restored and
+        // minimized: a normal one is an overlapped window then, as one
+        // with a hidden title bar.
+        style |= WS_CAPTION.0;
+        if kind == WindowKind::Normal {
+            style &= !WS_POPUP.0;
+        }
     }
     if attrs.minimizable {
         style |= WS_MINIMIZEBOX.0;
@@ -609,14 +634,14 @@ impl Shell {
 
 // --- On the native window ---------------------------------------------------------------
 
-/// The level's place in the z-order: floating windows (and those above the
-/// taskbar, which Windows has no level of its own for) are topmost, the
-/// desktop's icons' level the bottom of the normal windows.
+/// The level's place in the z-order. Floating, above-Dock and screen-saver
+/// windows are all topmost on Win32. The desktop icon level is the bottom
+/// of the normal windows.
 fn level_order(level: WindowLevel) -> HWND {
     match level {
-        WindowLevel::Normal => HWND_NOTOPMOST,
-        WindowLevel::Floating | WindowLevel::AboveDock => HWND_TOPMOST,
+        WindowLevel::Floating | WindowLevel::AboveDock | WindowLevel::ScreenSaver => HWND_TOPMOST,
         WindowLevel::DesktopIcon => HWND_BOTTOM,
+        _ => HWND_NOTOPMOST,
     }
 }
 
@@ -962,8 +987,42 @@ pub(crate) fn set_color_scheme(surface: &Surface, hwnd: HWND, scheme: Appearance
         Appearance::Light => false,
         _ => crate::system::dark(surface),
     };
-    crate::window::set_dark_title_bar(hwnd, dark);
+    if crate::window::set_dark_title_bar(hwnd, dark) {
+        refresh_backdrop(hwnd);
+    }
     crate::window::invalidate(hwnd);
+}
+
+/// Sets the window's system backdrop again after its dark mode changed.
+/// DWM tints Mica and Acrylic for the dark mode the window had when the
+/// backdrop was set, and keeps that tint (until the material is set again,
+/// as on a maximize) while the frame already follows. Setting the same
+/// type again changes nothing, so the backdrop goes by way of none.
+fn refresh_backdrop(hwnd: HWND) {
+    let Some(shell) = crate::window::shell(hwnd) else {
+        return;
+    };
+    for kind in backdrop_refresh(system_backdrop(shell.attrs().backdrop)) {
+        // SAFETY: an i32-sized attribute value; fails quietly where the
+        // system lacks it.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &kind as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+    }
+}
+
+/// The `DWMWA_SYSTEMBACKDROP_TYPE` values that set system backdrop
+/// `backdrop` again: none, then its own; nothing when there is none.
+fn backdrop_refresh(backdrop: Backdrop) -> Vec<i32> {
+    match backdrop {
+        Backdrop::None => Vec::new(),
+        backdrop => vec![backdrop_type(Backdrop::None), backdrop_type(backdrop)],
+    }
 }
 
 /// Draws window `hwnd` (its caption buttons) dark: the app's scheme.
@@ -1104,6 +1163,10 @@ fn request_attention(hwnd: HWND, critical: bool) {
         uCount: if critical { 0 } else { 3 },
         dwTimeout: 0,
     };
+    // A headless app has no taskbar button to flash.
+    if crate::headless::is_enabled() {
+        return;
+    }
     // SAFETY: a valid structure for a live window.
     let _ = unsafe { FlashWindowEx(&info) };
 }
@@ -1117,6 +1180,66 @@ mod tests {
 
     use super::*;
 
+    /// A frameless window that cannot be resized keeps DWM's shadow,
+    /// corners and border (#6329): a frame style, yet all client area and
+    /// no resize border.
+    #[test]
+    fn a_frameless_fixed_window_keeps_its_shadow_and_stays_fixed() {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                GetClientRect, GetWindowRect, HTCLIENT, SW_SHOWNOACTIVATE, SendMessageW,
+                ShowWindow, WM_NCHITTEST,
+            },
+        };
+        let surface = Surface::new(Default::default());
+        let hwnd = crate::window::create(&surface, "NSH #6329", (360, 240), None, false).unwrap();
+        let mut diff = WindowAttributes::default();
+        diff.frame = Some(WindowFrameStyle::None);
+        diff.resizable = Some(false);
+        diff.shadow = Some(true);
+        apply(&surface, hwnd, &diff);
+        // SAFETY: plain calls and queries on the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // Kept open a while to look at (`NSH_TEST_HOLD_MS`).
+            if let Ok(ms) = std::env::var("NSH_TEST_HOLD_MS") {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+                };
+                let end = std::time::Instant::now()
+                    + std::time::Duration::from_millis(ms.parse().unwrap());
+                while std::time::Instant::now() < end {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            assert_ne!(style & WS_CAPTION.0, 0, "a frame style for the shadow");
+            assert_eq!(style & WS_THICKFRAME.0, 0, "no resize border");
+            let (mut outer, mut inner) = (RECT::default(), RECT::default());
+            let _ = GetWindowRect(hwnd, &mut outer);
+            let _ = GetClientRect(hwnd, &mut inner);
+            assert_eq!(outer.right - outer.left, inner.right, "no frame width");
+            assert_eq!(outer.bottom - outer.top, inner.bottom, "no caption");
+            // The edges and corners answer the client area: nothing resizes.
+            for (x, y) in [
+                (outer.left, outer.top),
+                (outer.right - 1, outer.bottom - 1),
+                (outer.left, (outer.top + outer.bottom) / 2),
+                ((outer.left + outer.right) / 2, outer.bottom - 1),
+            ] {
+                let at = LPARAM(((y as u16 as isize) << 16) | x as u16 as isize);
+                let code = SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(at)).0 as u32;
+                assert_eq!(code, HTCLIENT, "({x}, {y})");
+            }
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
     #[test]
     fn a_hidden_window_takes_and_leaves_the_topmost_levels() {
         let surface = Surface::new(Default::default());
@@ -1124,7 +1247,11 @@ mod tests {
         // SAFETY: a plain query on the test's own window.
         let topmost =
             || unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
-        for level in [WindowLevel::Floating, WindowLevel::AboveDock] {
+        for level in [
+            WindowLevel::Floating,
+            WindowLevel::AboveDock,
+            WindowLevel::ScreenSaver,
+        ] {
             set_level(hwnd, level);
             assert!(topmost(), "{level:?} makes the window topmost");
             set_level(hwnd, WindowLevel::Normal);
@@ -1177,6 +1304,20 @@ mod tests {
     }
 
     #[test]
+    fn a_frameless_normal_window_keeps_its_caption_for_the_animations() {
+        let mut attrs = Attrs::of_kind(WindowKind::Normal);
+        attrs.frame = WindowFrameStyle::None;
+        let (style, _) = styles(WindowKind::Normal, &attrs, false);
+        assert_eq!(style & WS_CAPTION.0, WS_CAPTION.0);
+        assert_eq!(style & WS_POPUP.0, 0);
+
+        attrs.transparent = true;
+        let (style, _) = styles(WindowKind::Normal, &attrs, false);
+        assert_ne!(style & WS_POPUP.0, 0, "see-through: no caption");
+        assert_eq!(style & WS_CAPTION.0, 0);
+    }
+
+    #[test]
     fn attributes_change_the_styles() {
         let mut attrs = Attrs::of_kind(WindowKind::Normal);
         let mut diff = WindowAttributes::default();
@@ -1185,6 +1326,20 @@ mod tests {
         let (style, _) = styles(WindowKind::Normal, &attrs, false);
         assert_eq!(style & (WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0), 0);
         assert_ne!(style & WS_MINIMIZEBOX.0, 0);
+
+        // Frameless and not resizable, with a shadow: a frame style for
+        // DWM's shadow, corners and border, but no resize border.
+        let mut diff = WindowAttributes::default();
+        diff.frame = Some(WindowFrameStyle::None);
+        attrs.merge(&diff);
+        let (style, _) = styles(WindowKind::Normal, &attrs, false);
+        assert_ne!(style & WS_CAPTION.0, 0, "keeps the shadow");
+        assert_eq!(style & WS_THICKFRAME.0, 0, "not resizable");
+        let mut diff = WindowAttributes::default();
+        diff.shadow = Some(false);
+        attrs.merge(&diff);
+        let (style, _) = styles(WindowKind::Normal, &attrs, false);
+        assert_eq!(style & (WS_CAPTION.0 | WS_THICKFRAME.0), 0, "bare");
 
         // An owned window asked into the taskbar.
         let mut dialog = Attrs::of_kind(WindowKind::Dialog);
@@ -1255,6 +1410,17 @@ mod tests {
         assert!(!bare_when_zoomed(&attrs), "the system's, over a backdrop");
         attrs.frame = WindowFrameStyle::None;
         assert!(bare_when_zoomed(&attrs), "frameless");
+    }
+
+    #[test]
+    fn a_backdrop_is_set_again_by_way_of_none() {
+        assert!(backdrop_refresh(Backdrop::None).is_empty());
+        for backdrop in [Backdrop::Window, Backdrop::Sidebar, Backdrop::Popover] {
+            assert_eq!(
+                backdrop_refresh(backdrop),
+                [backdrop_type(Backdrop::None), backdrop_type(backdrop)]
+            );
+        }
     }
 
     #[test]
@@ -1436,5 +1602,21 @@ mod tests {
             caption_buttons(&Attrs::default()),
             vec![HTCLOSE, HTMAXBUTTON, HTMINBUTTON]
         );
+    }
+
+    #[test]
+    fn app_drawn_controls_draw_no_caption_buttons() {
+        let shell = Shell::new(WindowKind::Normal);
+        let mut bar = TitleBarOptions::default();
+        bar.style = TitleBarStyle::Hidden;
+        bar.controls = TitleBarControls::App;
+        let mut diff = WindowAttributes::default();
+        diff.title_bar = Some(bar);
+        shell.merge(&diff);
+        let attrs = shell.attrs();
+        assert!(attrs.hidden_title_bar());
+        assert!(caption_buttons(&attrs).is_empty());
+        // The buttons' meaning stays: the app's own close still asks.
+        assert!(attrs.closable && attrs.minimizable && attrs.can_maximize());
     }
 }

@@ -2,9 +2,9 @@
 
 Source: https://github.com/longbridge/nsh
 
-Release: v0.9.0
+Release: v0.10.1
 
-Commit: 24aaed6cad66d4456cbaae5145694dd9c1aafae0
+Commit: b799cb02bf7b01ffec81b2d2df6b42fee56f9b74
 
 The source snapshot keeps all upstream crates, workspace metadata and licenses,
 compile-time fixtures, and workspace member examples. The website and unrelated
@@ -83,7 +83,7 @@ directory; staging runs before desktop archives or Apple signing. Android uses
 the supplied dex/library directory and its optional manifest/resources/assets, while
 NSH still assembles, aligns and signs APK/AAB output. `android.activity` selects
 the embedding activity. Missing outputs or ABIs are fatal. This project-specific
-extension is not part of upstream 0.9.0; users must build this CLI. It preserves
+extension is not part of upstream 0.10.1; users must build this CLI. It preserves
 custom JNI components and static-codec relinking without maintaining a second
 packager or production signing pipeline. `android.abis` supplies the default ABI
 list and `nativeHost.displayNames` holds localized product names; UI catalogs and

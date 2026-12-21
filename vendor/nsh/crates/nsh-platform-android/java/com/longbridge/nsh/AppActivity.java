@@ -9,6 +9,7 @@ import android.os.Bundle;
 public final class AppActivity extends Activity {
     private NshView view;
     private ShareReceiver shares;
+    private final SamsungPen samsungPen = new SamsungPen();
 
     /** Created by the system from the manifest. */
     public AppActivity() {}
@@ -22,6 +23,12 @@ public final class AppActivity extends Activity {
             this.view = view;
             this.shares = shares;
         }
+    }
+
+    /** The S Pen's side button on Samsung devices, as the standard stylus button ({@link SamsungPen}). */
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        return samsungPen.dispatch(e, super::dispatchTouchEvent);
     }
 
     @Override
@@ -87,7 +94,7 @@ public final class AppActivity extends Activity {
 
     private void handleIntent(Intent intent, boolean firstDelivery) {
         if (ShareReceiver.isShare(intent)) {
-            if (firstDelivery) shares.handle(this, intent, view::openUrl);
+            if (firstDelivery) shares.handle(this, intent, view::openUrl, view::openText);
             return;
         }
         view.handleNotificationIntent(intent);

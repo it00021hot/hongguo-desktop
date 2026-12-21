@@ -82,7 +82,7 @@ Windows 程序未做 Authenticode 签名。macOS 使用 ad hoc 签名，未经 A
 
 ## 开发与打包
 
-桌面界面使用 NSH 0.9.0，业务内核使用 Rust。准备 Rust 1.99.1 和对应平台 SDK 后，在仓库根构建固定版本的 NSH CLI。
+桌面界面使用 NSH 0.10.1，业务内核使用 Rust。准备 Rust 1.99.1 和对应平台 SDK 后，在仓库根构建固定版本的 NSH CLI。
 
 ```sh
 cargo build --locked --manifest-path vendor/nsh/Cargo.toml -p nsh-cli --target-dir target/nsh-cli
@@ -95,7 +95,7 @@ nsh run crates/hongguo-nsh
 nsh check crates/hongguo-nsh
 ```
 
-macOS 本地开发也可用 `make dev`，它会配置 VVdeC 的等待策略。打包使用 `nsh package crates/hongguo-nsh --target <目标>`，目标可选 `macos`、`windows`、`android`、`ios` 或 `ios-simulator`。Windows 安装器需要 Inno Setup。
+macOS 本地开发也可用 `make dev`，它会配置 VVdeC 的等待策略。打包使用 `nsh package crates/hongguo-nsh --target <目标>`，目标可选 `macos`、`windows`、`android`、`ios` 或 `ios-simulator`；macOS 传 `--sign -` 做 ad hoc 签名并生成更新归档。Windows 安装器需要 Inno Setup。
 
 构建会校验并解包仓库随附的编解码 SDK。构建、打包和 `make lint` 无需 Node.js 或 npm。应用元数据和平台配置位于 [nsh.json](crates/hongguo-nsh/nsh.json)。
 

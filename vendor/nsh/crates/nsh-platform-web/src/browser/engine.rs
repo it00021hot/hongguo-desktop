@@ -101,6 +101,9 @@ impl Host for Runtime {
                         {
                             events::video_load(fields)?
                         }
+                        (_, EventPayload::Drag(drag)) => {
+                            events::drag_event(&self.bindings, event, drag)?
+                        }
                         _ => events::payload(&self.bindings, payload)?,
                     },
                 ])
@@ -153,6 +156,7 @@ impl Host for Runtime {
                 prop,
                 key,
                 value,
+                inline,
                 func,
             } => self.event(
                 "render",
@@ -165,6 +169,8 @@ impl Host for Runtime {
                         // Whether the value (an array) is the function's
                         // arguments: an `InContext`'s.
                         Value(if value.spread() { 3 } else { 2 }),
+                        // Whether the holder is an inline `text` span (`renderInline`).
+                        Value(if inline { 3 } else { 2 }),
                     ];
                     // The function the component holds itself, else none
                     // (JS calls the prop's).
@@ -219,6 +225,9 @@ impl Host for Runtime {
     fn has_posted(&self) -> bool {
         self.bindings.posts.borrow().has_calls()
     }
+    fn has_pending_ops(&self) -> bool {
+        !self.bindings.ops.borrow().is_empty()
+    }
     fn set_environment(&self, e: &Environment) {
         super::set_apple_keyboard(e.apple_keyboard);
         let data = serde_json::json!({
@@ -231,6 +240,7 @@ impl Host for Runtime {
             "titleBar":{"height":e.title_bar.top.0,"left":e.title_bar.left.0,"right":e.title_bar.right.0},
             "keyboard":{"height":e.keyboard_height.0,"duration":e.keyboard_duration},
             "colorScheme":if e.color_scheme==nsh_engine::ColorScheme::Dark {"dark"}else{"light"},
+            "accentColor":e.accent_color.map(|c| serde_json::json!({"light":c.light.to_hex(),"dark":c.dark.to_hex()})),
             "fontScale":e.font_scale,"rtl":e.rtl,"reduceMotion":e.reduce_motion,"pixelRatio":e.pixel_ratio,
             "screenReader":e.screen_reader,"locale":e.locale.as_str(),"host":e.host,"lifecycle":e.lifecycle.name(),
             "shaders":e.shaders,"wakeCount":e.wake_count,
@@ -243,7 +253,7 @@ impl Host for Runtime {
             "localeSettings":{
                 "languages":e.locale_settings.languages.iter().map(|l| l.as_str().to_owned()).collect::<Vec<_>>(),
                 "timeZone":e.locale_settings.time_zone.as_str(),
-                "hourCycle":e.locale_settings.hour_cycle.name(),"firstDayOfWeek":e.locale_settings.first_day_of_week.number(),
+                "hourCycle":e.locale_settings.hour_cycle.name(),"shortDatePattern":e.locale_settings.short_date_pattern.as_str(),"firstDayOfWeek":e.locale_settings.first_day_of_week.number(),
                 "measurementSystem":e.locale_settings.measurement_system.name(),"temperatureUnit":e.locale_settings.temperature_unit.name()
             },
             "platform":{"name":e.platform_name(),"os":"web","version":e.os_version.0,"idiom":format!("{:?}",e.reported_idiom()).to_lowercase(),"desktop":e.desktop(),"appleKeyboard":e.apple_keyboard}

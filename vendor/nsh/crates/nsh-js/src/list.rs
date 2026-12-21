@@ -46,6 +46,7 @@ const FORWARDED: &[&str] = &[
     "refreshIndicator",
     "onLoadMore",
     "onLoadMoreAtStart",
+    "onPrefetch",
     "onScrollEnd",
     "scrollValue",
     "keyboardDismissMode",
@@ -70,11 +71,13 @@ const FORWARDED: &[&str] = &[
     "wheelLineHeight",
     "contentInset",
     "scrollbarInset",
+    "fadingEdgeLength",
     "contentOffset",
     "keyboardShouldPersistTaps",
     "scrollEventThrottle",
     "disableIntervalMomentum",
     "onScroll",
+    "onContentSizeChange",
     "onScrollDragStart",
     "onScrollDragEnd",
     "onMomentumStart",
@@ -108,6 +111,7 @@ pub(crate) const ITEMS_PROPS: &[&str] = &[
     "each",
     "children",
     "keyExtractor",
+    "estimatedItemSize",
     "stickyHeaderIndices",
     "initialScrollIndex",
     "initialScrollAtEnd",
@@ -1020,7 +1024,7 @@ unsafe extern "C" fn items_run(
         } else {
             None
         };
-        let indices: Vec<JsValue> = match lists(cx).map.borrow_mut().get_mut(&list_id) {
+        let indices: Vec<(usize, JsValue)> = match lists(cx).map.borrow_mut().get_mut(&list_id) {
             Some(d) => {
                 d.last_len = next_len;
                 d.last_is_array = next_is_array;
@@ -1028,8 +1032,10 @@ unsafe extern "C" fn items_run(
                     d.diffs.push(Rc::clone(diff));
                     d.cells
                         .iter()
-                        .flatten()
-                        .map(|c| qjs::JS_DupValue(cx, c.index))
+                        .enumerate()
+                        .filter_map(|(slot, c)| {
+                            c.as_ref().map(|c| (slot, qjs::JS_DupValue(cx, c.index)))
+                        })
                         .collect()
                 } else {
                     Vec::new()
@@ -1038,25 +1044,56 @@ unsafe extern "C" fn items_run(
             None => Vec::new(),
         };
         if let Some(diff) = computed_diff {
-            // Where each cell's row is now (a removed row's cell keeps
-            // its index until it is bound), via `ListDiff::new_indices_of`
+            // Where each cell's row is now, via `ListDiff::new_indices_of`
             // without forcing `diff.runs()` / `longest_increasing`.
             let olds: Vec<Option<u32>> = indices
                 .iter()
-                .map(|&index| {
+                .map(|&(_, index)| {
                     reactive::peek_number(cx, index)
                         .filter(|&i| i >= 0.0)
                         .map(|i| i as u32)
                 })
                 .collect();
             let news = new_indices_of(&diff, &olds);
-            for ((index, old), new) in indices.into_iter().zip(olds).zip(news) {
-                if let (Some(old), Some(new)) = (old, new)
-                    && new != old
-                {
-                    reactive::set_signal(cx, index, qjs::JS_NewFloat64(new as f64));
+            let mut taken: Vec<u32> = news.iter().copied().flatten().collect();
+            taken.sort_unstable();
+            // A removed row's cell keeps its index until it is bound, and
+            // reads the row now there, unless a cell moved there with that
+            // row: then it lets its content go, as the core expects
+            // (`ListState::adopt_orphans`), or the row would live in two
+            // cells.
+            let mut gone = Vec::new();
+            for (((slot, index), old), new) in indices.into_iter().zip(olds).zip(news) {
+                match (old, new) {
+                    (Some(old), Some(new)) if new != old => {
+                        reactive::set_signal(cx, index, qjs::JS_NewFloat64(new as f64));
+                    }
+                    (Some(old), None)
+                        if i64::from(old) < old_len.min(next_len)
+                            && taken.binary_search(&old).is_ok() =>
+                    {
+                        gone.push(slot);
+                    }
+                    _ => {}
                 }
                 qjs::JS_FreeValue(cx, index);
+            }
+            for slot in gone {
+                let taken = lists(cx).map.borrow_mut().get_mut(&list_id).and_then(|d| {
+                    let cell = d.cells.get_mut(slot)?.take()?;
+                    Some((cell, qjs::JS_DupValue(cx, d.node)))
+                });
+                let Some((cell, list_node)) = taken else {
+                    continue;
+                };
+                reactive::dispose_owner(cx, cell.owner);
+                let removed = dom::remove_node(cx, list_node, cell.node);
+                qjs::JS_FreeValue(cx, list_node);
+                qjs::JS_FreeValue(cx, cell.node);
+                qjs::JS_FreeValue(cx, cell.index);
+                if let Err(error) = removed {
+                    return error;
+                }
             }
         }
         next.into_raw()
@@ -2398,6 +2435,12 @@ export interface ListProps<T> extends Omit<ViewProps, "children" | "ref">, Scrol
   onLoadMoreAtStart?: () => void;
   /** How close to the start (in viewports) `onLoadMoreAtStart` fires; default 1. */
   loadMoreAtStartThreshold?: number;
+  /** Rows came within a few rows past those the list renders, in the direction it
+   * scrolls: items `first` to `last` (inclusive) are next, so warm their images
+   * (`Image.prefetch`) or parse their text now. Each row once as it enters the
+   * lookahead; one that leaves and comes back is reported again, and a change of the
+   * items starts over. An idle list reports nothing. */
+  onPrefetch?: (e: { first: number; last: number }) => void;
   ref?: ListRef | ((node: ListRef) => void);
   /** Renders one row. Called once per recycled cell; `item` and `index`
    * change when the cell is reused for another item. */
@@ -2407,7 +2450,7 @@ export interface ListProps<T> extends Omit<ViewProps, "children" | "ref">, Scrol
 /** What an app passes to a Rust component that lays out a list of rows
  * (an `Items` prop): the data and the rows; the component decides the
  * layout. */
-export type ListItemsProps<T> = Pick<ListProps<T>, "each" | "children" | "keyExtractor" | "stickyHeaderIndices" | "initialScrollIndex" | "initialScrollAtEnd" | "onViewableItemsChange" | "viewabilityConfig" | "refreshing" | "onRefresh" | "onLoadMore" | "loadMoreThreshold" | "header" | "footer" | "empty">;
+export type ListItemsProps<T> = Pick<ListProps<T>, "each" | "children" | "keyExtractor" | "estimatedItemSize" | "stickyHeaderIndices" | "initialScrollIndex" | "initialScrollAtEnd" | "onViewableItemsChange" | "viewabilityConfig" | "refreshing" | "onRefresh" | "onLoadMore" | "loadMoreThreshold" | "header" | "footer" | "empty">;
 "#;
 
 #[cfg(test)]

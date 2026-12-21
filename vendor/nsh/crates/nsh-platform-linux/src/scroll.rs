@@ -20,12 +20,14 @@
 
 use std::rc::Rc;
 
-use gtk4::{self as gtk, gdk, glib, graphene, prelude::*};
+use gtk4::{self as gtk, gdk, glib, graphene, gsk, prelude::*};
 use nsh_core::{
-    Command, EventKind, EventPayload, Point, Points, ScrollBehavior, Size, StickyCell, ViewKind,
+    Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size, StickyCell,
+    ViewKind,
     geometry::{Percentage, Radians, point},
-    scroll::{self as shared, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState},
+    scroll::{self as shared, EdgeFade, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState},
 };
+use rustc_hash::FxHashSet;
 
 use crate::{
     surface::{Next, Surface},
@@ -109,6 +111,7 @@ impl ScrollHost for Host<'_> {
     fn relayout(&self) {
         self.view.invalidate_culled();
         self.view.queue_allocate();
+        pin_sticky(self.surface, self.view);
     }
 
     fn redraw(&self) {
@@ -240,35 +243,51 @@ pub(crate) fn pin_animated_sticky(surface: &Surface) {
     }
 }
 
+/// Whether scroll view `view` currently has any sticky cells.
+pub(crate) fn has_sticky(view: &NshView) -> bool {
+    view.state()
+        .scroll
+        .as_ref()
+        .is_some_and(|s| !s.sticky.is_empty())
+}
+
 /// Keeps the sticky cells last among `view`'s children, so they draw (and
 /// take pointers) above the other cells.
-fn front_sticky(view: &NshView) {
+pub(crate) fn front_sticky(view: &NshView) {
     let cells = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
         if s.sticky.is_empty() {
             return;
         }
+        let sticky_set = (s.sticky.len() > 8).then(|| {
+            s.sticky
+                .iter()
+                .map(|c| c.cell)
+                .collect::<FxHashSet<NodeId>>()
+        });
         let is_sticky = |w: &gtk::Widget| {
-            w.downcast_ref::<NshView>()
-                .is_some_and(|v| s.sticky.iter().any(|c| c.cell == v.id()))
+            w.downcast_ref::<NshView>().is_some_and(|v| {
+                let id = v.id();
+                match &sticky_set {
+                    Some(set) => set.contains(&id),
+                    None => s.sticky.iter().any(|c| c.cell == id),
+                }
+            })
         };
-        // Reorder only when a sticky cell is not among the last children.
-        let mut at_end = 0;
-        let mut child = view.last_child();
-        while let Some(w) = child.filter(is_sticky) {
-            at_end += 1;
-            child = w.prev_sibling();
-        }
+        // Reorder only when a non-sticky child follows a sticky cell.
         let mut cells = Vec::new();
+        let mut needs_reorder = false;
         let mut child = view.first_child();
         while let Some(w) = child {
             child = w.next_sibling();
             if is_sticky(&w) {
                 cells.push(w);
+            } else if !cells.is_empty() {
+                needs_reorder = true;
             }
         }
-        if at_end == cells.len() {
+        if !needs_reorder {
             return;
         }
         cells
@@ -276,12 +295,6 @@ fn front_sticky(view: &NshView) {
     for cell in cells {
         cell.insert_before(view, None::<&gtk::Widget>);
     }
-}
-
-/// A child was inserted into scroll view `view` (mounting): new cells must
-/// not cover the pinned ones.
-pub(crate) fn child_inserted(view: &NshView) {
-    front_sticky(view);
 }
 
 // Mount items.
@@ -309,17 +322,24 @@ pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>)
     shared::content(&Host::new(surface, view), size);
 }
 
+/// The scroll view's frame changed size (nothing for other views).
+pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
+    shared::resized(&Host::new(surface, view));
+}
+
 /// `ScrollBy`.
 pub(crate) fn scroll_by(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
     shared::scroll_by(&Host::new(surface, view), point(Points(dx), Points(dy)));
 }
 
-/// `StickyCells`.
-pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCell>) {
+/// `StickyCells`. Returns whether `view` now has any sticky cells (caller
+/// defers [`front_sticky`] to the end of the batch).
+pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCell>) -> bool {
+    let has_sticky = !cells.is_empty();
     let old = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
-            return;
+            return false;
         };
         std::mem::replace(&mut s.sticky, cells)
     };
@@ -337,13 +357,19 @@ pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCel
             });
         }
     }
-    front_sticky(view);
     pin_sticky(surface, view);
+    has_sticky
 }
 
 /// `ScrollBehavior`.
 pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollBehavior) {
+    let fade = view.state().scroll.as_ref().map(|s| s.behavior.fading_edge);
     shared::behavior(&Host::new(surface, view), behavior);
+    // The fade is drawn from the behavior alone: the shared logic has
+    // nothing to move or lay out for it, so it is redrawn here.
+    if fade.is_some_and(|f| f != behavior.fading_edge) {
+        view.queue_draw();
+    }
 }
 
 /// `Refreshing`.
@@ -406,6 +432,91 @@ pub(crate) fn thumb_move(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32
 /// The grabbed indicator was let go.
 pub(crate) fn thumb_end(surface: &Rc<Surface>, view: &NshView) {
     shared::thumb_end(&Host::new(surface, view));
+}
+
+/// Gradient stops of an edge fade: `(opacity, position)` pairs ([`fade_stops`]).
+pub(crate) type FadeStops = [(f32, f32); 4];
+
+/// A content fade: whether it runs horizontally, its length and its stops.
+pub(crate) type ContentFade = (bool, f32, FadeStops);
+
+/// The `(opacity, position)` stops of the mask that fades a scroll view's
+/// content at the ends of its axis (`fadingEdgeLength`), as it is
+/// scrolled now, with the axis (`true` along x) and the viewport's length
+/// along it: positions run over the viewport from the view's own edges
+/// (not the content inset). `None` when neither end fades, so nothing is
+/// pushed.
+pub(crate) fn content_fade(state: &ViewState) -> Option<ContentFade> {
+    let s = state.scroll.as_ref()?;
+    let fade = s.behavior.fading_edge;
+    if fade.is_none() {
+        return None;
+    }
+    let size = state.frame.size;
+    let max = s.max(size);
+    let (viewport, max, offset) = if s.horizontal {
+        (size.width, max.x, s.x)
+    } else {
+        (size.height, max.y, s.y)
+    };
+    let (start, end) = shared::fading_edges(fade, viewport, viewport + max, offset);
+    Some((
+        s.horizontal,
+        viewport.0,
+        fade_stops(start, end, viewport.0)?,
+    ))
+}
+
+/// The mask's `(opacity, position)` stops over a viewport `viewport` long:
+/// the edge's opacity at each end, full opacity `length` points in. `None`
+/// when neither end shows a fade.
+pub(crate) fn fade_stops(start: EdgeFade, end: EdgeFade, viewport: f32) -> Option<FadeStops> {
+    if !(start.is_visible() || end.is_visible()) || viewport <= 0.0 {
+        return None;
+    }
+    // Each length is at most half the viewport, so the stops stay in order.
+    let at = |length: Points| (length.0 / viewport).clamp(0.0, 0.5);
+    Some([
+        (start.edge_opacity(), 0.0),
+        (1.0, at(start.length)),
+        (1.0, 1.0 - at(end.length)),
+        (end.edge_opacity(), 1.0),
+    ])
+}
+
+/// Whether `child` of scroll view `state` is chrome over its viewport, not
+/// content: the built-in scroll bar the core places last in the view,
+/// which it pins to the viewport on both axes (the only cells pinned so).
+/// The fade leaves it alone, as it does the indicator.
+pub(crate) fn pinned_to_viewport(state: &ViewState, child: NodeId) -> bool {
+    state
+        .scroll
+        .as_ref()
+        .is_some_and(|s| s.sticky.iter().any(|c| c.pinned && c.cell == child))
+}
+
+/// Masks what follows with `fade` ([`content_fade`]) over a view `size`
+/// large, until the matching pop.
+pub(crate) fn push_fade(
+    snapshot: &gtk::Snapshot,
+    (horizontal, length, stops): ContentFade,
+    size: (f32, f32),
+) {
+    let end = if horizontal {
+        graphene::Point::new(length, 0.0)
+    } else {
+        graphene::Point::new(0.0, length)
+    };
+    let stops =
+        stops.map(|(opacity, at)| gsk::ColorStop::new(at, gdk::RGBA::new(0.0, 0.0, 0.0, opacity)));
+    snapshot.push_mask(gsk::MaskMode::Alpha);
+    snapshot.append_linear_gradient(
+        &graphene::Rect::new(0.0, 0.0, size.0, size.1),
+        &graphene::Point::new(0.0, 0.0),
+        &end,
+        &stops,
+    );
+    snapshot.pop();
 }
 
 /// Draws a scroll view's indicator, over its content (inside its clip),
@@ -681,7 +792,7 @@ fn key_pressed(
     let Some(view) = target else {
         return false;
     };
-    shared::key_scroll(&Host::new(surface, &view), m, false);
+    shared::desktop_key_scroll(&Host::new(surface, &view), m, false);
     true
 }
 
@@ -736,6 +847,67 @@ mod tests {
     use nsh_core::scroll::KEY_LINE;
 
     use super::*;
+
+    #[test]
+    fn fade_stops_run_from_each_edge_opacity_to_full_over_its_length() {
+        let edge = |length: f32, strength: f32| EdgeFade {
+            length: Points(length),
+            strength,
+        };
+        assert_eq!(fade_stops(edge(0.0, 0.0), edge(0.0, 0.0), 100.0), None);
+        // Grown in at the start only: the end stays opaque.
+        assert_eq!(
+            fade_stops(edge(20.0, 0.5), edge(10.0, 0.0), 100.0),
+            Some([(0.5, 0.0), (1.0, 0.2), (1.0, 0.9), (1.0, 1.0)])
+        );
+        assert_eq!(
+            fade_stops(edge(20.0, 1.0), edge(10.0, 1.0), 100.0),
+            Some([(0.0, 0.0), (1.0, 0.2), (1.0, 0.9), (0.0, 1.0)])
+        );
+        assert_eq!(fade_stops(edge(20.0, 1.0), edge(0.0, 0.0), 0.0), None);
+    }
+
+    #[test]
+    fn the_content_fade_follows_the_offset_and_leaves_the_pinned_bar_out() {
+        crate::gtk_test::run(|| {
+            let view = NshView::new(2, ViewKind::Scroll);
+            {
+                let mut state = view.state_mut();
+                state.frame = crate::gtk_test::frame(0.0, 0.0, 200.0, 100.0);
+                let s = state.scroll.as_mut().unwrap();
+                s.content = nsh_core::geometry::size(Points(200.0), Points(300.0));
+            }
+            assert_eq!(content_fade(&view.state()), None, "no fade set");
+            view.state_mut()
+                .scroll
+                .as_mut()
+                .unwrap()
+                .behavior
+                .fading_edge = nsh_core::FadingEdge::both(Points(20.0));
+            // At the top: only the bottom fades, over the view's height.
+            assert_eq!(
+                content_fade(&view.state()),
+                Some((
+                    false,
+                    100.0,
+                    [(1.0, 0.0), (1.0, 0.2), (1.0, 0.8), (0.0, 1.0)]
+                ))
+            );
+            // Half the length down: the top fade is half grown in.
+            view.state_mut().scroll.as_mut().unwrap().y = Points(10.0);
+            assert_eq!(content_fade(&view.state()).unwrap().2[0], (0.5, 0.0));
+
+            let mut bar = StickyCell::default();
+            bar.cell = 6;
+            bar.pinned = true;
+            view.state_mut().scroll.as_mut().unwrap().sticky = vec![sticky_cell(4, 0.0, 50.0), bar];
+            assert!(
+                !pinned_to_viewport(&view.state(), 4),
+                "a sticky header is content"
+            );
+            assert!(pinned_to_viewport(&view.state(), 6), "the built-in bar");
+        });
+    }
 
     #[test]
     fn scroll_keys() {
@@ -828,5 +1000,263 @@ mod tests {
                 Some((0.0, 50.0))
             );
         });
+    }
+
+    fn sticky_cell(cell: nsh_core::NodeId, start: f32, end: f32) -> StickyCell {
+        let mut s = StickyCell::default();
+        s.cell = cell;
+        s.start = Points(start);
+        s.end = Points(end);
+        s
+    }
+
+    #[test]
+    fn sticky_cells_stay_on_top_after_batch_inserts() {
+        use nsh_core::{MountItem, NodeId, ROOT_ID};
+
+        use crate::gtk_test::{run, surface, view};
+
+        run(|| {
+            let surface = surface();
+            let apply_batch = |items: &[MountItem]| {
+                let mut mounter = surface.mounter.borrow_mut();
+                for item in items {
+                    mounter.apply(&surface, item);
+                }
+                mounter.end_batch(&surface);
+            };
+            let child_ids = |scroll: &NshView| -> Vec<NodeId> {
+                let mut ids = Vec::new();
+                let mut cur = scroll.first_child();
+                while let Some(w) = cur {
+                    if let Some(v) = w.downcast_ref::<NshView>() {
+                        ids.push(v.id());
+                    }
+                    cur = w.next_sibling();
+                }
+                ids
+            };
+
+            // Mount scroll view 2 with sticky header 10, normal row 11, and built-in bar 12.
+            apply_batch(&[
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::Scroll,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Create {
+                    id: 10,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 2,
+                    child: 10,
+                    before: None,
+                },
+                MountItem::Create {
+                    id: 11,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 2,
+                    child: 11,
+                    before: None,
+                },
+                MountItem::Create {
+                    id: 12,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 2,
+                    child: 12,
+                    before: None,
+                },
+                MountItem::StickyCells {
+                    id: 2,
+                    cells: vec![sticky_cell(10, 0.0, 200.0), sticky_cell(12, 0.0, 1000.0)],
+                },
+            ]);
+            let scroll = view(&surface, 2);
+            assert_eq!(child_ids(&scroll), vec![11, 10, 12]);
+
+            // Insert new rows before the bar and at the end in one batch: sticky cells stay on
+            // top in their relative order, with the bar last.
+            apply_batch(&[
+                MountItem::Create {
+                    id: 13,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 2,
+                    child: 13,
+                    before: Some(12),
+                },
+                MountItem::Create {
+                    id: 14,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 2,
+                    child: 14,
+                    before: None,
+                },
+                MountItem::Create {
+                    id: 15,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 2,
+                    child: 15,
+                    before: None,
+                },
+            ]);
+            assert_eq!(child_ids(&scroll), vec![11, 13, 14, 15, 10, 12]);
+
+            // Clearing StickyCells leaves future inserts in normal order.
+            apply_batch(&[
+                MountItem::StickyCells {
+                    id: 2,
+                    cells: Vec::new(),
+                },
+                MountItem::Create {
+                    id: 16,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 2,
+                    child: 16,
+                    before: None,
+                },
+            ]);
+            assert_eq!(child_ids(&scroll), vec![11, 13, 14, 15, 10, 12, 16]);
+        });
+    }
+
+    #[test]
+    #[ignore = "benchmark: sticky scroll batch inserts"]
+    fn bench_sticky_insert_batch() {
+        use std::time::Instant;
+
+        use nsh_core::{MountItem, NodeId, ROOT_ID};
+
+        use crate::gtk_test::{run, surface, view};
+
+        let ran = run(|| {
+            let apply_batch = |surface: &Rc<Surface>, items: &[MountItem]| {
+                let mut mounter = surface.mounter.borrow_mut();
+                for item in items {
+                    mounter.apply(surface, item);
+                }
+                mounter.end_batch(surface);
+            };
+            let run_case = |rows: usize, stickies: usize, append_rows: usize, warm: bool| {
+                let surface = surface();
+                let mut init = vec![
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                ];
+                let mut cells = Vec::with_capacity(stickies);
+                for s in 0..stickies {
+                    let id = 10 + s as NodeId;
+                    init.push(MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    });
+                    init.push(MountItem::Insert {
+                        parent: 2,
+                        child: id,
+                        before: None,
+                    });
+                    cells.push(sticky_cell(id, (s * 200) as f32, ((s + 1) * 200) as f32));
+                }
+                init.push(MountItem::StickyCells { id: 2, cells });
+                apply_batch(&surface, &init);
+
+                let base = 10 + stickies as NodeId;
+                let mut batch = Vec::with_capacity(rows * 2);
+                for i in 0..rows {
+                    let id = base + i as NodeId;
+                    batch.push(MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    });
+                    batch.push(MountItem::Insert {
+                        parent: 2,
+                        child: id,
+                        before: None,
+                    });
+                }
+                // Cold: no spare widgets, as when a batch comes before the
+                // main thread was idle. Warm: the spares made while idle.
+                if warm {
+                    crate::view::fill_spares();
+                } else {
+                    crate::view::drop_spares();
+                }
+                let t0 = Instant::now();
+                apply_batch(&surface, &batch);
+                let mount_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+                let scroll = view(&surface, 2);
+                let mut last = scroll.last_child();
+                for expected in (10..10 + stickies as NodeId).rev() {
+                    let got = last
+                        .as_ref()
+                        .and_then(|w| w.downcast_ref::<NshView>())
+                        .map(NshView::id);
+                    assert_eq!(got, Some(expected));
+                    last = last.and_then(|w| w.prev_sibling());
+                }
+
+                let mut append = Vec::with_capacity(append_rows * 2);
+                let append_base = base + rows as NodeId;
+                for i in 0..append_rows {
+                    let id = append_base + i as NodeId;
+                    append.push(MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    });
+                    append.push(MountItem::Insert {
+                        parent: 2,
+                        child: id,
+                        before: None,
+                    });
+                }
+                if !warm {
+                    crate::view::drop_spares();
+                }
+                let t1 = Instant::now();
+                apply_batch(&surface, &append);
+                let append_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                (mount_ms, append_ms)
+            };
+
+            // Warm up GTK types once.
+            let _ = run_case(20, 4, 10, false);
+            for warm in [false, true] {
+                for (rows, stickies, append_rows) in [(1_000, 20, 200), (2_000, 20, 200)] {
+                    let (mount_ms, append_ms) = run_case(rows, stickies, append_rows, warm);
+                    let spares = if warm { "warm" } else { "cold" };
+                    println!(
+                        "linux_gtk rows={rows} sticky={stickies} spares={spares} mount_ms={mount_ms:.3} append_{append_rows}_ms={append_ms:.3}"
+                    );
+                }
+            }
+        });
+        assert!(
+            ran.is_some(),
+            "GTK display required (run under xvfb-run -a)"
+        );
     }
 }

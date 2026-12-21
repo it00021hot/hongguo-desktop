@@ -82,14 +82,27 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
     let live = s.live.get_or_insert_with(Box::default);
     f(live);
     if live.ticking() {
-        // The tick drops it once idle.
+        // A transition can join an already capped keyframe animation.
+        surface.uncap();
     } else if live.idle() {
         s.live = None;
     } else {
         live.set_ticking(true);
         drop(s);
         let view = view.clone();
-        surface.on_frame(move |surface, now| tick(surface, &view, now * 1000.0));
+        surface.on_frame(move |surface, now| {
+            let next = tick(surface, &view, now * 1000.0);
+            if !matches!(next, Next::Done)
+                && let Some(hz) = view
+                    .state()
+                    .live
+                    .as_ref()
+                    .and_then(|live| live.frame_rate())
+            {
+                surface.cap_frame(hz);
+            }
+            next
+        });
     }
 }
 
@@ -286,7 +299,11 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
         }
         let was_pure = live.pure_translation(&s.style).is_some();
         // Finishing clears `ticking`: being done drops the frame client.
-        let step = live.step(now, &mut s.frame, &mut s.style);
+        let step = if surface.display_frame() {
+            live.step_frame(now, &mut s.frame, &mut s.style)
+        } else {
+            live.step(now, &mut s.frame, &mut s.style)
+        };
         let still_pure = live.idle() || live.pure_translation(&s.style).is_some();
         let deadline = live.deadline(now);
         if !live.idle() {

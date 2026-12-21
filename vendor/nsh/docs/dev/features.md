@@ -14,7 +14,7 @@ The large optional parts of a native runtime are Cargo features of the platform 
 | `math` | RaTeX, the KaTeX fonts | A formula shows as its TeX (a warning naming the feature is logged once), or as the app's `renderMath` |
 | `zlib` | the JS module `zlib` (implies `js`) | Importing it fails |
 | `crypto` | the JS module `crypto`, Web Crypto's globals (implies `js`) | Importing it fails |
-| `websocket` | the native WebSocket client: tokio-tungstenite, rustls, the platform verifier (webpki-roots on Android) | `connect` of `websocket` rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` |
+| `websocket` | the native WebSocket client and the global `WebSocket`: tokio-tungstenite, rustls, the platform verifier (the system trust store) | `connect` of `websocket` rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` |
 | `updater` | `nsh/updater`'s checks, downloads and installs (nsh-updater) | On native platforms `checkForUpdate` and `checkForPackage` reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`, naming the feature, when the app ships an `"updater"` configuration, and find none without one (as with the feature); downloads and installs reject |
 | `svg` | resvg, usvg, tiny-skia (SVG images) | `asset!`/`assets!` of an SVG file fails the build naming the feature; an SVG loaded at run time (URL, bytes) shows nothing and its load fails naming the feature |
 | `net` | ureq and rustls: `fetch` and remote images (Linux, Windows, TUI, GPUI; macOS, iOS and Android use the system's HTTP) | `fetch` rejects; `<Image>` shows files, assets and inline data only |
@@ -51,12 +51,23 @@ What is kept:
 - `js`, `net`, `svg`, `webp` (Linux, Windows): always kept, since a URL or an image's format comes from data;
 - everything is kept when the bundle computes an import (`import(name)`), or when it could not be analyzed.
 
+The parts of `nsh/base` a release runner registers follow the same imports (`native_features::part_gates`). A desktop
+runner also keeps `text_view` when the bundle may call `promptForUpdate`, or the app's own Rust code spells
+`prompt_for_update` (`rust_app.rs` `rust_code_use`): that part's setup installs the prompt's window (`nsh-base`'s
+`updater_prompt.rs`, which shows the notes in a `TextView`), and without it the core asks in the system's alert.
+
 What only the app's Rust code or a dynamic access needs, it keeps in `nsh.json`: `"features": ["plot"]`. Rust code that
 depends on `nsh-base` with its default features keeps them through Cargo's feature unification anyway. Development
 hosts and `nsh run` always have everything, except Linux's `webview` for an app with Rust crates of its own, whose
 development host is built on this machine: it builds WebKitGTK only when the bundle spells `webview`, the app's Rust
 code spells `WebView` or `web_view`, or `nsh.json` keeps it (`rust_app.rs` `dev_host_web_view`). A `WebView` added
 while `nsh run` is running shows a placeholder, with a warning, until `nsh run` starts again. The web links per app by what it imports (`docs/dev/browser-js-size.md`).
+
+A host reports the parts whose absence makes a package fail to load (`nsh/base`'s `editor`, `diff`, `rich-editor`,
+`plot`, `term`, `emoji-picker`; the `zlib` and `crypto` modules; `nsh-extra`'s modules as `extra-<module>`) in its
+profile (`nsh_engine::host_profile`, [signed-packages.md](signed-packages.md)). A part is named after the gate a bundle
+links it by (`nsh_part_rich_editor`: `rich-editor`), not after a Cargo feature: the `editor` feature has two parts. A
+new such part goes in `nsh_engine::HOST_PARTS`, and the part's registration records it with `Registry::provides`.
 
 A part that is off leaves `nsh_base` altogether, so Rust using it does not compile. JS fails at load: `Could not find
 export 'Editor' in module 'nsh/base'`. Nothing checks at build time that an app's imports match its runtime's features,
@@ -87,3 +98,8 @@ its local path dependencies are read), goes in `"features"` or the app's own dep
 app's manifest builds only what that manifest names (`svg`): add features there to try shaders, formulas or the emoji
 picker without `nsh run`. `nsh-base`'s defaults stay on in the template, so its
 Rust API compiles as before; an app that writes `nsh-base = { …, default-features = false }` drops those parts too.
+
+A Rust app's runners register `nsh/base`'s core part alone (`rust_app.rs` `rust_sets`), since the app makes each
+component by type, in development as in a package. The Linux, macOS and Windows runners add `text_view` when the app's
+code spells `prompt_for_update` (`rust_code_use`): that part's setup installs the prompt's window, and without it the
+core asks in the system's alert, as it always does on iOS and Android.

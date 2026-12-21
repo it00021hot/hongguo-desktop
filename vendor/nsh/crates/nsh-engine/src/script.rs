@@ -13,6 +13,10 @@ pub(crate) struct SystemConfig {
     /// Read by QuickJS's host only: nothing updates on the web (`nsh/updater`).
     #[cfg_attr(not(feature = "js-core"), allow(dead_code))]
     pub(crate) updater: Option<std::sync::Arc<dyn nsh_core::runtime::UpdaterHost>>,
+    /// The run's extensions, which the updater reports too: marked failed
+    /// as their activation throws. Read by QuickJS's host only.
+    #[cfg_attr(not(feature = "js-core"), allow(dead_code))]
+    pub(crate) extensions: crate::ExtensionStates,
     /// The core's address, which every VM reads (`UrlScheme.url()`).
     pub(crate) app_url: nsh_core::url_scheme::AppUrlCell,
     pub(crate) data_dir: Option<std::path::PathBuf>,
@@ -50,6 +54,7 @@ pub(crate) use crate::browser::Script;
 mod imp {
     use std::{
         cell::{Cell, RefCell},
+        collections::HashMap,
         rc::Rc,
         sync::{
             Arc,
@@ -78,6 +83,62 @@ mod imp {
         package: Option<Arc<PackageInfo>>,
         /// Told of fatal errors ([`Bundle::trial`]).
         trial: Option<Arc<dyn crate::Trial>>,
+        /// The trials of the extensions on trial, by id: told of their
+        /// activation's failure and of fatal errors in their code
+        /// ([`crate::LaunchedExtension::trial`]).
+        extension_trials: Rc<HashMap<String, Arc<dyn crate::Trial>>>,
+    }
+
+    /// Gives the VM the run's extensions (`nsh/extensions`) and what to do
+    /// when one fails to activate: mark it failed, tell its trial, report.
+    fn start_extensions(
+        host: &Host,
+        bundle: &Bundle,
+        states: &crate::ExtensionStates,
+        symbolicator: &Rc<RefCell<Symbolicator>>,
+        trials: &Rc<HashMap<String, Arc<dyn crate::Trial>>>,
+        sink: &Rc<dyn MountSink>,
+        stop: &Arc<AtomicBool>,
+    ) {
+        for extension in &bundle.extensions {
+            if let Some(map) = &extension.source_map {
+                symbolicator
+                    .borrow_mut()
+                    .add(&nsh_core::js::extension_chunk(&extension.id), map.clone());
+            }
+        }
+        let list = states.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        host.set_extensions(list);
+        let (states, map, trials, sink, stop, package) = (
+            states.clone(),
+            symbolicator.clone(),
+            trials.clone(),
+            sink.clone(),
+            stop.clone(),
+            bundle.package.clone(),
+        );
+        host.set_extension_failure_handler(Rc::new(move |id, text| {
+            if let Some(info) = states
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter_mut()
+                .find(|info| info.id == id)
+            {
+                info.state = nsh_core::runtime::ExtensionState::Failed;
+            }
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let message = map.borrow_mut().rewrite(text);
+            log::error!(target: "js", "extension {id} failed to activate: {message}");
+            let error = AppError::new(AppErrorKind::Uncaught, &message)
+                .with_package(package.clone())
+                .with_extension(Some(id.to_owned()));
+            if let Some(trial) = trials.get(id) {
+                trial.failed(&error);
+            }
+            sink.report(&error);
+        }));
     }
 
     impl Script {
@@ -102,6 +163,30 @@ mod imp {
             sink: Rc<dyn MountSink>,
             system: super::SystemConfig,
         ) -> Option<(Script, u128)> {
+            // A signed package whose requirements this host does not meet
+            // (a Rust nshm it does not link, or links at an incompatible or
+            // older version, a runtime part it was built without) runs none
+            // of its code: it would fail to link, or show nothing where
+            // those components go.
+            if let Some(requirements) = &bundle.requirements
+                && let Err(unmet) = crate::host_profile(ui_sets).check(requirements)
+            {
+                let name = bundle.package.as_ref().map_or_else(String::new, |p| {
+                    format!("package {} build {}: ", p.id, p.build)
+                });
+                let message = format!("{name}{unmet}");
+                log::error!("{message}");
+                let error = AppError::new(AppErrorKind::Load, &message)
+                    .with_package(bundle.package.clone());
+                // The launcher checks the same requirements with the profile
+                // of these UI sets, so a package on trial lands here only
+                // when an embedder runs other sets than it launched with.
+                if let Some(trial) = &bundle.trial {
+                    trial.failed(&error);
+                }
+                sink.report(&error);
+                return None;
+            }
             let options = HostOptions {
                 limits,
                 harden: bundle.policy.harden,
@@ -139,17 +224,34 @@ mod imp {
             let request = exit_requested.clone();
             host.set_exit_handler(Rc::new(move |_code| request.set(true)));
             let symbolicator = Rc::new(RefCell::new(Symbolicator::from_bundle(bundle)));
+            let extension_trials: Rc<HashMap<String, Arc<dyn crate::Trial>>> = Rc::new(
+                bundle
+                    .extensions
+                    .iter()
+                    .filter_map(|e| Some((e.id.clone(), e.trial.clone()?)))
+                    .collect(),
+            );
             let (map, errors, stopping) = (symbolicator.clone(), sink.clone(), stop.clone());
             let package = bundle.package.clone();
+            let trials = extension_trials.clone();
             host.set_error_handler(Box::new(move |err| {
                 if stopping.load(Ordering::Relaxed) {
                     return;
                 }
+                // Attributed before the stack is mapped to the sources,
+                // which drops the module names.
+                let extension = crate::error::extension_in_stack(&err.message);
                 let message = map.borrow_mut().rewrite(&err.message);
                 log::error!(target: "js", "uncaught exception: {message}");
-                errors.report(
-                    &AppError::new(AppErrorKind::Uncaught, &message).with_package(package.clone()),
-                );
+                let error = AppError::new(AppErrorKind::Uncaught, &message)
+                    .with_package(package.clone())
+                    .with_extension(extension);
+                // An extension on trial that throws out of its own code has
+                // not proved it runs; the app's trial is not told.
+                if let Some(trial) = error.extension.as_ref().and_then(|id| trials.get(id)) {
+                    trial.failed(&error);
+                }
+                errors.report(&error);
             }));
             // Unhandled rejections are logged only, as browsers do: the
             // app's error handler and the overlay get exceptions.
@@ -185,6 +287,15 @@ mod imp {
                 info.build = Some(package.build);
                 host.set_package_app_info(info);
             }
+            start_extensions(
+                &host,
+                bundle,
+                &system.extensions,
+                &symbolicator,
+                &extension_trials,
+                &sink,
+                &stop,
+            );
             let script = Script {
                 host,
                 exit_requested,
@@ -192,11 +303,24 @@ mod imp {
                 stop,
                 package: bundle.package.clone(),
                 trial: bundle.trial.clone(),
+                extension_trials,
             };
             // The chunks that come with the bundle: the entry may import
             // them statically, `import()` without waiting.
             for chunk in bundle.chunks.iter() {
                 script.chunk(Ok(chunk.clone()));
+            }
+            // The extensions' code: `nsh/extensions` imports it.
+            for extension in &bundle.extensions {
+                let id = nsh_core::js::extension_chunk(&extension.id);
+                match &extension.code {
+                    BundleCode::Source(code) => script.host.add_chunk_source(&id, code.clone()),
+                    // SAFETY: the launcher verified the extension's package
+                    // (`LaunchedExtension::code`), as a package's bundle.
+                    BundleCode::Bytecode(bytes) => unsafe {
+                        script.host.add_chunk_bytecode(&id, bytes.clone())
+                    },
+                }
             }
             let start = Instant::now();
             let loaded: Result<(), JsError> = match &bundle.code {
@@ -221,13 +345,22 @@ mod imp {
             if self.stop.load(Ordering::Relaxed) {
                 return;
             }
+            let extension = crate::error::extension_in_stack(message);
             let message = self.symbolicator.borrow_mut().rewrite(message);
             log::error!(target: "js", "{what}: {message}");
-            let error = AppError::new(kind, &message).with_package(self.package.clone());
-            if let Some(trial) = &self.trial
-                && error.is_fatal()
-            {
-                trial.failed(&error);
+            let error = AppError::new(kind, &message)
+                .with_package(self.package.clone())
+                .with_extension(extension);
+            if error.is_fatal() {
+                // An extension's error fails its trial only: the app's
+                // code did not fail.
+                let trial = match &error.extension {
+                    Some(id) => self.extension_trials.get(id),
+                    None => self.trial.as_ref(),
+                };
+                if let Some(trial) = trial {
+                    trial.failed(&error);
+                }
             }
             sink.report(&error);
         }
@@ -330,6 +463,10 @@ mod imp {
             self.host.has_posted()
         }
 
+        pub(crate) fn has_pending_ops(&self) -> bool {
+            self.host.has_pending_ops()
+        }
+
         pub(crate) fn next_timer(&self) -> Option<Instant> {
             self.host.next_timer()
         }
@@ -346,8 +483,8 @@ mod imp {
             self.host.wants_frame()
         }
 
-        pub(crate) fn run_frame(&self) {
-            self.host.run_frame();
+        pub(crate) fn run_frame(&self, at: Instant) {
+            self.host.run_frame_at(at);
         }
 
         pub(crate) fn set_environment(&self, environment: &Environment) {
@@ -398,8 +535,16 @@ mod imp {
             self.host.collect_garbage();
         }
 
+        pub(crate) fn take_auto_gcs(&self) -> (u32, std::time::Duration) {
+            self.host.take_auto_gcs()
+        }
+
         pub(crate) fn heap_usage(&self) -> (u64, u64) {
             self.host.heap_usage()
+        }
+
+        pub(crate) fn heap_bytes(&self) -> u64 {
+            self.host.heap_bytes()
         }
 
         pub(crate) fn fatal(&self) -> Option<String> {
@@ -519,6 +664,10 @@ mod stub {
             match *self {}
         }
 
+        pub(crate) fn has_pending_ops(&self) -> bool {
+            match *self {}
+        }
+
         pub(crate) fn next_timer(&self) -> Option<Instant> {
             match *self {}
         }
@@ -535,7 +684,7 @@ mod stub {
             match *self {}
         }
 
-        pub(crate) fn run_frame(&self) {
+        pub(crate) fn run_frame(&self, _: Instant) {
             match *self {}
         }
 
@@ -587,7 +736,15 @@ mod stub {
             match *self {}
         }
 
+        pub(crate) fn take_auto_gcs(&self) -> (u32, std::time::Duration) {
+            match *self {}
+        }
+
         pub(crate) fn heap_usage(&self) -> (u64, u64) {
+            match *self {}
+        }
+
+        pub(crate) fn heap_bytes(&self) -> u64 {
             match *self {}
         }
 

@@ -9,7 +9,7 @@
 //! Native animation items stay in Rust ([`crate::animation::UiAnimation`]); the DOM
 //! gets their results each frame.
 
-use std::{cell::RefCell, fmt::Write as _};
+use std::{cell::RefCell, fmt::Write as _, sync::Arc};
 
 use nsh_core::{
     BorderStyle, ClipInset, Color, Command, EventKind, EventMask, Filter, FontSmoothing, Gradient,
@@ -18,6 +18,7 @@ use nsh_core::{
     Transform, TransformKind, TransitionProps, ViewKind, ViewProps, ViewStyle, WebSource,
     element::PropEnum,
     geometry::{DefiniteLength, Percentage, REM_SIZE, Radians, Size, relative},
+    shader::ShaderLayer,
 };
 use rustc_hash::FxHashMap;
 
@@ -29,6 +30,8 @@ mod input;
 pub(crate) struct Out {
     pub(crate) s: String,
     first: bool,
+    /// The classes this batch releases, `,"name"` each (`Out::finish`).
+    released: String,
 }
 
 impl Out {
@@ -36,6 +39,7 @@ impl Out {
         Out {
             s: String::from("["),
             first: true,
+            released: String::new(),
         }
     }
 
@@ -92,6 +96,14 @@ impl Out {
     }
 
     pub(crate) fn finish(mut self) -> String {
+        CLASSES.with(|c| c.borrow_mut().release_unused(&mut self.released));
+        if !self.released.is_empty() {
+            // Last: the batch's items no longer use them.
+            let released = std::mem::take(&mut self.released);
+            self.item("uncss");
+            self.s.push_str(&released);
+            self.end();
+        }
         self.s.push(']');
         self.s
     }
@@ -104,6 +116,20 @@ impl Out {
     pub(crate) fn animation(&mut self, id: u32, prop: &str, value: &str) {
         self.item("a").num(id).str(prop).str(value).end();
     }
+
+    /// A view's bound opacity and transform handed to the compositor:
+    /// `["w", id, start, ms, keyframes]`, sampled from `start` (the frame
+    /// time, ms) for `ms`; `ms` 0 cancels it.
+    pub(crate) fn handoff(&mut self, id: u32, start: f64, ms: f64, keyframes: &str) {
+        self.item("w").num(id).num(start).num(ms);
+        self.s.push(',');
+        self.s.push_str(if keyframes.is_empty() {
+            "null"
+        } else {
+            keyframes
+        });
+        self.end();
+    }
 }
 
 /// New classes a view may define before its styles get rules of their own,
@@ -111,13 +137,164 @@ impl Out {
 /// text every frame) must not grow the stylesheet by a rule a frame.
 const OWN_RULES_AFTER: u8 = 16;
 
-/// The style classes defined in the page.
+/// Shared classes no view uses that stay defined (a view that takes one
+/// again costs nothing) until they outnumber the used ones and this many.
+const KEEP_UNUSED: usize = 256;
+
+/// The style classes defined in the page, and which of them each view uses.
 #[derive(Default)]
 struct Classes {
-    /// Class key -> a second hash of its text, which tells a collision.
-    defined: FxHashMap<u32, u64>,
-    /// How many classes each view defined (by node id).
-    count: Vec<u8>,
+    shared: SharedClasses,
+    /// What each view's styles use, by node id, until it is deleted. A map,
+    /// not a `Vec` by id: the engine never reuses an id, so a `Vec` would
+    /// grow with every view the page ever had.
+    views: FxHashMap<u32, ViewClasses>,
+}
+
+/// Forgets every class: the app stopped, and `nsh.js` releases what this
+/// engine defined (`releaseClasses`), so the next app defines what it uses.
+pub(crate) fn forget_classes() {
+    CLASSES.with(|c| *c.borrow_mut() = Classes::default());
+}
+
+/// The shared classes defined in the page.
+#[derive(Default)]
+struct SharedClasses {
+    /// Class key -> its definition.
+    defined: FxHashMap<u32, Defined>,
+    /// How many of `defined` no view part uses.
+    unused: usize,
+}
+
+struct Defined {
+    /// A second hash of its text, which tells a collision.
+    hash: u64,
+    /// How many view parts use it.
+    users: u32,
+}
+
+/// The classes of a view's styles.
+#[derive(Default)]
+struct ViewClasses {
+    /// How many classes it defined.
+    defined: u8,
+    /// The parts that have a rule of their own (`Part::own_bit`); those of
+    /// its text styles are below `own_texts`.
+    own: u8,
+    own_texts: usize,
+    /// The shared class of each part.
+    view: Option<u32>,
+    border: Option<u32>,
+    selection: Option<u32>,
+    field: Option<u32>,
+    texts: Vec<Option<u32>>,
+}
+
+impl ViewClasses {
+    fn slot(&mut self, part: Part) -> &mut Option<u32> {
+        match part {
+            Part::View => &mut self.view,
+            Part::Border => &mut self.border,
+            Part::Selection => &mut self.selection,
+            Part::Field => &mut self.field,
+            Part::Text(i) => {
+                if self.texts.len() <= i {
+                    self.texts.resize(i + 1, None);
+                }
+                &mut self.texts[i]
+            }
+        }
+    }
+
+    fn own_rule(&mut self, part: Part) {
+        match part {
+            Part::Text(i) => self.own_texts = self.own_texts.max(i + 1),
+            _ => self.own |= part.own_bit(),
+        }
+    }
+}
+
+impl SharedClasses {
+    /// A view part takes class `key`.
+    fn take(&mut self, key: u32) {
+        if let Some(d) = self.defined.get_mut(&key) {
+            if d.users == 0 {
+                self.unused -= 1;
+            }
+            d.users += 1;
+        }
+    }
+
+    /// A view part leaves class `key`.
+    fn leave(&mut self, key: u32) {
+        if let Some(d) = self.defined.get_mut(&key) {
+            d.users -= 1;
+            if d.users == 0 {
+                self.unused += 1;
+            }
+        }
+    }
+}
+
+impl Classes {
+    /// Part `part` of view `id` now has `class`.
+    fn set(&mut self, id: u32, part: Part, class: Class) {
+        let view = match class {
+            // A view that never had a class gets no entry.
+            Class::None => match self.views.get_mut(&id) {
+                Some(view) => view,
+                None => return,
+            },
+            _ => self.views.entry(id).or_default(),
+        };
+        let key = match class {
+            Class::Shared(key) => Some(key),
+            Class::Own(..) => {
+                view.own_rule(part);
+                None
+            }
+            Class::None => None,
+        };
+        let old = std::mem::replace(view.slot(part), key);
+        if old != key {
+            if let Some(key) = key {
+                self.shared.take(key);
+            }
+            if let Some(old) = old {
+                self.shared.leave(old);
+            }
+        }
+    }
+
+    /// View `id`'s text has `n` styles: those after are gone.
+    fn end_texts(&mut self, id: u32, n: usize) {
+        let Some(view) = self.views.get_mut(&id) else {
+            return;
+        };
+        if view.texts.len() > n {
+            for key in view.texts.drain(n..).flatten() {
+                self.shared.leave(key);
+            }
+        }
+    }
+
+    /// Releases the shared classes no view uses, as `,"name"` each, once
+    /// they outnumber the used ones and [`KEEP_UNUSED`].
+    fn release_unused(&mut self, out: &mut String) {
+        let shared = &mut self.shared;
+        let used = shared.defined.len() - shared.unused;
+        if shared.unused <= KEEP_UNUSED.max(used) {
+            return;
+        }
+        shared.defined.retain(|&key, d| {
+            if d.users == 0 {
+                out.push(',');
+                push_class_name(out, Class::Shared(key));
+            }
+            d.users > 0
+        });
+        shared.unused = 0;
+    }
 }
 
 thread_local! {
@@ -167,56 +344,72 @@ enum Part {
     Field,
 }
 
+impl Part {
+    /// Its bit in `ViewClasses::own` (none for text styles, which count).
+    fn own_bit(self) -> u8 {
+        match self {
+            Part::View => 1,
+            Part::Border => 2,
+            Part::Selection => 4,
+            Part::Field => 8,
+            Part::Text(_) => 0,
+        }
+    }
+}
+
 impl Out {
     /// The class of `css`, style `part` of view `id`, defining it first
     /// when the page does not have it.
     fn class(&mut self, id: u32, part: Part, css: &str) -> Class {
         if css.is_empty() {
-            return Class::None;
+            return self.no_class(id, part);
         }
         let key = class_key(css);
         let hash = text_hash(css);
-        // `Some(new)`: shared; `None`: the view's own rule.
-        let shared = CLASSES.with(|c| {
+        // `Some(new)`: shared, `new` when the page does not have it yet;
+        // `None`: the view's own rule.
+        let (class, new) = CLASSES.with(|c| {
             let mut c = c.borrow_mut();
-            match c.defined.get(&key) {
-                Some(&h) if h == hash => return Some(false),
+            let c = &mut *c;
+            let new = match c.shared.defined.get(&key) {
+                Some(d) if d.hash == hash => Some(false),
                 // Another text has this name.
-                Some(_) => return None,
-                None => {}
-            }
-            let i = id as usize;
-            if c.count.len() <= i {
-                c.count.resize(i + 1, 0);
-            }
-            if c.count[i] >= OWN_RULES_AFTER {
-                return None;
-            }
-            c.count[i] += 1;
-            c.defined.insert(key, hash);
-            Some(true)
+                Some(_) => None,
+                None => {
+                    let view = c.views.entry(id).or_default();
+                    if view.defined >= OWN_RULES_AFTER {
+                        None
+                    } else {
+                        view.defined += 1;
+                        // Unused until `set` gives it its first user.
+                        c.shared.defined.insert(key, Defined { hash, users: 0 });
+                        c.shared.unused += 1;
+                        Some(true)
+                    }
+                }
+            };
+            let class = match new {
+                Some(_) => Class::Shared(key),
+                None => Class::Own(id, part),
+            };
+            c.set(id, part, class);
+            (class, new)
         });
-        let class = match shared {
-            Some(_) => Class::Shared(key),
-            None => Class::Own(id, part),
-        };
-        if shared != Some(false) {
+        if new != Some(false) {
             self.item("css");
             self.class_arg(class).str(css).end();
         }
         class
     }
 
+    /// Part `part` of view `id` has no CSS (it has no class).
+    fn no_class(&mut self, id: u32, part: Part) -> Class {
+        CLASSES.with(|c| c.borrow_mut().set(id, part, Class::None));
+        Class::None
+    }
+
     fn push_class(&mut self, class: Class) {
-        let _ = match class {
-            Class::None => write!(self.s, "null"),
-            Class::Shared(key) => write!(self.s, "\"nsh-{key:08x}\""),
-            Class::Own(id, Part::View) => write!(self.s, "\"i{id}\""),
-            Class::Own(id, Part::Border) => write!(self.s, "\"i{id}b\""),
-            Class::Own(id, Part::Text(i)) => write!(self.s, "\"i{id}t{i}\""),
-            Class::Own(id, Part::Selection) => write!(self.s, "\"i{id}s\""),
-            Class::Own(id, Part::Field) => write!(self.s, "\"i{id}f\""),
-        };
+        push_class_name(&mut self.s, class);
     }
 
     /// Appends a class (after [`Out::class`]).
@@ -227,13 +420,50 @@ impl Out {
     }
 }
 
-/// A view was deleted: its id's next view starts afresh.
-fn forget_view(id: u32) {
-    CLASSES.with(|c| {
-        if let Some(n) = c.borrow_mut().count.get_mut(id as usize) {
-            *n = 0;
+/// `class`'s name as JSON (null for none).
+fn push_class_name(out: &mut String, class: Class) {
+    let _ = match class {
+        Class::None => write!(out, "null"),
+        Class::Shared(key) => write!(out, "\"nsh-{key:08x}\""),
+        Class::Own(id, Part::View) => write!(out, "\"i{id}\""),
+        Class::Own(id, Part::Border) => write!(out, "\"i{id}b\""),
+        Class::Own(id, Part::Text(i)) => write!(out, "\"i{id}t{i}\""),
+        Class::Own(id, Part::Selection) => write!(out, "\"i{id}s\""),
+        Class::Own(id, Part::Field) => write!(out, "\"i{id}f\""),
+    };
+}
+
+impl Out {
+    /// View `id` was deleted: the classes it used are released, its own
+    /// rules in this batch (no other view has them), shared ones once
+    /// unused ones are many (`Classes::release_unused`).
+    fn forget_view(&mut self, id: u32) {
+        let Some(view) = CLASSES.with(|c| {
+            let mut c = c.borrow_mut();
+            let view = c.views.remove(&id)?;
+            for key in [view.view, view.border, view.selection, view.field]
+                .into_iter()
+                .chain(view.texts.iter().copied())
+                .flatten()
+            {
+                c.shared.leave(key);
+            }
+            Some(view)
+        }) else {
+            return;
+        };
+        let out = &mut self.released;
+        for part in [Part::View, Part::Border, Part::Selection, Part::Field] {
+            if view.own & part.own_bit() != 0 {
+                out.push(',');
+                push_class_name(out, Class::Own(id, part));
+            }
         }
-    });
+        for i in 0..view.own_texts {
+            out.push(',');
+            push_class_name(out, Class::Own(id, Part::Text(i)));
+        }
+    }
 }
 
 /// `events` as the names of their props: `["onPress", ...]`.
@@ -252,7 +482,7 @@ fn push_events(s: &mut String, events: EventMask) {
     s.push(']');
 }
 
-fn push_str(out: &mut String, v: &str) {
+pub(crate) fn push_str(out: &mut String, v: &str) {
     out.push('"');
     for c in v.chars() {
         match c {
@@ -905,6 +1135,11 @@ fn props_json(p: &ViewProps) -> String {
     if a.hidden {
         s.push_str(",\"hidden\":true");
     }
+    // No element of its own: a view that takes presses is then no button
+    // (`updateAria`), as on the other platforms.
+    if a.accessible == Some(false) {
+        s.push_str(",\"accessible\":false");
+    }
     if let Some(t) = &p.test_id {
         let _ = write!(s, ",\"testID\":{}", json_str(t));
     }
@@ -988,19 +1223,38 @@ fn input_json(c: &InputConfig) -> String {
     if c.select_text_on_focus {
         s.push_str(",\"selectTextOnFocus\":true");
     }
+    // Its `::selection` takes `--nsh-selection` (`field_css`); without it
+    // the browser's highlight stays.
+    if c.selection_color.is_some() {
+        s.push_str(",\"selectionColor\":true");
+    }
     s.push('}');
     s
 }
 
 /// The CSS of a field's text: its style, alignment, line height, the
-/// placeholder's color (`--ph`) and the caret's.
+/// placeholder's color (`--ph`), the caret's and the selection's
+/// (`--nsh-selection`).
 fn field_css(c: &InputConfig) -> String {
     let mut css = text_css(&c.style, None, false);
-    match c.align {
-        nsh_core::TextAlign::Center => css.push_str("text-align:center;"),
-        nsh_core::TextAlign::Right => css.push_str("text-align:right;"),
-        _ => css.push_str("text-align:left;"),
-    }
+    // `Left` and `Right` come already flipped for the node's direction;
+    // `Auto` is the direction's start, as on the other platforms: right in
+    // a right-to-left layout (`Justify`, never spread in a field, too). The
+    // field's own direction follows the node's, not the page's, so a
+    // left-to-right field in a right-to-left app types as written. The
+    // placeholder takes both.
+    css.push_str(match c.align {
+        nsh_core::TextAlign::Center => "text-align:center;",
+        nsh_core::TextAlign::Right => "text-align:right;",
+        nsh_core::TextAlign::Left => "text-align:left;",
+        nsh_core::TextAlign::Auto | nsh_core::TextAlign::Justify if c.rtl => "text-align:right;",
+        nsh_core::TextAlign::Auto | nsh_core::TextAlign::Justify => "text-align:left;",
+    });
+    css.push_str(if c.rtl {
+        "direction:rtl;"
+    } else {
+        "direction:ltr;"
+    });
     if c.style.line_height.0 > 0.0 {
         let _ = write!(css, "line-height:{}px;", c.style.line_height.0);
     }
@@ -1010,8 +1264,24 @@ fn field_css(c: &InputConfig) -> String {
     if let Some(c) = c.caret_color {
         let _ = write!(css, "caret-color:{};", css_color(c));
     }
+    // As a text's: a translucent color as written, an opaque one a tint at
+    // the other platforms' 30%.
+    if let Some(c) = c.selection_color {
+        let _ = write!(
+            css,
+            "--nsh-selection:{};",
+            css_color(nsh_core::selection::highlight_color(
+                c,
+                nsh_core::geometry::percentage(0.3)
+            ))
+        );
+    }
     if input::shows_nothing(c) {
-        css.push_str("opacity:0;");
+        // Not a scroll container the user can scroll either: a textarea's
+        // `overflow: auto` makes each sink (narrow, so its text overflows)
+        // a composited scroller, three layers apiece in Chrome (nsh#6214). Hidden, the browser still scrolls it to keep the
+        // caret in view for the input method.
+        css.push_str("opacity:0;overflow:hidden;");
     }
     css
 }
@@ -1019,7 +1289,7 @@ fn field_css(c: &InputConfig) -> String {
 fn behavior_json(b: &ScrollBehavior) -> String {
     let offsets: Vec<String> = b.snap_offsets.iter().map(|o| o.0.to_string()).collect();
     format!(
-        "{{\"paging\":{},\"snapInterval\":{},\"snapOffsets\":[{}],\"snapAlignment\":{},\"enabled\":{},\"bounces\":{},\"inset\":[{},{},{},{}],\"bar\":[{},{},{},{}],\"minZoom\":{},\"maxZoom\":{},\"bouncesZoom\":{},\"pinch\":{},\"centerContent\":{},\"refreshIndicator\":{}}}",
+        "{{\"paging\":{},\"snapInterval\":{},\"snapOffsets\":[{}],\"snapAlignment\":{},\"enabled\":{},\"bounces\":{},\"inset\":[{},{},{},{}],\"bar\":[{},{},{},{}],\"fade\":[{},{}],\"minZoom\":{},\"maxZoom\":{},\"bouncesZoom\":{},\"pinch\":{},\"centerContent\":{},\"refreshIndicator\":{}}}",
         b.paging,
         b.snap_interval.0,
         offsets.join(","),
@@ -1034,6 +1304,8 @@ fn behavior_json(b: &ScrollBehavior) -> String {
         b.scrollbar_inset.right.0,
         b.scrollbar_inset.bottom.0,
         b.scrollbar_inset.left.0,
+        b.fading_edge.start.0,
+        b.fading_edge.end.0,
         b.min_zoom,
         b.max_zoom,
         b.bounces_zoom,
@@ -1123,6 +1395,57 @@ fn sampled_easing(curve: impl Fn(f32) -> f32) -> String {
     out
 }
 
+/// The last shader snapshot sent to each DOM view. A changed constant
+/// needs neither another copy of the GLSL nor a replay of animated slots.
+#[derive(Default)]
+pub(crate) struct ShaderLayers(FxHashMap<u32, Arc<ShaderLayer>>);
+
+impl ShaderLayers {
+    /// Writes `["sh", id, word, bits, ...]` for changed constants. Returns
+    /// false for a full mount, including layers awaiting the shader gate.
+    pub(crate) fn update(&mut self, out: &mut Out, item: &MountItem) -> bool {
+        let (id, layer) = match item {
+            MountItem::Shader {
+                id,
+                layer: Some(layer),
+            } => (*id, layer),
+            MountItem::Shader { id, layer: None } | MountItem::Delete { id } => {
+                self.0.remove(id);
+                return false;
+            }
+            _ => return false,
+        };
+        if !crate::shader::available() {
+            return false;
+        }
+        let Some(previous) = self.0.insert(id, layer.clone()) else {
+            return false;
+        };
+        // Usually the core has released the previous snapshot. When
+        // several batches flush at once they can still share it. Even
+        // then the program and words stay shared; only nonempty lists
+        // of animated slots and nodes need a copy. Use layer equality
+        // to include every setting; a new revision needs a full mount too.
+        let mut previous = Arc::unwrap_or_clone(previous);
+        let words = std::mem::replace(&mut previous.uniforms, layer.uniforms.clone());
+        if previous.source_revision != layer.source_revision
+            || previous != **layer
+            || words.len() != layer.uniforms.len()
+            || words == layer.uniforms
+        {
+            return false;
+        }
+        out.item("sh").num(id);
+        for (i, (&old, &new)) in words.iter().zip(layer.uniforms.iter()).enumerate() {
+            if old != new {
+                let _ = write!(out.s, ",{i},{new}");
+            }
+        }
+        out.end();
+        true
+    }
+}
+
 /// Appends `item` (all but the animation items, which the caller keeps).
 pub(crate) fn encode(out: &mut Out, item: &MountItem) {
     match item {
@@ -1146,7 +1469,8 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         }
         MountItem::Remove { id } => out.item("r").num(*id).end(),
         MountItem::Delete { id } => {
-            forget_view(*id);
+            out.forget_view(*id);
+            crate::gpu::forget(*id);
             out.item("d").num(*id).end();
         }
         MountItem::Frame { id, frame } => {
@@ -1163,7 +1487,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
             let class = out.class(*id, Part::View, &css);
             let border = match &border {
                 Some(border) => out.class(*id, Part::Border, border),
-                None => Class::None,
+                None => out.no_class(*id, Part::Border),
             };
             out.item("s").num(*id).class_arg(class).class_arg(border);
             match style.tint_color {
@@ -1214,13 +1538,22 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     })
                     .collect()
             });
+            CLASSES.with(|c| c.borrow_mut().end_texts(*id, classes.len()));
+            // A translucent `selectionColor` is drawn as written, as on the
+            // other platforms; an opaque one is a tint, at their 30%.
             let selection = match text.selection_color {
                 Some(c) => out.class(
                     *id,
                     Part::Selection,
-                    &format!("--nsh-selection:{};", css_color(c)),
+                    &format!(
+                        "--nsh-selection:{};",
+                        css_color(nsh_core::selection::highlight_color(
+                            c,
+                            nsh_core::geometry::percentage(0.3)
+                        ))
+                    ),
                 ),
-                None => Class::None,
+                None => out.no_class(*id, Part::Selection),
             };
             out.item("t")
                 .num(*id)
@@ -1396,6 +1729,8 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .str(&object_position(options.position))
                 // `svg()`'s text color, for its `currentColor`.
                 .opt_str(options.current_color.map(css_color).as_deref())
+                // `imageRendering: "pixelated"`.
+                .bool(options.rendering.is_pixelated())
                 .end();
         }
         MountItem::ScrollConfig {
@@ -1433,8 +1768,12 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 if i > 0 {
                     out.s.push(',');
                 }
-                let end = if c.end.is_finite() { c.end.0 } else { 1e9 };
-                let _ = write!(out.s, "[{},{},{}]", c.cell, c.start.0, end);
+                if c.pinned {
+                    let _ = write!(out.s, "[{},0,0,1]", c.cell);
+                } else {
+                    let end = if c.end.is_finite() { c.end.0 } else { 1e9 };
+                    let _ = write!(out.s, "[{},{},{}]", c.cell, c.start.0, end);
+                }
             }
             out.s.push(']');
             out.end();
@@ -1473,9 +1812,12 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .num(ms)
                 .end();
         }
-        // GPU views draw nothing on this backend yet
-        // (`docs/dev/gpu-views.md`).
-        MountItem::GpuView { .. } => {}
+        // A GPU view's renderer goes to the runtime `nsh-gpu` installs; the
+        // page gives the view a canvas while one runs it (`crate::gpu`).
+        MountItem::GpuView { id, source } => {
+            let drawn = crate::gpu::set(*id, source.as_ref());
+            out.item("gpu").num(*id).bool(drawn).end();
+        }
         MountItem::Shader { id, layer } => {
             #[cfg(feature = "rust-parts")]
             crate::shader::note(item);
@@ -1538,9 +1880,11 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
             };
             out.str(match config.animation {
                 ScreenAnimation::Default => "default",
-                ScreenAnimation::Fade => "fade",
+                // A page fades around its shared elements.
+                ScreenAnimation::Fade | ScreenAnimation::Shared => "fade",
                 ScreenAnimation::None => "none",
             })
+            .bool(config.content_background)
             .end();
         }
         MountItem::ModalConfig { id, config } => {
@@ -1591,6 +1935,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         // `nsh.js` hands each to the component's `setProp`: `[name, value]`,
         // `[name]` for one removed.
         MountItem::ComponentProps { id, props } => {
+            crate::gpu::set_props(*id, props);
             let props: Vec<serde_json::Value> = props
                 .iter()
                 .map(|(name, value)| match value {
@@ -1606,9 +1951,22 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         // Browsers hit-test what overflows a box themselves; the keymap
         // stays in Rust (`nsh_key`). Web components take no slots (they
         // draw their own content).
-        MountItem::ComponentPropSlots { .. }
-        | MountItem::Keymap(_)
-        | MountItem::TreeOrder(_)
+        // A GPU view's animated props, by slot (`crate::gpu::set_animated`).
+        MountItem::ComponentPropSlots { id, names } => crate::gpu::set_slots(*id, names),
+        // Tab's order where `zIndex` changed the DOM's (`op_tord`, #6276).
+        MountItem::TreeOrder(nodes) => {
+            out.item("tord");
+            out.s.push_str(",[");
+            for (i, id) in nodes.iter().enumerate() {
+                if i > 0 {
+                    out.s.push(',');
+                }
+                let _ = write!(out.s, "{id}");
+            }
+            out.s.push(']');
+            out.end();
+        }
+        MountItem::Keymap(_)
         | MountItem::ProjectStates { .. }
         | MountItem::Overflow { .. }
         | MountItem::AnimationBindings { .. }
@@ -1843,7 +2201,8 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
         }
         // `nsh.js` `pickFiles`: the request, the limit, the extensions
         // offered as an input's `accept` (empty: any file), the largest file
-        // read (a larger one answers with its name and size only).
+        // read (a larger one answers with its name and size only), whether a
+        // folder is picked (`webkitdirectory`).
         Command::PickFiles {
             id: request,
             request: asked,
@@ -1860,6 +2219,7 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                 .num(asked.limit)
                 .str(&accept)
                 .num(asked.size_limit() as f64)
+                .bool(asked.folder)
                 .end();
         }
         // The id is written whole (`num` rounds); the page answers with
@@ -2096,6 +2456,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shader_uniform_updates_send_one_patch_until_the_layer_changes() {
+        use nsh_core::shader::{
+            Shader,
+            UniformValue::{Animated, Number},
+        };
+
+        crate::shader::nsh_feature_shader();
+        let shader = Shader::compile(
+            "struct Uniforms { x: f32, y: f32, z: f32 }\n\
+             fn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.x, uniforms.y, uniforms.z, 1.0); }",
+        ).unwrap();
+        let fill = |revision, x, y, z| {
+            let mut layer = ShaderLayer::new(
+                shader.clone(),
+                &[
+                    ("x".into(), Number(x)),
+                    ("y".into(), y),
+                    ("z".into(), Number(z)),
+                ],
+                &mut Vec::new(),
+            );
+            layer.source_revision = revision;
+            MountItem::Shader {
+                id: 2,
+                layer: Some(Arc::new(layer)),
+            }
+        };
+        let mut layers = ShaderLayers::default();
+        let mut out = Out::new();
+        let first = fill(1, 0.0, Animated(7), 0.0);
+        assert!(!layers.update(&mut out, &first));
+        // The first batch may still hold the previous layer.
+        assert!(layers.update(&mut out, &fill(1, 1.0, Animated(7), -0.0)));
+        assert_eq!(out.finish(), r#"[["sh",2,0,1065353216,2,2147483648]]"#);
+        let mut out = Out::new();
+        // An identical snapshot is a forced remount, not an empty patch.
+        assert!(!layers.update(&mut out, &fill(1, 1.0, Animated(7), -0.0)));
+        assert!(!layers.update(&mut out, &fill(1, 2.0, Animated(8), 0.0)));
+        assert!(!layers.update(&mut out, &fill(1, 3.0, Number(1.0), 0.0)));
+        assert!(!layers.update(&mut out, &fill(2, 4.0, Number(1.0), 0.0)));
+        for (clear, x) in [
+            (MountItem::Shader { id: 2, layer: None }, 5.0),
+            (MountItem::Delete { id: 2 }, 6.0),
+        ] {
+            assert!(!layers.update(&mut out, &clear));
+            assert!(!layers.update(&mut out, &fill(2, x, Number(1.0), 0.0)));
+        }
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn font_features_follow_the_font_and_variant() {
         let mut style = nsh_core::ResolvedTextStyle::default();
         style.font_variant = nsh_core::FontVariant(nsh_core::FontVariant::TABULAR_NUMS);
@@ -2114,6 +2525,69 @@ mod tests {
         let css = text_css(&style, None, false);
         assert!(!css.contains("small-caps"));
         assert!(css.contains("font-feature-settings:\"smcp\" 0;"));
+    }
+
+    /// An editor's text sink (a field that shows nothing) is no scroller
+    /// the user can scroll: a textarea's own `overflow: auto` made each one
+    /// three composited layers in Chrome (nsh#6214). A field that shows its
+    /// text keeps the browser's overflow, so a TextArea still scrolls.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn a_text_sink_does_not_scroll_by_itself() {
+        let mut config = InputConfig::default();
+        config.multiline = true;
+        assert!(!field_css(&config).contains("overflow"));
+        config.caret_hidden = true;
+        config.style.color = Color(0);
+        let css = field_css(&config);
+        assert!(css.contains("opacity:0;overflow:hidden;"), "{css}");
+    }
+
+    /// A field's `selectionColor` is its `::selection`'s background, by
+    /// the rule every platform draws a selection with: a translucent color
+    /// as written, an opaque one at 30%. Without one the browser's stays.
+    #[test]
+    fn an_input_selection_color_is_its_selection_background() {
+        let mut config = InputConfig::default();
+        assert!(!field_css(&config).contains("--nsh-selection"));
+        assert!(!input_json(&config).contains("selectionColor"));
+        config.selection_color = Some(Color(0x2563_eb33));
+        assert!(
+            field_css(&config).contains("--nsh-selection:rgba(37,99,235,0.200);"),
+            "{}",
+            field_css(&config)
+        );
+        assert!(input_json(&config).contains("\"selectionColor\":true"));
+        config.selection_color = Some(Color(0x2563_ebff));
+        assert!(
+            field_css(&config).contains("--nsh-selection:rgba(37,99,235,0.302);"),
+            "{}",
+            field_css(&config)
+        );
+    }
+
+    /// A field without an alignment starts at the writing direction's
+    /// start: right in a right-to-left layout, as GTK's `xalign` and the
+    /// Apple platforms' natural alignment do; explicit sides stay.
+    #[test]
+    fn an_input_auto_alignment_follows_rtl() {
+        use nsh_core::TextAlign;
+        let css = |align, rtl| {
+            field_css(&InputConfig {
+                align,
+                rtl,
+                ..Default::default()
+            })
+        };
+        assert!(css(TextAlign::Auto, false).contains("text-align:left;"));
+        assert!(css(TextAlign::Auto, false).contains("text-align:left;direction:ltr;"));
+        assert!(css(TextAlign::Auto, true).contains("text-align:right;direction:rtl;"));
+        assert!(css(TextAlign::Justify, true).contains("text-align:right;"));
+        assert!(css(TextAlign::Justify, false).contains("text-align:left;"));
+        // Explicit sides arrive already flipped for the node's direction.
+        assert!(css(TextAlign::Left, true).contains("text-align:left;"));
+        assert!(css(TextAlign::Right, false).contains("text-align:right;"));
+        assert!(css(TextAlign::Center, true).contains("text-align:center;"));
     }
 
     #[test]
@@ -2185,6 +2659,16 @@ mod tests {
     }
 
     #[test]
+    fn a_view_that_is_no_element_tells_the_player() {
+        let mut props = ViewProps::default();
+        assert!(!props_json(&props).contains("accessible"));
+        props.accessibility.accessible = Some(true);
+        assert!(!props_json(&props).contains("accessible"));
+        props.accessibility.accessible = Some(false);
+        assert!(props_json(&props).contains(r#","accessible":false"#));
+    }
+
+    #[test]
     fn a_context_menus_trigger_mark_reaches_the_player() {
         let mut props = ViewProps::default();
         assert!(!props_json(&props).contains("contextMenuTrigger"));
@@ -2204,6 +2688,29 @@ mod tests {
         let (css, _) = view_css(&style.view);
         assert!(css.contains("filter:blur(12px);"), "{css}");
         assert!(css.contains("transition-property:filter;"), "{css}");
+    }
+
+    #[test]
+    fn filters_are_spaced_apart() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set(
+                "filter",
+                nsh_core::StyleValue::Str("grayscale(0.5) blur(2px)"),
+            )
+            .unwrap();
+        style
+            .set(
+                "backdropFilter",
+                nsh_core::StyleValue::Str("blur(8px) saturate(1.5)"),
+            )
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(css.contains("filter:grayscale(0.5) blur(2px);"), "{css}");
+        assert!(
+            css.contains("backdrop-filter:blur(8px) saturate(1.5);"),
+            "{css}"
+        );
     }
 
     fn commands(id: u32, command: DesktopCommand) -> String {
@@ -2406,5 +2913,177 @@ mod tests {
             .find(|it| it[0] == "s")
             .unwrap();
         assert!(s_op[5].is_null());
+    }
+
+    /// A view style with background `rgb`.
+    fn colored(id: u32, rgb: (u8, u8, u8)) -> MountItem {
+        let mut style = ViewStyle::default();
+        style.background_color = Color::rgba(rgb.0, rgb.1, rgb.2, 255);
+        MountItem::ViewStyle {
+            id,
+            style: Box::new(style),
+        }
+    }
+
+    /// The rules the page holds after each batch, as `nsh.js` keeps them:
+    /// `css` defines (or replaces) one, `uncss` releases them.
+    #[derive(Default)]
+    struct Page {
+        rules: std::collections::HashSet<String>,
+        /// How many `css` items came.
+        defined: usize,
+        released: Vec<String>,
+    }
+
+    impl Page {
+        fn apply(&mut self, out: Out) -> Vec<serde_json::Value> {
+            let batch: serde_json::Value = serde_json::from_str(&out.finish()).unwrap();
+            let items = batch.as_array().unwrap().clone();
+            for (i, item) in items.iter().enumerate() {
+                let name = |v: &serde_json::Value| v.as_str().unwrap().to_owned();
+                match item[0].as_str().unwrap() {
+                    "css" => {
+                        self.defined += 1;
+                        self.rules.insert(name(&item[1]));
+                    }
+                    "uncss" => {
+                        assert_eq!(i, items.len() - 1, "released after the items");
+                        for v in &item.as_array().unwrap()[1..] {
+                            self.rules.remove(&name(v));
+                            self.released.push(name(v));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            items
+        }
+    }
+
+    #[test]
+    fn deleted_views_leave_the_sheet_bounded() {
+        CLASSES.with(|c| *c.borrow_mut() = Classes::default());
+        const VIEWS: u32 = 20;
+        const STYLES: u8 = 20;
+        let mut page = Page::default();
+        let mut next = 1_001;
+        for round in 0..40u8 {
+            let ids: Vec<u32> = (0..VIEWS)
+                .map(|_| {
+                    next += 2;
+                    next
+                })
+                .collect();
+            // Each view goes through 20 colors no view had before (a value
+            // animated from JS): 16 shared classes, then its own rule.
+            let mut out = Out::new();
+            for (n, &id) in ids.iter().enumerate() {
+                for step in 0..STYLES {
+                    encode(&mut out, &colored(id, (round, n as u8, step)));
+                }
+            }
+            let items = page.apply(out);
+            let classes: Vec<_> = items
+                .iter()
+                .filter(|it| it[0] == "s")
+                .map(|it| it[2].as_str().unwrap().to_owned())
+                .collect();
+            for (i, class) in classes.iter().enumerate() {
+                let (id, step) = (ids[i / STYLES as usize], (i % STYLES as usize) as u8);
+                if step < OWN_RULES_AFTER {
+                    assert!(class.starts_with("nsh-"), "{class}");
+                } else {
+                    assert_eq!(class, &format!("i{id}"));
+                }
+            }
+            let mut out = Out::new();
+            for &id in &ids {
+                encode(&mut out, &MountItem::Delete { id });
+            }
+            page.apply(out);
+            // Without releases the sheet grows by 17 rules a view a round.
+            assert!(
+                page.rules.len() <= KEEP_UNUSED + (VIEWS as usize) * 17,
+                "round {round}: {} rules",
+                page.rules.len()
+            );
+        }
+        // Every style is defined: 16 shared classes, then the view's own
+        // rule four times.
+        assert_eq!(page.defined, 40 * 20 * 20);
+        CLASSES.with(|c| {
+            let c = c.borrow();
+            assert!(c.views.is_empty());
+            assert!(c.shared.defined.len() <= KEEP_UNUSED);
+            assert_eq!(c.shared.unused, c.shared.defined.len());
+        });
+        // A view's own rule is released once, with the view.
+        for id in (1_003..next).step_by(2) {
+            let own = format!("i{id}");
+            assert_eq!(page.released.iter().filter(|n| **n == own).count(), 1);
+        }
+    }
+
+    #[test]
+    fn classes_live_views_use_stay_defined() {
+        CLASSES.with(|c| *c.borrow_mut() = Classes::default());
+        let mut page = Page::default();
+        // A view that keeps a class, and one that goes back and forth
+        // between two (a hover), while views come and go around them.
+        let (kept, toggled) = (3, 5);
+        // The classes the views use at the end of every batch.
+        let mut out = Out::new();
+        encode(&mut out, &colored(kept, (1, 2, 3)));
+        encode(&mut out, &colored(toggled, (7, 8, 9)));
+        page.apply(out);
+        let first = page.defined;
+        let live = page.rules.iter().cloned().collect::<Vec<_>>();
+        let mut next = 101;
+        for round in 0..60u8 {
+            let mut out = Out::new();
+            encode(&mut out, &colored(toggled, (4, 5, 6)));
+            encode(&mut out, &colored(toggled, (7, 8, 9)));
+            for i in 0..10u8 {
+                next += 2;
+                encode(&mut out, &colored(next, (round, i, 200)));
+                encode(&mut out, &MountItem::Delete { id: next });
+            }
+            page.apply(out);
+        }
+        // The toggle's other class is defined once, and is unused at the
+        // end of each batch: a release of the unused classes (once more
+        // than `KEEP_UNUSED` gathered) may take it, and it is defined once
+        // more after each such release, never on every toggle.
+        let releases = 60 * 10 / KEEP_UNUSED;
+        let toggle = page.defined - first - 60 * 10;
+        assert!(
+            (1..=1 + releases).contains(&toggle),
+            "the toggle defined {toggle} classes"
+        );
+        // What the views use at the end of a batch is never released.
+        for name in &live {
+            assert!(page.rules.contains(name), "{name} was released");
+            assert!(!page.released.contains(name));
+        }
+        assert!(page.released.len() >= 60 * 10 - KEEP_UNUSED);
+    }
+
+    #[test]
+    fn the_next_app_defines_the_classes_it_uses() {
+        CLASSES.with(|c| *c.borrow_mut() = Classes::default());
+        let mut page = Page::default();
+        let mut out = Out::new();
+        encode(&mut out, &colored(3, (1, 2, 3)));
+        page.apply(out);
+        let first = page.defined;
+        // The app stops without deleting its views (`nsh.js` releases
+        // what the engine defined); the next has a view with the same id
+        // and style.
+        forget_classes();
+        CLASSES.with(|c| assert!(c.borrow().views.is_empty()));
+        let mut out = Out::new();
+        encode(&mut out, &colored(3, (1, 2, 3)));
+        page.apply(out);
+        assert_eq!(page.defined, 2 * first, "the class is defined again");
     }
 }

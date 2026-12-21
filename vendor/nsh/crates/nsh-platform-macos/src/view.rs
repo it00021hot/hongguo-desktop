@@ -675,7 +675,7 @@ impl Ivars {
             .and_then(|r| r.surface.upgrade())
     }
 
-    fn has_window(&self) -> bool {
+    pub(crate) fn has_window(&self) -> bool {
         self.root
             .borrow()
             .as_deref()
@@ -983,6 +983,16 @@ define_class!(
 
         #[unsafe(method_id(hitTest:))]
         fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            // AppKit hit-tests the views for an accessibility client in this
+            // process on the client's thread, holding its view hierarchy
+            // lock, which the main thread's `setFrame:` waits for: the
+            // request cannot wait for the main thread
+            // ([`crate::access::on_main`]). Answer with AppKit's geometry,
+            // without the views' state.
+            if MainThreadMarker::new().is_none() && !cfg!(test) {
+                // SAFETY: NSView's own hit testing.
+                return unsafe { msg_send![super(self), hitTest: point] };
+            }
             // A press hit tests (and its hosted view converts it) with
             // AppKit's geometry: scroll offsets still shown as layer
             // transforms move into the bounds first.
@@ -1000,7 +1010,7 @@ define_class!(
             // frame (an absolutely positioned menu over a web view),
             // ignores layer transforms and hidden layers, and reaches
             // views animating out or under `pointerEvents: "none"`.
-            let root = self.ivars().has_surface() || self.ivars().has_window();
+            let root = self.is_window_root();
             match hit {
                 Some(_) if root => Some(self.root_hit(point)),
                 other => other,
@@ -1025,22 +1035,35 @@ define_class!(
             // AppKit's own first-responder move on a click is refused
             // while a field edits: `input::down` decides where the press
             // leaves the focus (a selection keeps it in the field).
+            //
+            // Window roots (both the surface root and each app `<Window>` root)
+            // accept first responder so AppKit's `_opaqueRectForWindowMoveWhenInTitlebar`
+            // consults `mouseDownCanMoveWindow` (`false`) for the whole window
+            // instead of leaving non-key-stop views in a hidden title bar's
+            // strip exposed to WindowServer window dragging. Use
+            // `unblocked_content_surface` (side-effect-free, `window::is_blocked`)
+            // because AppKit calls this during display cycles (`_resetDragMargins`),
+            // where `input::enter` or `window::blocked`'s beep must not run, while
+            // views in a window under a modal dialog still refuse first responder.
             let view = NshView(self.retain());
-            (view.id() == ROOT_ID || crate::input::is_key_stop(&view))
-                && self.keyboard_surface().is_some_and(|s| {
-                    !(crate::text_input::editing(&s) && clicking(self.mtm()))
-                })
+            (self.is_window_root() || crate::input::is_key_stop(&view))
+                && self
+                    .root_surface(Self::unblocked_content_surface)
+                    .is_some_and(|s| !(crate::text_input::editing(&s) && clicking(self.mtm())))
         }
 
         #[unsafe(method(becomeFirstResponder))]
         fn become_first_responder(&self) -> bool {
             // SAFETY: NSView's standard responder transition.
             let accepted: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
-            if accepted && let Some(surface) = self.keyboard_surface() {
+            if accepted && !crate::popup::refocusing() && let Some(surface) = self.keyboard_surface() {
                 let view = NshView(self.retain());
+                // A component whose own views had the focus loses it
+                // (AppKit's key view loop moved it here).
+                crate::native::focus_moved(Some(self));
                 crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, true);
                 // The stops Tab reaches report it, as inputs do.
-                if view.id() != ROOT_ID && !crate::popup::refocusing() {
+                if !self.is_window_root() {
                     surface.event(view.id(), nsh_core::EventKind::Focus, nsh_core::EventPayload::None);
                     // A stop the keyboard or the app focuses scrolls into
                     // view, as a field does; one a click focuses is
@@ -1057,14 +1080,21 @@ define_class!(
         fn resign_first_responder(&self) -> bool {
             // SAFETY: NSView's standard responder transition.
             let accepted: bool = unsafe { msg_send![super(self), resignFirstResponder] };
-            if accepted && let Some(surface) = self.keyboard_surface() {
+            // A component's view handing the focus to its component's own
+            // views keeps NSH's focus (`native::focus_moved` reports the
+            // blur once the focus leaves them).
+            if accepted
+                && !crate::popup::refocusing()
+                && !crate::native::handing_in(&NshView(self.retain()))
+                && let Some(surface) = self.keyboard_surface()
+            {
                 let view = NshView(self.retain());
                 // Not when leaving the tree: its focus went unannounced
                 // (`input::removed`).
                 let focused = view.state().states & nsh_core::tailwind::state::FOCUSED != 0;
                 crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, false);
                 // The stops Tab reaches report it, as inputs do.
-                if focused && view.id() != ROOT_ID {
+                if focused && !self.is_window_root() {
                     surface.event(view.id(), nsh_core::EventKind::Blur, nsh_core::EventPayload::None);
                 }
             }
@@ -1190,7 +1220,7 @@ define_class!(
         /// the key (a table's cells), else the selected text.
         #[unsafe(method(copy:))]
         fn copy(&self, _sender: Option<&AnyObject>) {
-            if let Some(surface) = self.input_surface()
+            if let Some(surface) = self.keyboard_surface()
                 && !self.menu_binding(&surface, MenuRole::Copy, true)
             {
                 crate::text::copy(&surface);
@@ -1201,7 +1231,7 @@ define_class!(
         /// to the key, else a selectable text's or a selectable view's.
         #[unsafe(method(selectAll:))]
         fn select_all(&self, _sender: Option<&AnyObject>) {
-            if let Some(surface) = self.input_surface()
+            if let Some(surface) = self.keyboard_surface()
                 && !self.menu_binding(&surface, MenuRole::SelectAll, true)
             {
                 crate::text::select_all(&surface);
@@ -1212,7 +1242,7 @@ define_class!(
         /// key (an editor's selection); nothing else cuts here.
         #[unsafe(method(cut:))]
         fn cut(&self, _sender: Option<&AnyObject>) {
-            if let Some(surface) = self.input_surface() {
+            if let Some(surface) = self.keyboard_surface() {
                 self.menu_binding(&surface, MenuRole::Cut, true);
             }
         }
@@ -1221,14 +1251,29 @@ define_class!(
         /// key; nothing else pastes here.
         #[unsafe(method(paste:))]
         fn paste(&self, _sender: Option<&AnyObject>) {
-            if let Some(surface) = self.input_surface() {
+            if let Some(surface) = self.keyboard_surface() {
                 self.menu_binding(&surface, MenuRole::Paste, true);
             }
         }
 
+        /// The Edit menu's Undo (Cmd+Z): what the focused view binds to the
+        /// key (an editor's history, an app's own canvas), else the
+        /// responders above (the window's undo manager, a text field's).
+        #[unsafe(method(undo:))]
+        fn undo(&self, sender: Option<&AnyObject>) {
+            self.history_command(MenuRole::Undo, sel!(undo:), sender);
+        }
+
+        /// The Edit menu's Redo (Shift+Cmd+Z): as Undo.
+        #[unsafe(method(redo:))]
+        fn redo(&self, sender: Option<&AnyObject>) {
+            self.history_command(MenuRole::Redo, sel!(redo:), sender);
+        }
+
         /// Copy is enabled when it copies something: a binding of its key
         /// where the focus is, or selected text; Cut and Paste when their
-        /// key has a binding there.
+        /// key has a binding there; Undo and Redo also when the responders
+        /// above enable them.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &objc2_app_kit::NSMenuItem) -> objc2::runtime::Bool {
             let action = item.action();
@@ -1238,10 +1283,19 @@ define_class!(
                 MenuRole::Cut
             } else if action == Some(sel!(paste:)) {
                 MenuRole::Paste
+            } else if let Some(action) = action
+                && let Some(role) = history_role(action)
+            {
+                // A binding where the focus is, else what the responders
+                // above say (a text field's undo manager).
+                let bound = self
+                    .menu_surface()
+                    .is_some_and(|surface| self.menu_binding(&surface, role, false));
+                return objc2::runtime::Bool::new(bound || self.next_validates(item, action));
             } else {
                 return objc2::runtime::Bool::YES;
             };
-            let Some(surface) = self.content_surface()
+            let Some(surface) = self.menu_surface()
             else {
                 return objc2::runtime::Bool::NO;
             };
@@ -1264,7 +1318,7 @@ define_class!(
             let legacy = objc2_foundation::ns_string!("NSStringPboardType");
             if ret.is_none()
                 && send.is_some_and(|t| t.isEqualToString(text) || t.isEqualToString(legacy))
-                && self.content_surface().is_some_and(|s| crate::text::can_copy(&s))
+                && self.menu_surface().is_some_and(|s| crate::text::can_copy(&s))
             {
                 return self as *const Self as *mut AnyObject;
             }
@@ -1276,7 +1330,7 @@ define_class!(
         /// knowledge panel for the selected text, at the mouse.
         #[unsafe(method(nshLookUp:))]
         fn look_up(&self, _sender: Option<&AnyObject>) {
-            let Some(text) = self.content_surface().and_then(|s| crate::text::selection_text(&s)) else {
+            let Some(text) = self.menu_surface().and_then(|s| crate::text::selection_text(&s)) else {
                 return;
             };
             let Some(window) = self.window() else {
@@ -1301,7 +1355,7 @@ define_class!(
             board: &objc2_app_kit::NSPasteboard,
             _types: &NSArray<NSString>,
         ) -> bool {
-            self.content_surface()
+            self.menu_surface()
                 .is_some_and(|s| crate::text::write_selection(&s, board))
         }
 
@@ -1309,7 +1363,7 @@ define_class!(
         /// system voice, as `NSTextView`'s item does.
         #[unsafe(method(startSpeaking:))]
         fn start_speaking(&self, _sender: Option<&AnyObject>) {
-            if let Some(text) = self.content_surface().and_then(|s| crate::text::selection_text(&s)) {
+            if let Some(text) = self.menu_surface().and_then(|s| crate::text::selection_text(&s)) {
                 crate::text::start_speaking(&text);
             }
         }
@@ -1324,7 +1378,7 @@ define_class!(
         /// for the selected text, at the mouse.
         #[unsafe(method(nshShare:))]
         fn share(&self, _sender: Option<&AnyObject>) {
-            let Some(text) = self.content_surface().and_then(|s| crate::text::selection_text(&s)) else {
+            let Some(text) = self.menu_surface().and_then(|s| crate::text::selection_text(&s)) else {
                 return;
             };
             let Some(window) = self.window() else {
@@ -1358,8 +1412,10 @@ define_class!(
         // `AXPress`: what accessibility clients press a button with.
         #[unsafe(method(accessibilityPerformPress))]
         fn accessibility_perform_press(&self) -> bool {
-            self.keyboard_surface().is_some_and(|surface| {
-                crate::input::accessibility_press(&surface, &NshView(self.retain()))
+            crate::access::on_main(|| {
+                self.keyboard_surface().is_some_and(|surface| {
+                    crate::input::accessibility_press(&surface, &NshView(self.retain()))
+                })
             })
         }
 
@@ -1367,8 +1423,10 @@ define_class!(
         // with (VoiceOver's VO-Shift-M).
         #[unsafe(method(accessibilityPerformShowMenu))]
         fn accessibility_perform_show_menu(&self) -> bool {
-            self.keyboard_surface().is_some_and(|surface| {
-                crate::input::accessibility_show_menu(&surface, &NshView(self.retain()))
+            crate::access::on_main(|| {
+                self.keyboard_surface().is_some_and(|surface| {
+                    crate::input::accessibility_show_menu(&surface, &NshView(self.retain()))
+                })
             })
         }
 
@@ -1376,72 +1434,80 @@ define_class!(
         // element (`accessibilityActions`), when it declares them.
         #[unsafe(method(accessibilityPerformIncrement))]
         fn accessibility_perform_increment(&self) -> bool {
-            crate::access::perform_named(&NshView(self.retain()), "increment")
+            crate::access::on_main(|| {
+                crate::access::perform_named(&NshView(self.retain()), "increment")
+            })
         }
 
         #[unsafe(method(accessibilityPerformDecrement))]
         fn accessibility_perform_decrement(&self) -> bool {
-            crate::access::perform_named(&NshView(self.retain()), "decrement")
+            crate::access::on_main(|| {
+                crate::access::perform_named(&NshView(self.retain()), "decrement")
+            })
         }
 
         // Actions AppKit dispatches by name, including the legacy
         // `AXIncrement` / `AXDecrement` / `AXPress` path.
         #[unsafe(method(accessibilityPerformAction:))]
         fn accessibility_perform_action(&self, action: &NSString) {
-            let view = NshView(self.retain());
-            // SAFETY: immutable AppKit action names.
-            let (increment, decrement, press) = unsafe {
-                (
-                    objc2_app_kit::NSAccessibilityIncrementAction,
-                    objc2_app_kit::NSAccessibilityDecrementAction,
-                    objc2_app_kit::NSAccessibilityPressAction,
-                )
-            };
-            let handled = if action.isEqualToString(increment) {
-                crate::access::perform_named(&view, "increment")
-            } else if action.isEqualToString(decrement) {
-                crate::access::perform_named(&view, "decrement")
-            } else if action.isEqualToString(press) {
-                crate::access::perform_named(&view, "activate")
-            } else {
-                false
-            };
-            if !handled {
-                // SAFETY: NSView's own handling of other actions, and of
-                // `AXPress` on a view that only presses.
-                let _: () = unsafe { msg_send![super(self), accessibilityPerformAction: action] };
-            }
+            crate::access::on_main(|| {
+                let view = NshView(self.retain());
+                // SAFETY: immutable AppKit action names.
+                let (increment, decrement, press) = unsafe {
+                    (
+                        objc2_app_kit::NSAccessibilityIncrementAction,
+                        objc2_app_kit::NSAccessibilityDecrementAction,
+                        objc2_app_kit::NSAccessibilityPressAction,
+                    )
+                };
+                let handled = if action.isEqualToString(increment) {
+                    crate::access::perform_named(&view, "increment")
+                } else if action.isEqualToString(decrement) {
+                    crate::access::perform_named(&view, "decrement")
+                } else if action.isEqualToString(press) {
+                    crate::access::perform_named(&view, "activate")
+                } else {
+                    false
+                };
+                if !handled {
+                    // SAFETY: NSView's own handling of other actions, and of
+                    // `AXPress` on a view that only presses.
+                    let _: () = unsafe { msg_send![super(self), accessibilityPerformAction: action] };
+                }
+            })
         }
 
         // AppKit offers `AXPress` and `AXShowMenu` on every view that
         // implements them: only on the views they act on.
         #[unsafe(method(isAccessibilitySelectorAllowed:))]
         fn is_accessibility_selector_allowed(&self, selector: Sel) -> bool {
-            if selector == sel!(accessibilityPerformPress) {
-                self.ivars().state.try_borrow().is_ok()
-                    && self.keyboard_surface().is_some_and(|surface| {
-                        crate::input::takes_accessibility_press(&surface, &NshView(self.retain()))
-                    })
-            } else if selector == sel!(accessibilityPerformShowMenu) {
-                self.ivars().state.try_borrow().is_ok()
-                    && self.keyboard_surface().is_some_and(|surface| {
-                        crate::input::takes_accessibility_show_menu(
-                            &surface,
-                            &NshView(self.retain()),
-                        )
-                    })
-            } else if selector == sel!(accessibilityPerformIncrement) {
-                crate::access::offers(&NshView(self.retain()), "increment")
-            } else if selector == sel!(accessibilityPerformDecrement) {
-                crate::access::offers(&NshView(self.retain()), "decrement")
-            } else if let Some(allowed) = crate::access::table::allows(&NshView(self.retain()), selector) {
-                allowed
-            } else if let Some(allowed) = crate::access::text_spans::allows_selection(&NshView(self.retain()), selector) {
-                allowed
-            } else {
-                // SAFETY: NSView's own answer.
-                unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
-            }
+            crate::access::on_main(|| {
+                if selector == sel!(accessibilityPerformPress) {
+                    self.ivars().state.try_borrow().is_ok()
+                        && self.keyboard_surface().is_some_and(|surface| {
+                            crate::input::takes_accessibility_press(&surface, &NshView(self.retain()))
+                        })
+                } else if selector == sel!(accessibilityPerformShowMenu) {
+                    self.ivars().state.try_borrow().is_ok()
+                        && self.keyboard_surface().is_some_and(|surface| {
+                            crate::input::takes_accessibility_show_menu(
+                                &surface,
+                                &NshView(self.retain()),
+                            )
+                        })
+                } else if selector == sel!(accessibilityPerformIncrement) {
+                    crate::access::offers(&NshView(self.retain()), "increment")
+                } else if selector == sel!(accessibilityPerformDecrement) {
+                    crate::access::offers(&NshView(self.retain()), "decrement")
+                } else if let Some(allowed) = crate::access::table::allows(&NshView(self.retain()), selector) {
+                    allowed
+                } else if let Some(allowed) = crate::access::text_spans::allows_selection(&NshView(self.retain()), selector) {
+                    allowed
+                } else {
+                    // SAFETY: NSView's own answer.
+                    unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
+                }
+            })
         }
 
         #[unsafe(method(keyUp:))]
@@ -1486,23 +1552,27 @@ define_class!(
         // A leaf (#2066) has no superview: its parent is the view it is in.
         #[unsafe(method_id(accessibilityParent))]
         fn accessibility_parent(&self) -> Option<Retained<AnyObject>> {
-            let leaf_parent = (self.ivars().leaf_of.get() != 0)
-                .then(|| self.ivars().parent.borrow().as_ref().and_then(|p| p.load()))
-                .flatten();
-            match leaf_parent {
-                Some(parent) => Some(Retained::into_super(Retained::into_super(
-                    Retained::into_super(Retained::into_super(parent)),
-                ))),
-                // SAFETY: NSView's own parent.
-                None => unsafe { msg_send![super(self), accessibilityParent] },
-            }
+            crate::access::on_main(|| {
+                let leaf_parent = (self.ivars().leaf_of.get() != 0)
+                    .then(|| self.ivars().parent.borrow().as_ref().and_then(|p| p.load()))
+                    .flatten();
+                match leaf_parent {
+                    Some(parent) => Some(Retained::into_super(Retained::into_super(
+                        Retained::into_super(Retained::into_super(parent)),
+                    ))),
+                    // SAFETY: NSView's own parent.
+                    None => unsafe { msg_send![super(self), accessibilityParent] },
+                }
+            })
         }
 
         #[unsafe(method(accessibilityFrame))]
         fn accessibility_frame(&self) -> NSRect {
-            crate::access::frame(self).unwrap_or_else(|| {
-                // SAFETY: NSView's own geometry for an unattached view.
-                unsafe { msg_send![super(self), accessibilityFrame] }
+            crate::access::on_main(|| {
+                crate::access::frame(self).unwrap_or_else(|| {
+                    // SAFETY: NSView's own geometry for an unattached view.
+                    unsafe { msg_send![super(self), accessibilityFrame] }
+                })
             })
         }
 
@@ -1510,50 +1580,58 @@ define_class!(
         // in the order they are on screen ([`crate::access::in_reading_order`]).
         #[unsafe(method_id(accessibilityChildren))]
         fn accessibility_children(&self) -> Option<Retained<NSArray>> {
-            let reached = self
-                .ivars()
-                .state
-                .try_borrow()
-                .map_or(crate::access::Reached::All, |s| crate::access::reached(&s));
-            let all = || -> Option<Retained<NSArray>> {
-                // SAFETY: NSView's own children.
-                let all: Option<Retained<NSArray>> =
-                    unsafe { msg_send![super(self), accessibilityChildren] };
-                let view = NshView(self.retain());
-                // Leaves (#2066) are in no view hierarchy for AppKit to list.
-                let all = crate::access::with_leaves(&view, all);
-                crate::access::in_reading_order(&view, crate::access::text_spans::children(&view, all))
-            };
-            match reached {
-                crate::access::Reached::All => {
-                    crate::access::scroll_bar::with_bar(&NshView(self.retain()), all())
+            crate::access::on_main(|| {
+                let reached = self
+                    .ivars()
+                    .state
+                    .try_borrow()
+                    .map_or(crate::access::Reached::All, |s| crate::access::reached(&s));
+                let all = || -> Option<Retained<NSArray>> {
+                    // SAFETY: NSView's own children.
+                    let all: Option<Retained<NSArray>> =
+                        unsafe { msg_send![super(self), accessibilityChildren] };
+                    let view = NshView(self.retain());
+                    // Leaves (#2066) are in no view hierarchy for AppKit to list.
+                    let all = crate::access::with_leaves(&view, all);
+                    crate::access::in_reading_order(&view, crate::access::text_spans::children(&view, all))
+                };
+                match reached {
+                    crate::access::Reached::All => {
+                        crate::access::scroll_bar::with_bar(&NshView(self.retain()), all())
+                    }
+                    crate::access::Reached::Controls => Some(crate::access::controls(all())),
+                    crate::access::Reached::None => Some(NSArray::new()),
                 }
-                crate::access::Reached::Controls => Some(crate::access::controls(all())),
-                crate::access::Reached::None => Some(NSArray::new()),
-            }
+            })
         }
 
         #[unsafe(method(setAccessibilitySelectedTextRange:))]
         fn set_accessibility_text_range(&self, range: NSRange) {
-            let view = NshView(self.retain());
-            let length = view.try_state().and_then(|s| s.text.as_ref().map(|t| t.text.len_utf16()));
-            if let Some(length) = length { crate::access::text_spans::select(&view, 0..length, range); }
+            crate::access::on_main(|| {
+                let view = NshView(self.retain());
+                let length = view.try_state().and_then(|s| s.text.as_ref().map(|t| t.text.len_utf16()));
+                if let Some(length) = length { crate::access::text_spans::select(&view, 0..length, range); }
+            })
         }
 
         #[unsafe(method(accessibilitySelectedTextRange))]
         fn accessibility_text_range(&self) -> NSRange {
-            let view = NshView(self.retain());
-            let length = view.try_state().and_then(|s| s.text.as_ref().map(|t| t.text.len_utf16()));
-            length.and_then(|length| crate::access::text_spans::selection(&view, 0..length))
-                .map_or(NSRange::new(objc2_foundation::NSNotFound as usize, 0), |(range, _)| range)
+            crate::access::on_main(|| {
+                let view = NshView(self.retain());
+                let length = view.try_state().and_then(|s| s.text.as_ref().map(|t| t.text.len_utf16()));
+                length.and_then(|length| crate::access::text_spans::selection(&view, 0..length))
+                    .map_or(NSRange::new(objc2_foundation::NSNotFound as usize, 0), |(range, _)| range)
+            })
         }
 
         #[unsafe(method_id(accessibilitySelectedText))]
         fn accessibility_selected_text(&self) -> Option<Retained<NSString>> {
-            let view = NshView(self.retain());
-            let length = view.try_state().and_then(|s| s.text.as_ref().map(|t| t.text.len_utf16()));
-            length.and_then(|length| crate::access::text_spans::selection(&view, 0..length))
-                .map(|(_, text)| NSString::from_str(&text))
+            crate::access::on_main(|| {
+                let view = NshView(self.retain());
+                let length = view.try_state().and_then(|s| s.text.as_ref().map(|t| t.text.len_utf16()));
+                length.and_then(|length| crate::access::text_spans::selection(&view, 0..length))
+                    .map(|(_, text)| NSString::from_str(&text))
+            })
         }
 
         // `AXInvalid` beside AppKit's attributes while the content is
@@ -1561,43 +1639,49 @@ define_class!(
         // property for it, so it is answered here, as WebKit does.
         #[unsafe(method_id(accessibilityAttributeNames))]
         fn accessibility_attribute_names(&self) -> Retained<NSArray> {
-            // SAFETY: NSView's own attributes, from its NSAccessibility
-            // properties.
-            let names: Retained<NSArray> =
-                unsafe { msg_send![super(self), accessibilityAttributeNames] };
-            if self.ivars().state.try_borrow().is_ok_and(|s| crate::access::invalid(&s)) {
-                let name = NSString::from_str(crate::access::INVALID_ATTRIBUTE);
-                // SAFETY: an array of attribute names, which are strings.
-                unsafe { msg_send![&*names, arrayByAddingObject: &*name] }
-            } else {
-                names
-            }
+            crate::access::on_main(|| {
+                // SAFETY: NSView's own attributes, from its NSAccessibility
+                // properties.
+                let names: Retained<NSArray> =
+                    unsafe { msg_send![super(self), accessibilityAttributeNames] };
+                if self.ivars().state.try_borrow().is_ok_and(|s| crate::access::invalid(&s)) {
+                    let name = NSString::from_str(crate::access::INVALID_ATTRIBUTE);
+                    // SAFETY: an array of attribute names, which are strings.
+                    unsafe { msg_send![&*names, arrayByAddingObject: &*name] }
+                } else {
+                    names
+                }
+            })
         }
 
         #[unsafe(method_id(accessibilityAttributeValue:))]
         fn accessibility_attribute_value(&self, attribute: &NSString) -> Option<Retained<AnyObject>> {
-            if attribute.to_string() == crate::access::INVALID_ATTRIBUTE {
-                let invalid =
-                    self.ivars().state.try_borrow().is_ok_and(|s| crate::access::invalid(&s));
-                let value = NSString::from_str(if invalid { "true" } else { "false" });
-                Some(Retained::into_super(Retained::into_super(value)))
-            } else {
-                // SAFETY: NSView's own answer, from its NSAccessibility
-                // properties.
-                unsafe { msg_send![super(self), accessibilityAttributeValue: attribute] }
-            }
+            crate::access::on_main(|| {
+                if attribute.to_string() == crate::access::INVALID_ATTRIBUTE {
+                    let invalid =
+                        self.ivars().state.try_borrow().is_ok_and(|s| crate::access::invalid(&s));
+                    let value = NSString::from_str(if invalid { "true" } else { "false" });
+                    Some(Retained::into_super(Retained::into_super(value)))
+                } else {
+                    // SAFETY: NSView's own answer, from its NSAccessibility
+                    // properties.
+                    unsafe { msg_send![super(self), accessibilityAttributeValue: attribute] }
+                }
+            })
         }
 
         // Its label, else for a view that folds its content the texts in
         // it ([`crate::access::content_label`]).
         #[unsafe(method_id(accessibilityLabel))]
         fn accessibility_label(&self) -> Option<Retained<NSString>> {
-            // SAFETY: NSView's own label, as `setAccessibilityLabel:` set it.
-            let own: Option<Retained<NSString>> =
-                unsafe { msg_send![super(self), accessibilityLabel] };
-            own.or_else(|| {
-                crate::access::content_label(&NshView(self.retain()))
-                    .map(|name| NSString::from_str(&name))
+            crate::access::on_main(|| {
+                // SAFETY: NSView's own label, as `setAccessibilityLabel:` set it.
+                let own: Option<Retained<NSString>> =
+                    unsafe { msg_send![super(self), accessibilityLabel] };
+                own.or_else(|| {
+                    crate::access::content_label(&NshView(self.retain()))
+                        .map(|name| NSString::from_str(&name))
+                })
             })
         }
 
@@ -1606,12 +1690,14 @@ define_class!(
         // ([`crate::access::content_value`]).
         #[unsafe(method_id(accessibilityValue))]
         fn accessibility_value(&self) -> Option<Retained<AnyObject>> {
-            // SAFETY: NSView's own value, as `setAccessibilityValue:` set it.
-            let own: Option<Retained<AnyObject>> =
-                unsafe { msg_send![super(self), accessibilityValue] };
-            own.or_else(|| {
-                crate::access::content_value(&NshView(self.retain()))
-                    .map(|name| Retained::into_super(Retained::into_super(NSString::from_str(&name))))
+            crate::access::on_main(|| {
+                // SAFETY: NSView's own value, as `setAccessibilityValue:` set it.
+                let own: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![super(self), accessibilityValue] };
+                own.or_else(|| {
+                    crate::access::content_value(&NshView(self.retain()))
+                        .map(|name| Retained::into_super(Retained::into_super(NSString::from_str(&name))))
+                })
             })
         }
 
@@ -1621,130 +1707,170 @@ define_class!(
         fn accessibility_custom_actions(
             &self,
         ) -> Option<Retained<NSArray<objc2_app_kit::NSAccessibilityCustomAction>>> {
-            crate::access::custom_actions(&NshView(self.retain()))
+            crate::access::on_main(|| {
+                crate::access::custom_actions(&NshView(self.retain()))
+            })
         }
 
         // AppKit's action names, with the standard actions the view
         // declares ([`crate::access::action_names`]).
         #[unsafe(method_id(accessibilityActionNames))]
         fn accessibility_action_names(&self) -> Retained<NSArray<NSString>> {
-            // SAFETY: NSView's own action names, from its role and
-            // accessibility properties.
-            let names: Retained<NSArray<NSString>> =
-                unsafe { msg_send![super(self), accessibilityActionNames] };
-            crate::access::action_names(&NshView(self.retain()), names)
+            crate::access::on_main(|| {
+                // SAFETY: NSView's own action names, from its role and
+                // accessibility properties.
+                let names: Retained<NSArray<NSString>> =
+                    unsafe { msg_send![super(self), accessibilityActionNames] };
+                crate::access::action_names(&NshView(self.retain()), names)
+            })
         }
 
         // A scroll area's bar on its axis ([`crate::access::scroll_bar`]).
         #[unsafe(method_id(accessibilityVerticalScrollBar))]
         fn accessibility_vertical_scroll_bar(&self) -> Option<Retained<AnyObject>> {
-            crate::access::scroll_bar::bar(&NshView(self.retain()), true)
-                .map(|bar| bar.into_super().into_super().into_super())
+            crate::access::on_main(|| {
+                crate::access::scroll_bar::bar(&NshView(self.retain()), true)
+                    .map(|bar| bar.into_super().into_super().into_super())
+            })
         }
 
         #[unsafe(method_id(accessibilityHorizontalScrollBar))]
         fn accessibility_horizontal_scroll_bar(&self) -> Option<Retained<AnyObject>> {
-            crate::access::scroll_bar::bar(&NshView(self.retain()), false)
-                .map(|bar| bar.into_super().into_super().into_super())
+            crate::access::on_main(|| {
+                crate::access::scroll_bar::bar(&NshView(self.retain()), false)
+                    .map(|bar| bar.into_super().into_super().into_super())
+            })
         }
 
         #[unsafe(method_id(accessibilityRows))]
         fn accessibility_rows(&self) -> Option<Retained<NSArray>> {
-            crate::access::table::rows(&NshView(self.retain()))
-                .map(|rows| crate::access::table::array(&rows))
+            crate::access::on_main(|| {
+                crate::access::table::rows(&NshView(self.retain()))
+                    .map(|rows| crate::access::table::array(&rows))
+            })
         }
 
         #[unsafe(method_id(accessibilityVisibleRows))]
         fn accessibility_visible_rows(&self) -> Option<Retained<NSArray>> {
-            crate::access::table::rows(&NshView(self.retain())).map(|rows| {
-                crate::access::table::array(&rows.into_iter().filter(NshView::shown).collect::<Vec<_>>())
+            crate::access::on_main(|| {
+                crate::access::table::rows(&NshView(self.retain())).map(|rows| {
+                    crate::access::table::array(&rows.into_iter().filter(NshView::shown).collect::<Vec<_>>())
+                })
             })
         }
 
         #[unsafe(method_id(accessibilityColumns))]
         fn accessibility_columns(&self) -> Option<Retained<NSArray>> {
-            crate::access::table::columns(&NshView(self.retain()), false)
+            crate::access::on_main(|| {
+                crate::access::table::columns(&NshView(self.retain()), false)
+            })
         }
 
         #[unsafe(method_id(accessibilityVisibleColumns))]
         fn accessibility_visible_columns(&self) -> Option<Retained<NSArray>> {
-            crate::access::table::columns(&NshView(self.retain()), true)
+            crate::access::on_main(|| {
+                crate::access::table::columns(&NshView(self.retain()), true)
+            })
         }
 
         #[unsafe(method_id(accessibilityVisibleCells))]
         fn accessibility_visible_cells(&self) -> Option<Retained<NSArray>> {
-            crate::access::table::visible_cells(&NshView(self.retain()))
+            crate::access::on_main(|| {
+                crate::access::table::visible_cells(&NshView(self.retain()))
+            })
         }
 
         // The active descendant the view names, else AppKit's
         // ([`crate::access::active_descendant`]).
         #[unsafe(method_id(accessibilitySelectedChildren))]
         fn accessibility_selected_children(&self) -> Option<Retained<NSArray>> {
-            match crate::access::active_descendant(&NshView(self.retain())) {
-                Some(active) => Some(NSArray::from_retained_slice(&[active])),
-                // SAFETY: NSView's own answer.
-                None => unsafe { msg_send![super(self), accessibilitySelectedChildren] },
-            }
+            crate::access::on_main(|| {
+                match crate::access::active_descendant(&NshView(self.retain())) {
+                    Some(active) => Some(NSArray::from_retained_slice(&[active])),
+                    // SAFETY: NSView's own answer.
+                    None => unsafe { msg_send![super(self), accessibilitySelectedChildren] },
+                }
+            })
         }
 
         // The views it controls ([`crate::access::controlled`]).
         #[unsafe(method_id(accessibilityLinkedUIElements))]
         fn accessibility_linked_ui_elements(&self) -> Option<Retained<NSArray>> {
-            match crate::access::controlled(&NshView(self.retain())) {
-                Some(linked) => Some(linked),
-                // SAFETY: NSView's own answer.
-                None => unsafe { msg_send![super(self), accessibilityLinkedUIElements] },
-            }
+            crate::access::on_main(|| {
+                match crate::access::controlled(&NshView(self.retain())) {
+                    Some(linked) => Some(linked),
+                    // SAFETY: NSView's own answer.
+                    None => unsafe { msg_send![super(self), accessibilityLinkedUIElements] },
+                }
+            })
         }
 
         #[unsafe(method_id(accessibilitySelectedRows))]
         fn accessibility_selected_rows(&self) -> Option<Retained<NSArray>> {
-            crate::access::table::rows(&NshView(self.retain())).map(|rows| {
-                crate::access::table::array(&rows.into_iter().filter(|r| r.ns().isAccessibilitySelected()).collect::<Vec<_>>())
+            crate::access::on_main(|| {
+                crate::access::table::rows(&NshView(self.retain())).map(|rows| {
+                    crate::access::table::array(&rows.into_iter().filter(|r| r.ns().isAccessibilitySelected()).collect::<Vec<_>>())
+                })
             })
         }
 
         #[unsafe(method(accessibilityRowCount))]
         fn accessibility_row_count(&self) -> isize {
-            crate::access::table::rows(&NshView(self.retain())).map_or(0, |r| r.len() as isize)
+            crate::access::on_main(|| {
+                crate::access::table::rows(&NshView(self.retain())).map_or(0, |r| r.len() as isize)
+            })
         }
 
         #[unsafe(method(accessibilityColumnCount))]
         fn accessibility_column_count(&self) -> isize {
-            crate::access::table::column_count(&NshView(self.retain())) as isize
+            crate::access::on_main(|| {
+                crate::access::table::column_count(&NshView(self.retain())) as isize
+            })
         }
 
         #[unsafe(method(accessibilityIndex))]
         fn accessibility_index(&self) -> isize {
-            crate::access::table::row_index(&NshView(self.retain())).map_or(0, |i| i as isize)
+            crate::access::on_main(|| {
+                crate::access::table::row_index(&NshView(self.retain())).map_or(0, |i| i as isize)
+            })
         }
 
         #[unsafe(method(accessibilityRowIndexRange))]
         fn accessibility_row_index_range(&self) -> NSRange {
-            crate::access::table::range(&NshView(self.retain()), false)
+            crate::access::on_main(|| {
+                crate::access::table::range(&NshView(self.retain()), false)
+            })
         }
 
         #[unsafe(method(accessibilityColumnIndexRange))]
         fn accessibility_column_index_range(&self) -> NSRange {
-            crate::access::table::range(&NshView(self.retain()), true)
+            crate::access::on_main(|| {
+                crate::access::table::range(&NshView(self.retain()), true)
+            })
         }
 
         #[unsafe(method_id(accessibilityCellForColumn:row:))]
         fn accessibility_cell(&self, column: isize, row: isize) -> Option<Retained<AnyObject>> {
-            crate::access::table::cell(&NshView(self.retain()), column, row)
-                .map(|v| v.ns().retain().into_super().into_super().into_super())
+            crate::access::on_main(|| {
+                crate::access::table::cell(&NshView(self.retain()), column, row)
+                    .map(|v| v.ns().retain().into_super().into_super().into_super())
+            })
         }
 
         #[unsafe(method_id(accessibilityHeader))]
         fn accessibility_header(&self) -> Option<Retained<AnyObject>> {
-            crate::access::table::header(&NshView(self.retain()))
-                .map(|v| v.ns().retain().into_super().into_super().into_super())
+            crate::access::on_main(|| {
+                crate::access::table::header(&NshView(self.retain()))
+                    .map(|v| v.ns().retain().into_super().into_super().into_super())
+            })
         }
 
         #[unsafe(method_id(accessibilityColumnHeaderUIElements))]
         fn accessibility_column_headers(&self) -> Option<Retained<NSArray>> {
-            crate::access::table::headers(&NshView(self.retain()))
-                .map(|headers| crate::access::table::array(&headers))
+            crate::access::on_main(|| {
+                crate::access::table::headers(&NshView(self.retain()))
+                    .map(|headers| crate::access::table::array(&headers))
+            })
         }
 
         #[unsafe(method(viewDidMoveToSuperview))]
@@ -1775,7 +1901,7 @@ define_class!(
             NshView(self.retain()).rescale();
             // Leaves (#2066) are in no window for AppKit to tell.
             for leaf in NshView(self.retain()).leaf_children() {
-                leaf.rescale();
+                leaf.rescale_leaves();
             }
             if self.ivars().has_window() {
                 self.install_tracking();
@@ -1825,7 +1951,7 @@ define_class!(
         fn view_did_change_backing_properties(&self) {
             NshView(self.retain()).rescale();
             for leaf in NshView(self.retain()).leaf_children() {
-                leaf.rescale();
+                leaf.rescale_leaves();
             }
             if let Some(surface) = self.surface() {
                 crate::system::window_changed(&surface);
@@ -1838,13 +1964,23 @@ impl ViewObj {
     // Only the root stores a surface. A focused child (a Tab stop) uses its
     // ancestors for keyboard handling; drawing and pointer hooks stay root-only.
     fn keyboard_surface(&self) -> Option<std::rc::Rc<Surface>> {
-        if let Some(surface) = self.input_surface() {
+        self.root_surface(Self::input_surface)
+    }
+
+    /// `of` for this view, else for its nearest root: an ancestor, or the
+    /// logical parent of an overlay shown in a panel of its own
+    /// ([`crate::popup`]).
+    fn root_surface(
+        &self,
+        of: impl Fn(&Self) -> Option<std::rc::Rc<Surface>>,
+    ) -> Option<std::rc::Rc<Surface>> {
+        if let Some(surface) = of(self) {
             return Some(surface);
         }
         let mut parent = superview(self);
         while let Some(view) = parent {
             if let Some(root) = view.downcast_ref::<ViewObj>()
-                && let Some(surface) = root.input_surface()
+                && let Some(surface) = of(root)
             {
                 return Some(surface);
             }
@@ -1855,7 +1991,7 @@ impl ViewObj {
         if crate::popup::any_open() {
             let mut parent = NshView::from_ns(self).and_then(|v| v.parent_view());
             while let Some(view) = parent {
-                if let Some(surface) = view.0.input_surface() {
+                if let Some(surface) = of(&view.0) {
                     return Some(surface);
                 }
                 parent = view.parent_view();
@@ -1864,15 +2000,40 @@ impl ViewObj {
         None
     }
 
+    /// Whether this view is a window root (the surface's root or an app `<Window>`'s root).
+    fn is_window_root(&self) -> bool {
+        self.ivars().has_surface() || self.ivars().has_window()
+    }
+
     fn surface(&self) -> Option<std::rc::Rc<Surface>> {
         self.ivars().upgrade_surface()
     }
 
     /// The surface whose content this root view shows: its own, or that of
-    /// the app whose window it is ([`NshView::set_window_of`]). The
-    /// selection's menu items and Services read the selection from it.
+    /// the app whose window it is ([`NshView::set_window_of`]). `None` for
+    /// a view that is no root.
     fn content_surface(&self) -> Option<std::rc::Rc<Surface>> {
         self.surface().or_else(|| self.ivars().upgrade_window())
+    }
+
+    /// [`Self::content_surface`] of this view's root: the selection's menu
+    /// items and Services read the selection from it, also when the first
+    /// responder is a focused child (a Tab stop).
+    fn menu_surface(&self) -> Option<std::rc::Rc<Surface>> {
+        self.root_surface(Self::content_surface)
+    }
+
+    /// [`Self::content_surface`], unless this root's window is under a modal
+    /// dialog ([`crate::window::is_blocked`]): side-effect-free (no
+    /// `input::enter`, no beep), for AppKit queries like
+    /// `acceptsFirstResponder`.
+    fn unblocked_content_surface(&self) -> Option<std::rc::Rc<Surface>> {
+        if let Some(surface) = self.surface() {
+            return (!crate::window::is_blocked(&surface, None)).then_some(surface);
+        }
+        let surface = self.ivars().upgrade_window()?;
+        let root = NshView(self.retain());
+        (!crate::window::is_blocked(&surface, Some(&root))).then_some(surface)
     }
 
     /// The surface an event reaching this view goes to, when it is a root:
@@ -1897,6 +2058,45 @@ impl ViewObj {
         }
         crate::input::enter(&surface, Some(root));
         Some(surface)
+    }
+
+    /// Undo or Redo chosen from the menu: the binding of its key where the
+    /// focus is, else the next responder that answers `action` (the
+    /// window's undo manager, which a focused text field's edits use).
+    fn history_command(&self, role: MenuRole, action: Sel, sender: Option<&AnyObject>) {
+        if let Some(surface) = self.keyboard_surface()
+            && self.menu_binding(&surface, role, true)
+        {
+            return;
+        }
+        // SAFETY: AppKit's responder chain, read and sent a standard
+        // action on the main thread.
+        unsafe {
+            if let Some(next) = self.nextResponder() {
+                next.tryToPerform_with(action, sender);
+            }
+        }
+    }
+
+    /// Whether the first responder above this view that answers `action`
+    /// enables `item`, as AppKit would have asked without this view.
+    fn next_validates(&self, item: &objc2_app_kit::NSMenuItem, action: Sel) -> bool {
+        // SAFETY: AppKit's responder chain, read on the main thread.
+        let mut next = unsafe { self.nextResponder() };
+        while let Some(responder) = next {
+            if responder.respondsToSelector(action) {
+                if !responder.respondsToSelector(sel!(validateMenuItem:)) {
+                    return true;
+                }
+                // SAFETY: an NSMenuItemValidation method returning BOOL.
+                let enabled: objc2::runtime::Bool =
+                    unsafe { msg_send![&*responder, validateMenuItem: item] };
+                return enabled.as_bool();
+            }
+            // SAFETY: as above.
+            next = unsafe { responder.nextResponder() };
+        }
+        false
     }
 
     /// An Edit menu command chosen in the menu rather than by its key
@@ -2191,6 +2391,23 @@ define_class!(
             // SAFETY: NSView's own replacement, on the main thread.
             unsafe { msg_send![super(self), replaceSubview: old, with: new] }
             self.ivars().foreign.set(true);
+        }
+
+        // As [`ViewObj`]'s: children inside `<Scroll>`/`<List>` or clip-shadow
+        // containers are placed by [`NshView::place`]. Without this override,
+        // every child resize calls `[superview setNeedsLayout:YES]` on the
+        // container, making AppKit walk the whole window tree
+        // (`_findAnySubviewNeedingAutoLayoutEngine` and
+        // `_buildLayerTreeWithOwnLayerRequirement:`) on the next commit.
+        // Containers holding a hosted AppKit view or an `NSGlassEffectView`
+        // `contentView` (`glass_content`) keep AppKit layout.
+        #[unsafe(method(setNeedsLayout:))]
+        fn set_needs_layout(&self, flag: bool) {
+            if flag && !self.ivars().glass_content && first_foreign(self).is_none() {
+                return;
+            }
+            // SAFETY: NSView's own setter, on the main thread.
+            unsafe { msg_send![super(self), setNeedsLayout: flag] }
         }
     }
 );
@@ -2652,21 +2869,39 @@ fn content_delegate_mtm(_view: &ViewObj) -> MainThreadMarker {
     MainThreadMarker::from(_view)
 }
 
+/// Where a text view's dedicated selection `CAShapeLayer` attaches so that it
+/// always composites strictly behind the text's glyphs.
+pub(crate) struct SelectionPlacement {
+    pub(crate) host: Retained<CALayer>,
+    pub(crate) below: Option<Retained<CALayer>>,
+    pub(crate) position: CGPoint,
+    pub(crate) size: CGSize,
+    pub(crate) z: CGFloat,
+    pub(crate) transform: CATransform3D,
+    pub(crate) opacity: f32,
+    pub(crate) hidden: bool,
+}
+
 impl NshView {
     /// A new, detached view of node `id`.
     pub(crate) fn new(mtm: MainThreadMarker, id: NodeId, kind: ViewKind) -> Self {
         Self::new_with(mtm, id, kind, false)
     }
 
-    /// A new, detached view of node `id` for the mounter. A plain view is
-    /// made with no backing layer: most in a dense page are boxes whose
-    /// layer is their parent's (cell leaves), and making the backing layer
-    /// is more than half of what a view costs to create (#2066). It gets
-    /// one when it goes into the view hierarchy, or when anything but a
-    /// frame, a bare style, events, props or accessibility comes for it
-    /// ([`NshView::ensure_backed`]).
+    /// A new, detached view of node `id` for the mounter. Plain views and
+    /// texts are made with no backing layer: most in a dense page are leaves
+    /// whose layer is a sublayer of their parent's (cell boxes or text content
+    /// layers), and making the backing layer is more than half of what a view
+    /// costs to create (#2066). It gets one when it goes into the view
+    /// hierarchy, or when anything but a frame, a bare style, events, props or
+    /// accessibility comes for it ([`NshView::ensure_backed`]).
     pub(crate) fn mounted(mtm: MainThreadMarker, id: NodeId, kind: ViewKind) -> Self {
-        Self::new_with(mtm, id, kind, kind == ViewKind::View)
+        Self::new_with(
+            mtm,
+            id,
+            kind,
+            matches!(kind, ViewKind::View | ViewKind::Text),
+        )
     }
 
     /// Gives it its backing layer if it was made without one, with what
@@ -2679,21 +2914,29 @@ impl NshView {
         setup(self.ns());
         if self.is_leaf_layer() {
             // Its box shows it in its parent's layer.
-        } else if let Some(b) = self.ivars().cell_box.borrow_mut().take() {
-            // Its leaves went in its box while it had no layer: they go in
-            // its layer, where a view's leaves are (a container it gets
-            // later takes them from there).
+        } else {
             let host = self.with_body(NSView::layer);
-            crate::surface::quiet(|| {
-                // SAFETY: a main-thread read of the box's sublayers. Copied
-                // first: moving one out of the box mutates the array.
-                if let (Some(host), Some(leaves)) = (&host, unsafe { b.sublayers() }) {
-                    for leaf in leaves.to_vec() {
-                        host.addSublayer(&leaf);
+            if let Some(b) = self.ivars().cell_box.borrow_mut().take() {
+                // Its leaves went in its box while it had no layer: they go in
+                // its layer, where a view's leaves are (a container it gets
+                // later takes them from there).
+                crate::surface::quiet(|| {
+                    // SAFETY: a main-thread read of the box's sublayers. Copied
+                    // first: moving one out of the box mutates the array.
+                    if let (Some(host), Some(leaves)) = (&host, unsafe { b.sublayers() }) {
+                        for leaf in leaves.to_vec() {
+                            host.addSublayer(&leaf);
+                        }
                     }
-                }
-                b.removeFromSuperlayer();
-            });
+                    b.removeFromSuperlayer();
+                });
+            }
+            if let Some(host) = &host
+                && let Some((layer, _)) = self.ivars().content.borrow().as_deref()
+                && layer.superlayer().is_none()
+            {
+                crate::surface::quiet(|| host.addSublayer(layer));
+            }
         }
         self.restyle();
         self.set_layer_geometry();
@@ -2791,6 +3034,7 @@ impl NshView {
     /// Its state, to change. Call [`NshView::changed`] or
     /// [`NshView::moved`] afterwards.
     pub(crate) fn state_mut(&self) -> RefMut<'_, ViewState> {
+        crate::access::table::invalidate();
         self.ivars().state.borrow_mut()
     }
 
@@ -2912,7 +3156,7 @@ impl NshView {
         if let Some(c) = self.container_view() {
             return c;
         }
-        let mtm = self.mtm();
+        let mtm = content_delegate_mtm(&self.0);
         let c = Container::new(mtm, self.ns().bounds());
         setup(&c);
         let children = self.child_views();
@@ -2969,6 +3213,8 @@ impl NshView {
                 layer.setSublayerTransform(IDENTITY);
             }
         }
+        // A fading-edge mask covers the bounds.
+        crate::scroll::update_fade(self);
     }
 
     /// The origin of the container's bounds as AppKit has it: the last
@@ -3022,6 +3268,8 @@ impl NshView {
             layer.setSublayerTransform(IDENTITY);
         }
         crate::scroll::place_shifted(self);
+        // A fading-edge mask stays over the viewport the bounds moved to.
+        crate::scroll::update_fade(self);
     }
 
     /// Something it draws changed: content (text, canvas) is drawn again
@@ -3106,9 +3354,15 @@ impl NshView {
         }
         if let Some(drawn) = &state.text {
             let width = crate::text::drawn_width(drawn, size.width, state.clips());
+            // Underlines can reach under the box.
+            let below = if state.clips() {
+                0.0
+            } else {
+                crate::text::underline_overflow(&drawn.layout)
+            };
             return Some(CGRect::new(
                 CGPoint::new(0.0, 0.0),
-                CGSize::new(width, size.height),
+                CGSize::new(width, size.height + below),
             ));
         }
         state.canvas.as_ref()?.content_bounds(size)
@@ -3144,6 +3398,50 @@ impl NshView {
         }
         self.ivars().rastered.set(false);
         self.clear_canvas_painted();
+        crate::text::clear_selection_layer(self);
+    }
+
+    /// Placement for a text view's dedicated selection `CAShapeLayer`, always
+    /// strictly behind the text's glyphs (below `content_layer` in the parent's
+    /// layer for a leaf text, or at `decor::BEHIND * 0.75` behind
+    /// `content_layer` in the view's own layer for a non-leaf text).
+    pub(crate) fn selection_placement(&self) -> Option<SelectionPlacement> {
+        if self.is_leaf_layer() {
+            let content = self
+                .ivars()
+                .content
+                .borrow()
+                .as_deref()
+                .map(|(l, _)| l.clone())?;
+            let host = content.superlayer()?;
+            return Some(SelectionPlacement {
+                host,
+                position: content.position(),
+                size: content.bounds().size,
+                z: content.zPosition(),
+                transform: content.transform(),
+                opacity: content.opacity(),
+                hidden: content.isHidden(),
+                below: Some(content),
+            });
+        }
+        let host = self.with_body(NSView::layer)?;
+        let below = self
+            .ivars()
+            .content
+            .borrow()
+            .as_deref()
+            .map(|(l, _)| l.clone());
+        Some(SelectionPlacement {
+            size: host.bounds().size,
+            host,
+            below,
+            position: CGPoint::ZERO,
+            z: crate::decor::BEHIND * 0.75,
+            transform: IDENTITY,
+            opacity: 1.0,
+            hidden: false,
+        })
     }
 
     /// Draws its content (text, canvas) again, if it draws any.
@@ -3156,12 +3454,21 @@ impl NshView {
         let Some((layer, _)) = self.content_layer() else {
             return;
         };
+        let has_selection = self
+            .try_state()
+            .is_some_and(|s| s.text.as_ref().is_some_and(|t| t.shows_selection()));
         if self.show_raster(&layer) {
+            if has_selection {
+                crate::surface::quiet(|| crate::text::sync_selection(self));
+            }
             return;
         }
         self.update_canvas_overlay();
         self.clear_canvas_painted();
         layer.setNeedsDisplay();
+        if has_selection {
+            crate::surface::quiet(|| crate::text::sync_selection(self));
+        }
     }
 
     /// Shows the picture of its text the engine thread painted, if it has
@@ -3447,6 +3754,12 @@ impl NshView {
         if let Some(host) = self.with_body(NSView::layer) {
             host.addSublayer(&layer);
         }
+        if self
+            .try_state()
+            .is_some_and(|s| s.text.as_ref().is_some_and(|t| t.shows_selection()))
+        {
+            crate::surface::quiet(|| crate::text::sync_selection(self));
+        }
     }
 
     /// Puts a panned canvas's content layer, which draws
@@ -3631,6 +3944,16 @@ impl NshView {
 
     /// Its window, screen or content size changed: the content layers
     /// draw at the new density.
+    /// Rescales this leaf and any nested leaves inside it (e.g. a plain view
+    /// box holding inner boxes and text leaves) when their host window or its
+    /// backing scale changes.
+    fn rescale_leaves(&self) {
+        self.rescale();
+        for leaf in self.leaf_children() {
+            leaf.rescale_leaves();
+        }
+    }
+
     fn rescale(&self) {
         if crate::canvas::tiles::update(self, true) {
             return;
@@ -3910,6 +4233,12 @@ impl NshView {
         if !keeps {
             self.content_resized();
         }
+        if self
+            .try_state()
+            .is_some_and(|s| s.text.as_ref().is_some_and(|t| t.shows_selection()))
+        {
+            crate::surface::quiet(|| crate::text::sync_selection(self));
+        }
         // The 4096 pixel bound is per side: a layer that grew may need a lower
         // density (and one that shrank, a higher).
         self.rescale();
@@ -3987,6 +4316,13 @@ impl NshView {
         }
         if layer.isHidden() != hidden {
             layer.setHidden(hidden);
+        }
+        if self.is_leaf_layer()
+            && self
+                .try_state()
+                .is_some_and(|s| s.text.as_ref().is_some_and(|t| t.has_selection_layer()))
+        {
+            crate::surface::quiet(|| crate::text::sync_selection_geometry(self));
         }
         if rescaled {
             self.sharpen();
@@ -4066,6 +4402,7 @@ impl NshView {
     /// children without one; hosted native views stay above:
     /// [`first_foreign`]).
     pub(crate) fn insert_before(&self, parent: &NshView, before: Option<&NshView>) {
+        crate::access::table::invalidate();
         self.box_child_views(parent);
         if parent.kind() == ViewKind::View {
             self.note_order(parent, before);
@@ -4088,11 +4425,22 @@ impl NshView {
         } else if parent.is_leaf_layer()
             && let Some(grand) = parent.parent_view()
         {
-            // A leaf has no children: one getting a child becomes a view.
+            // An inline attachment needs the text and its enclosing box in
+            // the view hierarchy, not a child view of a layer-only box.
+            if grand.is_cell_leaf() {
+                grand.materialize_cell();
+            }
             grand.materialize_leaves();
         }
-        let cell = self.kind() == ViewKind::View;
-        if self.leaf_eligible() && (parent.takes_leaves() || (cell && parent.takes_cell_leaves())) {
+        let is_view = self.kind() == ViewKind::View;
+        if (parent.takes_leaves()
+            && match self.kind() {
+                ViewKind::Text => self.leaf_eligible(),
+                ViewKind::View => self.box_ok(false),
+                _ => false,
+            })
+            || (is_view && self.cell_leaf_eligible() && parent.takes_cell_leaves())
+        {
             return self.insert_leaf(parent, before);
         }
         // Children are all leaves or all views: the others become views.
@@ -4110,11 +4458,20 @@ impl NshView {
         container: &NSView,
         before: Option<&NshView>,
     ) -> Option<Retained<NSView>> {
+        // A built-in bar lifted out of a scroll view's container, above it
+        // (its fading edges, `crate::scroll::update_fade`), is above every
+        // child: what goes below it goes on top of them.
+        let lifted = |b: &NshView| {
+            parent.with_body(|body| {
+                !std::ptr::eq(body, container)
+                    && superview(b.ns()).is_some_and(|p| std::ptr::eq(&*p, body))
+            })
+        };
         match before {
-            Some(b) => Some(Retained::from(b.ns())),
+            Some(b) if !lifted(b) => Some(Retained::from(b.ns())),
             // A lifted input's pad is not what children stack under: it
             // rides directly above its own anchor, out of their way.
-            None => first_foreign(container).filter(|v| !parent.is_raised(v)),
+            _ => first_foreign(container).filter(|v| !parent.is_raised(v)),
         }
     }
 
@@ -4140,6 +4497,14 @@ impl NshView {
 
     fn insert_view(&self, parent: &NshView, before: Option<&NshView>) {
         self.ensure_backed();
+        // The mounter places child views by frame alone. Once a window lays
+        // out with Auto Layout (e.g. a glass or backdrop view), AppKit gives
+        // subviews with autoresizing translation enabled constraints and
+        // anchors that nothing here reads; disable it right before entering
+        // the `NSView` hierarchy while keeping leaf views free of
+        // `_NSViewLayoutAux`. App windows re-enable it in `window::open_window`.
+        self.ns()
+            .setTranslatesAutoresizingMaskIntoConstraints(false);
         *self.ivars().parent.borrow_mut() = Some(objc2::rc::Weak::from_retained(&parent.0));
         self.ivars().parent_id.set(Some(parent.id()));
         let container = parent.container();
@@ -4159,6 +4524,7 @@ impl NshView {
         if inputs != 0 {
             crate::scroll::commit_ancestors(self);
         }
+        crate::scroll::inserted(parent, self);
     }
 
     /// Puts its content layer in `parent`'s container layer, below
@@ -4240,16 +4606,24 @@ impl NshView {
         // do for a view.
         crate::sight::moved();
         self.place();
+        if self
+            .try_state()
+            .is_some_and(|s| s.text.as_ref().is_some_and(|t| t.shows_selection()))
+        {
+            crate::surface::quiet(|| crate::text::sync_selection(self));
+        }
         self.sharpen();
-        if parent.ns().window().is_some() {
-            self.rescale();
+        if parent.in_window() {
+            self.rescale_leaves();
         }
     }
 
-    /// Makes this cell leaf a child view of its row, in its place among its
-    /// siblings (#2066); for a view in a cell leaf, that cell.
+    /// Makes this box leaf a child view of its parent, in its place among its
+    /// siblings (#2066); for a view nested inside a box leaf, materializes the
+    /// enclosing box first. When the parent holds non-Cell box leaves, all of
+    /// its leaves materialize together so z-order with the new view stays exact.
     fn materialize_cell(&self) {
-        // The cell itself, when this is a view in one: a view in its box
+        // The box itself, when this is a view in one: a view in its box
         // cannot be a child view of a view in no hierarchy.
         if let Some(p) = self
             .parent_view()
@@ -4262,6 +4636,10 @@ impl NshView {
         let Some(parent) = self.parent_view() else {
             return;
         };
+        if !parent.only_cell_leaves() {
+            parent.materialize_leaves();
+            return;
+        }
         let at = parent.ivars().leaf_kids.borrow().as_deref().and_then(|lc| {
             lc.kids_order
                 .iter()
@@ -4286,13 +4664,37 @@ impl NshView {
             && self.only_cell_leaves()
     }
 
-    /// Whether its leaves (if any) are all cells (#2066).
+    /// Whether its leaves (if any) are all `Cell`-role boxes (#2066), which
+    /// do not overlap sibling views in a table row.
     fn only_cell_leaves(&self) -> bool {
         self.ivars().leaf_kids.borrow().as_deref().is_none_or(|lc| {
-            lc.leaves
-                .iter()
-                .all(|l| l.ivars().cell_box.borrow().is_some() || l.ivars().leaf_of.get() == 0)
+            lc.leaves.iter().all(|l| {
+                l.ivars().leaf_of.get() == 0
+                    || (l.ivars().cell_box.borrow().is_some() && NshView(l.clone()).is_table_cell())
+            })
         })
+    }
+
+    /// Whether this view has the `Cell` accessibility role (now or pending in
+    /// the current batch via [`CELL_IDS`]).
+    fn is_table_cell(&self) -> bool {
+        let role = self.state().props().accessibility.role;
+        role == nsh_core::AccessibilityRole::Cell
+            || (role == nsh_core::AccessibilityRole::default()
+                && CELL_IDS.with_borrow(|ids| ids.contains(&self.id())))
+    }
+
+    /// Whether this view (or its nearest non-leaf ancestor) is attached to a
+    /// window.
+    fn in_window(&self) -> bool {
+        let mut at = self.clone();
+        while at.is_leaf_layer() {
+            let Some(parent) = at.parent_view() else {
+                return false;
+            };
+            at = parent;
+        }
+        at.ns().window().is_some()
     }
 
     /// Whether it is a leaf with a box ([`Ivars::cell_box`]).
@@ -4431,6 +4833,12 @@ impl NshView {
             if let Some(l) = leaf.shown_layer() {
                 b.addSublayer(&l);
             }
+            if leaf
+                .try_state()
+                .is_some_and(|s| s.text.as_ref().is_some_and(|t| t.shows_selection()))
+            {
+                crate::surface::quiet(|| crate::text::sync_selection(&leaf));
+            }
         }
         *self.ivars().cell_box.borrow_mut() = Some(b.clone());
         b
@@ -4478,10 +4886,11 @@ impl NshView {
             return;
         }
         let in_cell = parent.is_cell_leaf();
-        if !in_cell && !parent.takes_cell_leaves() {
+        let plain_parent = in_cell || parent.takes_leaves();
+        if !plain_parent && !parent.takes_cell_leaves() {
             return;
         }
-        if !self.box_style_ok(!in_cell) {
+        if !self.box_style_ok(!plain_parent) {
             return;
         }
         let subviews = self.container().subviews();
@@ -4513,21 +4922,22 @@ impl NshView {
             return false;
         }
         let s = self.state();
-        if need_cell {
-            let role = s.props().accessibility.role;
-            let cell = role == nsh_core::AccessibilityRole::Cell
-                || (role == nsh_core::AccessibilityRole::default()
-                    && CELL_IDS.with_borrow(|ids| ids.contains(&self.id())));
-            if !cell {
-                return false;
-            }
+        if need_cell && !self.is_table_cell() {
+            return false;
         }
-        // Accessibility and `testID` only: its own view answers for it.
-        let props_ok = s.props.is_none() || *s.props() == *ViewState::default_props() || {
-            let mut props = s.props().clone();
-            props.accessibility = Default::default();
-            props.test_id = None;
-            props == *ViewState::default_props()
+        // Table cells (`role(Cell)`) only carry accessibility and `testID`;
+        // non-Cell plain decorative/layout views require default props so
+        // semantic roles, `accessibilityControls`, and `testID` targets stay
+        // in the `NSView` hierarchy.
+        let props_ok = if self.is_table_cell() {
+            s.props.is_none() || *s.props() == *ViewState::default_props() || {
+                let mut props = s.props().clone();
+                props.accessibility = Default::default();
+                props.test_id = None;
+                props == *ViewState::default_props()
+            }
+        } else {
+            s.props.is_none() || *s.props() == *ViewState::default_props()
         };
         props_ok
             && crate::decor::boxable(&s)
@@ -4569,7 +4979,11 @@ impl NshView {
     /// own ([`crate::popup`]) the window the panel belongs to, which keeps
     /// the keyboard.
     pub(crate) fn key_window(&self) -> Option<Retained<objc2_app_kit::NSWindow>> {
-        self.ns().window().map(crate::popup::key_window)
+        let mut at = self.clone();
+        while at.is_leaf_layer() {
+            at = at.parent_view()?;
+        }
+        at.ns().window().map(crate::popup::key_window)
     }
 
     /// Whether it is `ancestor` or in its subtree: `isDescendantOf:`, which
@@ -4713,6 +5127,7 @@ impl NshView {
             leaf.ivars().listed_in.set(0);
             leaf.ivars().listed_by.borrow_mut().take();
             self.adjust_waiting(leaf.ivars().waiting.get(), false);
+            leaf.ensure_backed();
             leaf.unleaf_content_layer();
             leaf.insert_view(self, None);
         }
@@ -4721,11 +5136,28 @@ impl NshView {
     /// Makes it (and its sibling leaves) views again once something needs
     /// it to be one: a listener, props or tracked states.
     pub(crate) fn settle_leaf(&self) {
-        if self.is_leaf_layer()
-            && !self.leaf_eligible()
-            && let Some(parent) = self.parent_view()
-        {
-            // A cell, or a view in one, becomes a view alone (#2066).
+        if !self.is_leaf_layer() {
+            return;
+        }
+        let Some(parent) = self.parent_view() else {
+            return;
+        };
+        let ok = match self.kind() {
+            ViewKind::Text => self.leaf_eligible(),
+            ViewKind::View => {
+                let mixed = !parent.is_cell_leaf()
+                    && parent
+                        .container()
+                        .subviews()
+                        .iter()
+                        .any(|v| NshView::from_ns(&v).is_some());
+                self.box_ok(mixed)
+            }
+            _ => false,
+        };
+        if !ok {
+            // A cell, or a view in one, becomes a view alone (or with sibling
+            // non-Cell leaves when the parent is not cell-only, #2066).
             if self.kind() == ViewKind::View {
                 return self.materialize_cell();
             }
@@ -4736,12 +5168,54 @@ impl NshView {
         }
     }
 
+    /// Detaches parent bookkeeping without calling `removeFromSuperview` or
+    /// blurring inputs when `self` holds inputs and moves to another parent
+    /// in the same `NSWindow`. AppKit's `addSubview:` then transfers the view
+    /// directly so first responder, field editors, and active IME compositions
+    /// stay intact. Returns `true` when detached in place.
+    pub(crate) fn detach_for_same_window_insert(&self, parent: &NshView) -> bool {
+        if self.is_leaf_layer()
+            || self.state().input_count == 0
+            || self.parent_view().as_ref() == Some(parent)
+        {
+            return false;
+        }
+        let Some(from_window) = self.ns().window() else {
+            return false;
+        };
+        let Some(target) = std::iter::successors(Some(parent.clone()), NshView::parent_view)
+            .find(|v| !v.is_leaf_layer())
+        else {
+            return false;
+        };
+        let target_container = target.container();
+        let Some(to_window) = target_container.window() else {
+            return false;
+        };
+        if !std::ptr::eq(&*from_window, &*to_window)
+            || target_container.isHiddenOrHasHiddenAncestor()
+            || parent.state().style().hidden
+        {
+            return false;
+        }
+        if let Some(old_parent) = self.parent_view() {
+            old_parent.forget_order(self);
+            old_parent.track_inputs(self.state().input_count, false);
+            old_parent.adjust_waiting(self.ivars().waiting.get(), false);
+        }
+        self.ivars().parent.borrow_mut().take();
+        self.ivars().parent_id.set(None);
+        true
+    }
+
     /// Takes it out of its parent.
     pub(crate) fn unparent(&self) {
+        crate::access::table::invalidate();
         if let Some(p) = self.parent_view() {
             p.forget_order(self);
         }
         if self.ivars().leaf_of.replace(0) != 0 {
+            crate::surface::quiet(|| crate::text::clear_selection_layer(self));
             let parent = self.ivars().parent.borrow_mut().take();
             self.ivars().parent_id.set(None);
             if let Some(parent) = parent.and_then(|p| p.load()).map(NshView) {
@@ -4974,6 +5448,37 @@ impl NshView {
             && !self.ns().isHidden()
     }
 
+    /// Sets whether navigation hides the view, refreshing animation frame
+    /// demand because this can change outside a mount batch.
+    pub(crate) fn set_nav_hidden(&self, hidden: bool) {
+        if self.state().nav_hidden == hidden {
+            return;
+        }
+        self.state_mut().nav_hidden = hidden;
+        // Keyboard lookup follows the AppKit responder chain; containered
+        // nsh views find their surface through their logical parents.
+        let surface = self.surface().or_else(|| {
+            let mut at = Some(self.clone());
+            for _ in 0..256 {
+                let view = at?;
+                if let Some(surface) = view
+                    .ivars()
+                    .upgrade_surface()
+                    .or_else(|| view.ivars().upgrade_window())
+                {
+                    return Some(surface);
+                }
+                at = view.parent_view();
+            }
+            None
+        });
+        if let Some(surface) = surface
+            && let Ok(anim) = surface.anim.try_borrow()
+        {
+            anim.invalidate_visibility();
+        }
+    }
+
     /// Hides or shows the `NSView` as its style and navigation say: hidden
     /// while it is `visibility: hidden` or navigation hides it, as the iOS
     /// backend hides its `UIView`. A view whose layer alone is hidden stays
@@ -5182,6 +5687,17 @@ pub(crate) fn backing_scale_of(view: &NSView) -> CGFloat {
     }
 }
 
+/// The Edit menu's history command an action is (`undo:`, `redo:`).
+fn history_role(action: Sel) -> Option<MenuRole> {
+    if action == sel!(undo:) {
+        Some(MenuRole::Undo)
+    } else if action == sel!(redo:) {
+        Some(MenuRole::Redo)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5310,5 +5826,34 @@ mod tests {
         state.style_box_mut().hidden = true;
         assert!(state.style.is_some());
         assert!(state.style().hidden);
+    }
+
+    #[test]
+    fn materializing_unbacked_text_leaf_reattaches_its_content_layer() {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let parent = NshView::new(mtm, 1, ViewKind::View);
+        let text = NshView::mounted(mtm, 2, ViewKind::Text);
+        assert!(!text.ivars().backed.get(), "mounted text starts unbacked");
+        text.insert_before(&parent, None);
+        assert!(text.is_leaf_layer());
+        let content_layer = text
+            .ivars()
+            .content
+            .borrow()
+            .as_deref()
+            .map(|(l, _)| l.clone())
+            .expect("leaf text has a content layer");
+        assert!(content_layer.superlayer().is_some());
+
+        parent.materialize_leaves();
+        assert!(!text.is_leaf_layer());
+        assert!(text.ivars().backed.get());
+        assert_eq!(
+            content_layer.superlayer().as_deref(),
+            text.ns().layer().as_deref(),
+            "content layer must reattach to the text view's backing layer"
+        );
     }
 }

@@ -27,11 +27,11 @@ jobs:
           - os: macos-15
             target: macos
             triple: aarch64-apple-darwin
-            args: '--arch arm64'
+            args: '--arch arm64 --sign -'
           - os: macos-15-intel
             target: macos
             triple: x86_64-apple-darwin
-            args: '--arch x86_64'
+            args: '--arch x86_64 --sign -'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     steps:

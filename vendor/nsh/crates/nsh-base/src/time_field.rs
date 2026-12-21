@@ -507,6 +507,9 @@ pub(crate) fn field(
     // just typed until it is taken back to that.
     let text_now = signal(untracked(shown));
     let correction = stored(None::<Spawned<()>>);
+    // While the user's typed text waits for its `correction`: the field's
+    // text is the correction's to set.
+    let typing = stored(false);
     let echoes = stored(Vec::<String>::new());
     let focused = signal(false);
     let field_ref = element_ref();
@@ -529,14 +532,33 @@ pub(crate) fn field(
             });
         });
     });
-    // The field's text follows the time shown.
+    // The field's text follows the time shown (but for a typed text: one
+    // batch per event runs this after `typed`, and taking the text back
+    // here would keep the binding from sending the typed text first).
     effect(move || {
         let now = shown();
         untracked(|| {
-            if text_now.get() != now {
+            if !typing.get() && text_now.get() != now {
                 text_now.set(now);
             }
         });
+    });
+
+    // Turning disabled while focused drops the keyboard focus immediately so
+    // no platform can leave a stale focus behind. Also discard any half-typed
+    // digit because `on_blur` skips `hold()` while disabled.
+    effect(move || {
+        if config.disabled.get() {
+            untracked(|| {
+                if editor.with(|e| e.pending_digit.is_some()) {
+                    editor.update(|e| e.pending_digit = None);
+                }
+                if focused.get() {
+                    focused.set(false);
+                    field_ref.blur();
+                }
+            });
+        }
     });
 
     let edit: Edit = Rc::new(move |f| {
@@ -564,6 +586,23 @@ pub(crate) fn field(
             if let Some(task) = correction.replace(None) {
                 task.cancel();
             }
+            typing.replace(false);
+            if config.disabled.get_untracked() {
+                let now = untracked(shown);
+                if text_now.get_untracked() != now {
+                    text_now.set(now);
+                } else if now != text {
+                    text_now.set(text.to_owned());
+                    let task = spawn(async move {
+                        text_now.set(now);
+                    });
+                    correction.replace(Some(task));
+                }
+                return;
+            }
+            // From here the field's text is the correction's (below), also
+            // when the app's answer to an edit runs the effects early.
+            typing.replace(true);
             let before = text_now.get_untracked();
             let (deleted, inserted) = diff(&before, text);
             if inserted.is_empty() && deleted > 0 {
@@ -580,12 +619,16 @@ pub(crate) fn field(
             }
             // Back to the time as it shows: through the typed text first, in a
             // run of its own, so the binding sends it even when the time is
-            // the same.
-            let now = untracked(shown);
+            // the same. The time as it shows then: the app's answer to the
+            // edit lands after this handler.
             text_now.set(text.to_owned());
             let task = spawn(async move {
+                typing.replace(false);
+                let now = untracked(shown);
                 text_now.set(now.clone());
-                field_ref.set_selection(utf16_len(&now), utf16_len(&now));
+                if !config.disabled.get_untracked() {
+                    field_ref.set_selection(utf16_len(&now), utf16_len(&now));
+                }
             });
             correction.replace(Some(task));
         }
@@ -674,20 +717,36 @@ pub(crate) fn field(
         .keyboard_type(KeyboardType::Number)
         .auto_correct(false)
         .auto_capitalize(AutoCapitalize::None)
+        // A disabled field takes no edits either (the platforms' text
+        // fields stay editable under a disabled view).
+        .readonly(config.disabled)
         .disabled(config.disabled)
         .optional_label(config.accessibility_label)
         .accessibility_described_by_target(config.accessibility_described_by)
         .value(move || text_now.get())
         .on_change(move |text: &str| typed(text))
         .on_selection_change(move |selection: &Selection| {
+            if config.disabled.get_untracked() {
+                return;
+            }
             let end = utf16_len(&text_now.get_untracked());
             if (selection.start, selection.end) != (end, end) {
                 field_ref.set_selection(end, end);
             }
         })
-        .on_focus(move || focused.set(true))
+        .on_focus(move || {
+            if config.disabled.get_untracked() {
+                field_ref.blur();
+                return;
+            }
+            focused.set(true);
+        })
         .on_blur(move || {
+            let was_focused = focused.get_untracked();
             focused.set(false);
+            if !was_focused || config.disabled.get_untracked() {
+                return;
+            }
             commit(&SegmentEditor::hold);
         })
         .into_element();

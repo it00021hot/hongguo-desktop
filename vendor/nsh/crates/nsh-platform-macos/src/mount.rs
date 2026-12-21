@@ -58,6 +58,45 @@ pub(crate) struct Mounter {
     /// selection JS set with it in the batch is stale too (its offsets are
     /// for the text JS had, not for what the user typed since).
     stale_values: Vec<NodeId>,
+    /// Scroll views whose children or sticky list changed in this batch and
+    /// need [`crate::scroll::front_sticky`] once the batch is applied.
+    dirty_sticky: FxHashSet<NodeId>,
+    /// Whether this batch mutated tree structure, geometry, scrolling, text, or
+    /// selectability in a way that could affect an active area selection.
+    selection_dirty: Cell<bool>,
+}
+
+/// Items known never to change tree structure, layout geometry, scroll
+/// offsets, visibility, transforms, text content, or `selectable_view`.
+/// Everything else — including any future `MountItem` variant — marks the
+/// active area selection dirty so cached hit-test geometry cannot go stale.
+fn item_keeps_selection_geometry(item: &MountItem) -> bool {
+    matches!(
+        item,
+        MountItem::TrackStates { .. }
+            | MountItem::ProjectStates { .. }
+            | MountItem::Events { .. }
+            | MountItem::Image { .. }
+            | MountItem::Refreshing { .. }
+            | MountItem::Canvas { .. }
+            | MountItem::Shader { .. }
+            | MountItem::GpuView { .. }
+            | MountItem::ShaderTransition { .. }
+            | MountItem::NavShader { .. }
+            | MountItem::ShaderInput { .. }
+            | MountItem::Appearance { .. }
+            | MountItem::Keymap(_)
+            | MountItem::AccessibilityLabel { .. }
+            | MountItem::LayoutAnimation(_)
+            | MountItem::Animation(_)
+            | MountItem::AnimationBindings { .. }
+            | MountItem::Gestures { .. }
+            | MountItem::InputValue { .. }
+            | MountItem::ComponentPropSlots { .. }
+            | MountItem::ComponentProps { .. }
+            | MountItem::ViewStyle { .. }
+            | MountItem::ViewProps { .. }
+    )
 }
 
 /// The time a frame spends releasing deleted views ([`release_later`]).
@@ -83,6 +122,8 @@ impl Mounter {
             released: Rc::default(),
             rasters: crate::text::Rasters::default(),
             stale_values: Vec::new(),
+            dirty_sticky: FxHashSet::default(),
+            selection_dirty: Cell::new(false),
         }
     }
 
@@ -100,6 +141,7 @@ impl Mounter {
         self.views.insert(ROOT_ID, root);
         self.layout_animation = None;
         self.stale.borrow_mut().clear();
+        self.dirty_sticky.clear();
     }
 
     /// `view`'s drawing changed in `damage` (on every frame of an animation
@@ -244,6 +286,7 @@ impl Mounter {
                 crate::shader::ui_changed(&view);
                 crate::shader::shown(&view);
                 crate::gpu_view::shown(&view);
+                crate::transition::shown(&view);
             }
         }
         true
@@ -316,6 +359,11 @@ impl Mounter {
     /// subtree leaves its window with its root alone.
     pub(crate) fn begin_batch(&mut self, items: &[MountItem]) {
         self.batching.set(true);
+        self.selection_dirty.set(
+            items
+                .iter()
+                .any(|item| !item_keeps_selection_geometry(item)),
+        );
         // The cells of the batch (#2066): their role comes after their
         // `Insert`, as the mount is bottom-up.
         crate::view::CELL_IDS.with_borrow_mut(|ids| {
@@ -337,10 +385,14 @@ impl Mounter {
                     MountItem::Events { id, events } => (id, *events != Default::default()),
                     MountItem::TrackStates { id, states } => (id, *states != 0),
                     MountItem::ViewProps { id, props } => (id, {
-                        let mut props = (**props).clone();
-                        props.accessibility = Default::default();
-                        props.test_id = None;
-                        props != Default::default()
+                        if props.accessibility.role == nsh_core::AccessibilityRole::Cell {
+                            let mut props = (**props).clone();
+                            props.accessibility = Default::default();
+                            props.test_id = None;
+                            props != Default::default()
+                        } else {
+                            **props != Default::default()
+                        }
                     }),
                     _ => continue,
                 };
@@ -362,6 +414,13 @@ impl Mounter {
         self.batching.set(false);
         crate::view::CELL_IDS.with_borrow_mut(|ids| ids.clear());
         crate::view::VIEW_IDS.with_borrow_mut(|ids| ids.clear());
+        if !self.dirty_sticky.is_empty() {
+            for id in self.dirty_sticky.drain() {
+                if let Some(view) = self.views.get(&id) {
+                    crate::scroll::front_sticky(view);
+                }
+            }
+        }
         // Texts the batch left alone, painted again out of sparse atlases.
         for (id, moved, from) in self.rasters.take_moved() {
             if let Some(view) = self.get(id) {
@@ -379,7 +438,7 @@ impl Mounter {
         crate::input::release_hidden_focus(surface);
         crate::system::end_batch(surface);
         crate::input::content_moved(surface, None);
-        crate::selectable_view::end_batch(surface);
+        crate::selectable_view::end_batch(surface, self.selection_dirty.replace(false));
         release_later(surface, &self.released);
     }
 
@@ -434,14 +493,11 @@ impl Mounter {
         match item {
             MountItem::Create { id, kind } => {
                 let view = NshView::mounted(surface.mtm, *id, *kind);
-                // The mounter places it by its frame alone. Once its window
-                // lays out with Auto Layout, AppKit gives a view that
-                // translates its autoresizing mask constraints, anchors and
-                // layout storage that nothing here reads: hundreds of bytes
-                // per view. The host root keeps them, and app windows re-enable
-                // them in `window::open_window`.
-                view.ns()
-                    .setTranslatesAutoresizingMaskIntoConstraints(false);
+                // `insert_view` disables autoresizing mask translation right
+                // before attaching a view to an `NSView` hierarchy. Setting it
+                // here eagerly allocates AppKit's ~448-byte `_NSViewLayoutAux`
+                // on every leaf `View` and `Text` even though leaves live only
+                // as `CALayer` sublayers and never enter an `NSView` tree.
                 crate::access::created(&view);
                 match kind {
                     ViewKind::Input => crate::text_input::create(surface, &view),
@@ -464,7 +520,8 @@ impl Mounter {
                 child,
                 before,
             } => {
-                let (Some(parent), Some(child)) = (self.get(*parent), self.get(*child)) else {
+                let parent_id = *parent;
+                let (Some(parent), Some(child)) = (self.get(parent_id), self.get(*child)) else {
                     return;
                 };
                 match child.kind() {
@@ -486,7 +543,7 @@ impl Mounter {
                 {
                     return;
                 }
-                if child.has_parent() {
+                if child.has_parent() && !child.detach_for_same_window_insert(parent) {
                     child.unparent();
                 }
                 child.insert_before(parent, before);
@@ -494,8 +551,10 @@ impl Mounter {
                 if parent.kind() == ViewKind::Stack {
                     crate::navigation::stack_changed(surface, parent, Some(child));
                 }
-                if parent.kind() == ViewKind::Scroll {
-                    crate::scroll::child_inserted(parent);
+                let mark_sticky =
+                    parent.kind() == ViewKind::Scroll && crate::scroll::has_sticky(parent);
+                if mark_sticky {
+                    self.dirty_sticky.insert(parent_id);
                 }
             }
             MountItem::Remove { id } => {
@@ -606,6 +665,7 @@ impl Mounter {
                 // viewport.
                 if old.size != frame.size {
                     crate::access::scroll_bar::moved(view);
+                    crate::scroll::resized(surface, view);
                 }
                 match view.kind() {
                     ViewKind::Stack => crate::navigation::stack_resized(surface, view),
@@ -634,12 +694,16 @@ impl Mounter {
                     view.ensure_backed();
                 }
                 if old.hidden != style.hidden {
+                    self.selection_dirty.set(true);
                     // The focus inside goes to the root, as when a batch
                     // hides it otherwise, not to AppKit's next key view.
                     if style.hidden {
                         crate::navigation::drop_focus(surface, view.ns());
                     }
                     view.sync_hidden();
+                }
+                if old.transform != style.transform {
+                    self.selection_dirty.set(true);
                 }
                 crate::input::style_changed(surface, view, old);
                 crate::transition::style_changed(surface, view, old);
@@ -648,6 +712,9 @@ impl Mounter {
                 // A leaf that gets a decoration becomes a view (#2066).
                 view.settle_leaf();
                 crate::access::style_changed(view, old);
+                if old.background_color != style.background_color {
+                    crate::native::style_changed(surface, view);
+                }
             }
             MountItem::Text {
                 id,
@@ -738,9 +805,13 @@ impl Mounter {
             }
             MountItem::StickyCells { id, cells } => {
                 if let Some(view) = self.get(*id).cloned() {
+                    let mut has_sticky = false;
                     self.lend_views(surface, || {
-                        crate::scroll::sticky(surface, &view, cells);
+                        has_sticky = crate::scroll::sticky(surface, &view, cells);
                     });
+                    if has_sticky {
+                        self.dirty_sticky.insert(*id);
+                    }
                 }
             }
             MountItem::ScrollBehavior { id, behavior } => {
@@ -803,6 +874,9 @@ impl Mounter {
                 let old = old
                     .as_deref()
                     .unwrap_or(crate::view::ViewState::default_props());
+                if old.selectable_view != props.selectable_view {
+                    self.selection_dirty.set(true);
+                }
                 view.settle_leaf();
                 crate::input::props_changed(surface, view, old);
                 crate::access::props_changed(view);
@@ -953,7 +1027,7 @@ impl Mounter {
                 crate::window::command(surface, id, view, desktop);
             }
             Command::SetJsResponder { .. } | Command::ClearJsResponder => {
-                crate::input::command(surface, id, command);
+                crate::input::command(surface, view, command);
             }
             Command::ClearSelection => {
                 if let Some(view) = view {

@@ -59,6 +59,8 @@ frame id:faded 0 299 40 40
 frame id:box 0 356 50 20
 tap id:grow
 frame id:box 0 356 150 20
+wait 300
+expect Layout ends: 1
 # A physical spring animates the next commit, and one view's change.
 tap id:spring
 expect Laid out: sprung 150
@@ -264,6 +266,7 @@ covers [nsh] List
 tap id:case-core-reactive
 expect Sum: 3
 expect Peek: 3
+expect Tabs: all, first: all
 expect Effect runs: 1
 expect Batched: yes
 expect Child shown
@@ -277,6 +280,7 @@ expect Effect runs: 2
 tap id:both
 expect Sum: 30
 expect Peek: 30
+expect Tabs: all,sent, first: all
 expect Effect runs: 3
 tap id:toggle
 expect Child hidden
@@ -396,6 +400,29 @@ expect Child gone
 absent Child: pending
 expect Child aborts: 1
 covers [nsh] resource
+# core-loading
+tap id:case-core-loading
+# A linked signal follows its source until set, then again once it changes.
+expect Selected: a
+tap id:pick
+expect Selected: b
+tap id:options
+expect Selected: c
+covers [nsh] linkedSignal
+# The first load shows the fallback, then the content.
+expect Loads: 1
+expect Infos: refetching false, typed, aborted false, loaded
+expect Waiting
+tap id:resolve
+expect User: ready user 1
+absent Waiting
+covers [nsh] Loading
+# A new read value loads again and keeps the value; no fallback again.
+tap id:next
+expect Loads: 2
+expect User: refreshing user 1
+tap id:resolve
+expect User: ready user 2
 # asset-imports
 tap id:case-asset-imports
 # an imported video, and any file imported with `?url`, is its URL
@@ -552,3 +579,15 @@ covers [nsh] WebView
 tap id:case-shaders-available
 expect Shaders available: true
 covers [nsh] shadersAvailable
+# core-templates
+tap id:case-core-templates
+expect Packed once
+frame id:packed 0 64 390 36
+frame id:dot 8 8 20 20
+frame id:show 0 100 40 40
+absent Made on demand
+tap id:show
+expect Made on demand
+frame id:later 0 140 50 30
+covers [nsh:rt] template
+covers [nsh:rt] clone

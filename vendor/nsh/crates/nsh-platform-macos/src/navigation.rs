@@ -53,7 +53,7 @@ use nsh_core::{
     PayloadValue, Point, Points, ROOT_ID, ScreenAnimation, ScreenConfig, Size, ViewKind,
     navigation::{
         Back, Reported, Stack, Tick, Transitions, back_target, innermost, insets_payload,
-        modal_in_offset, modal_out_offset, pop_offsets, push_offsets,
+        modal_in_offset, modal_out_offset, pop_offsets, push_offsets, transition_payload,
     },
 };
 use nsh_engine::ColorScheme;
@@ -158,6 +158,11 @@ impl Fill {
 fn new_backdrop(view: &NshView) -> Retained<Container> {
     let c = Container::new(view.mtm(), NSRect::ZERO);
     c.setWantsLayer(true);
+    // Below the view's own decoration layers (`BEHIND`, `BORDER_BEHIND`),
+    // so borders and fills drawn on the `NavPage` stay visible over it.
+    if let Some(layer) = c.layer() {
+        layer.setZPosition(crate::decor::BEHIND - 1.0);
+    }
     view.with_body(|body| {
         body.addSubview_positioned_relativeTo(&c, NSWindowOrderingMode::Below, None)
     });
@@ -393,6 +398,32 @@ pub(crate) struct Nav {
     shaders: FxHashMap<NodeId, nsh_core::NavShader>,
 }
 
+/// Tells the page a [`Motion::Push`] or [`Motion::Pop`] moves that its
+/// transition started or ended (`kind`), when it listens.
+fn page_event(surface: &Surface, motion: &Motion, kind: EventKind) {
+    let (page, closing) = match motion.inner() {
+        Motion::Push { entering, .. } => (entering, false),
+        Motion::Pop {
+            leaving: Leaving::View(v),
+            ..
+        } => (v, true),
+        _ => return,
+    };
+    if page.state().events.contains(kind) {
+        surface.event(page.id(), kind, transition_payload(closing));
+    }
+}
+
+/// A page that came or went at once: its transition starts and ends
+/// together.
+fn page_events_at_once(surface: &Surface, page: &NshView, closing: bool) {
+    for kind in [EventKind::TransitionStart, EventKind::TransitionEnd] {
+        if page.state().events.contains(kind) {
+            surface.event(page.id(), kind, transition_payload(closing));
+        }
+    }
+}
+
 fn dark(surface: &Surface) -> bool {
     surface.environment.get().color_scheme == ColorScheme::Dark
 }
@@ -542,7 +573,7 @@ fn restore_focus(surface: &Surface, scope: &NSView, view: Option<objc2::rc::Weak
 fn hide(surface: &Surface, view: &NshView) {
     if !view.state().nav_hidden {
         drop_focus(surface, view.ns());
-        view.state_mut().nav_hidden = true;
+        view.set_nav_hidden(true);
         view.sync_hidden();
     }
 }
@@ -550,7 +581,7 @@ fn hide(surface: &Surface, view: &NshView) {
 /// Shows `view` again, unless its style hides it (`visibility: hidden`).
 fn show(view: &NshView) {
     if view.state().nav_hidden {
-        view.state_mut().nav_hidden = false;
+        view.set_nav_hidden(false);
         view.sync_hidden();
     }
 }
@@ -712,12 +743,18 @@ impl ScreenNav {
     /// Places the background, and shows the `header` item (where the core
     /// put it) and only that one.
     fn layout(&mut self, surface: &Surface) {
-        let (w, h) = {
-            let f = self.view.state().frame;
-            (f.size.width.0, f.size.height.0)
+        let ((w, h), opaque) = {
+            let st = self.view.state();
+            (
+                (st.frame.size.width.0, st.frame.size.height.0),
+                crate::visual::opaque_background(st.background(), st.style(), false),
+            )
         };
         // `contentBackground={false}`: none, so what is under the stack shows through.
-        let (w, h) = if self.config.content_background {
+        // An opaque background on the screen itself also hides screens below it;
+        // skipping the backdrop sublayer keeps the screen's own backgroundColor
+        // and borders uncovered.
+        let (w, h) = if self.config.content_background && !opaque {
             (w, h)
         } else {
             (0.0, 0.0)
@@ -877,6 +914,7 @@ impl Nav {
             return;
         }
         self.apply(surface, &motion, 1.0);
+        page_event(surface, &motion, EventKind::TransitionEnd);
         match motion {
             Motion::Shader { .. } => {}
             Motion::Push { stack, .. } => self.settle(surface, stack.id()),
@@ -965,6 +1003,7 @@ impl Nav {
         motion: Motion,
         shader: Option<&nsh_core::NavShader>,
     ) {
+        page_event(surface, &motion, EventKind::TransitionStart);
         self.apply(surface, &motion, 0.0);
         let motion = match shader {
             Some(shader) => motion.through(surface, shader),
@@ -1116,6 +1155,11 @@ impl Nav {
         };
         let own = Self::screen_motion(surface, animation.unwrap_or_default());
         if own.is_none() && shader.is_none() {
+            // At once: the page still hears it came or went.
+            let page = if pushing { find(new) } else { find(old) };
+            if let Some(page) = page {
+                page_events_at_once(surface, &page, !pushing);
+            }
             return;
         }
         let fade = own.is_some_and(|(_, fade)| fade);
@@ -1197,7 +1241,11 @@ impl Nav {
                 };
                 self.start(surface, own.map(|(d, _)| d), motion, shader.as_ref());
             }
-            _ => {
+            (_, leaving) => {
+                // At once: the page still hears it went.
+                if let Some(leaving) = &leaving {
+                    page_events_at_once(surface, leaving, true);
+                }
                 self.settle(surface, stack_id);
                 surface.event(top, EventKind::Dismiss, EventPayload::None);
             }
@@ -1546,11 +1594,32 @@ fn focused_field(root: &NshView) -> bool {
 }
 
 /// A focused field normally keeps Escape from navigating away from a form.
-/// Windows opting into `closeOnEscape` instead dismiss on the first unused
-/// Escape, with their inner modals/stacks taking priority over the window.
+/// A field in the newest modal hands its first unused Escape to that modal,
+/// as native dialogs do, and windows opting into `closeOnEscape` dismiss on
+/// it, with their inner modals/stacks taking priority over the window.
 pub(crate) fn escape_focused(surface: &Rc<Surface>, root: &NshView) -> bool {
-    crate::window::closes_on_escape(surface, root)
+    (focus_in_modal(surface, root) || crate::window::closes_on_escape(surface, root))
         && (go_back_in(surface, root) || crate::window::escape(surface, root))
+}
+
+/// Whether the keyboard focus of `root`'s window is inside the newest modal
+/// presented over `root` (not in a popup over it).
+fn focus_in_modal(surface: &Surface, root: &NshView) -> bool {
+    let Some(focus) = root
+        .ns()
+        .window()
+        .and_then(|w| crate::popup::focus_window(&w).firstResponder())
+    else {
+        return false;
+    };
+    let Some(focus) = focus.downcast_ref::<NSView>() else {
+        return false;
+    };
+    surface.nav.try_borrow().is_ok_and(|nav| {
+        nav.newest_in(root)
+            .and_then(|id| nav.modals.get(&id)?.view.as_ref())
+            .is_some_and(|modal| focus.isDescendantOf(modal.ns()))
+    })
 }
 
 thread_local! {
@@ -1597,7 +1666,8 @@ pub(crate) fn current_bare_escape(mtm: MainThreadMarker) -> bool {
 
 /// A key nothing in the window used: Escape, Option+Left and Command+[ go
 /// back. Escape in a focused text field or web view only leaves it unless
-/// the window opts into `closeOnEscape`; the other back keys still go back.
+/// it is in a modal or the window opts into `closeOnEscape`
+/// ([`escape_focused`]); the other back keys still go back.
 pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     const LEFT: u16 = 123;
     let mods = event.modifierFlags()
@@ -1776,10 +1846,11 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
     }
     view.insert_before(&host, None);
     nav.order.push(id);
+    // Window.open can still claim this root. Set its frame now and let
+    // the batch finish before reporting the host's size.
+    nav.presenting.push(id);
     nav.size_modal(surface, id);
     nav.raise_modals(surface);
-    // Animated in at the end of the batch, with the options it brings.
-    nav.presenting.push(id);
 }
 
 /// Modal `id` is shown in a window of its own (`Window.open`) instead:

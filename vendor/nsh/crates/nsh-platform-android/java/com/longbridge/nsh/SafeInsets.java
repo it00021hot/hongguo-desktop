@@ -6,9 +6,8 @@ import android.view.WindowInsets;
 
 /**
  * Safe-area insets from the system bars and the display cutout (px: top,
- * right, bottom, left), as data testable on the plain JDK: {@link NshView}
- * reads them through {@link #from}, and the JDK tests pin the SDK and merge
- * decisions.
+ * right, bottom, left) for the surface and each dialog window. The JDK
+ * tests pin the SDK and merge decisions.
  *
  * <p>On some OEM devices, hiding the status bar causes
  * {@code WindowInsets.getInsets(Type.systemBars() | Type.displayCutout())} to
@@ -33,15 +32,16 @@ final class SafeInsets {
     }
 
     /**
-     * Merges system-window insets with {@code DisplayCutout} safe insets
-     * (px: top, right, bottom, left), taking the per-edge maximum.
+     * Before API 30 the keyboard shares the bottom system inset with the
+     * navigation bar. A dialog limits that inset to the bar's height before
+     * merging the cutout, which can extend farther into the window.
      */
-    static int[] merge(int barsTop, int barsRight, int barsBottom, int barsLeft,
-            int cutoutTop, int cutoutRight, int cutoutBottom, int cutoutLeft) {
+    static int[] legacy(int barsTop, int barsRight, int barsBottom, int barsLeft,
+            int cutoutTop, int cutoutRight, int cutoutBottom, int cutoutLeft, int bottomLimit) {
         return new int[] {
             Math.max(barsTop, cutoutTop),
             Math.max(barsRight, cutoutRight),
-            Math.max(barsBottom, cutoutBottom),
+            Math.max(Math.min(barsBottom, bottomLimit), cutoutBottom),
             Math.max(barsLeft, cutoutLeft),
         };
     }
@@ -62,12 +62,37 @@ final class SafeInsets {
         };
     }
 
+    /** Only the part of a notch or bar below the top of the dialog's content (px). */
+    static int modalTop(int safeTop, int contentTop) {
+        return Math.max(0, safeTop - contentTop);
+    }
+
+    /**
+     * Top safe-area inset (dp) reported to a navigation screen's content:
+     * {@code 0} below an opaque header (the core already placed the content
+     * under it), the header's height under a transparent header (status bar
+     * plus bar, so {@code env(safe-area-inset-top)} keeps foreground content
+     * clear of the bar while backgrounds reach behind it), or the surface's
+     * top safe area when no header is shown.
+     */
+    static float screenTop(boolean headerVisible, boolean headerTransparent,
+            float headerHeight, float safeTop) {
+        if (!headerVisible) return safeTop;
+        if (!headerTransparent) return 0;
+        return headerHeight > 0 ? headerHeight : safeTop;
+    }
+
     /**
      * Resolves safe-area insets from {@code insets} (px: top, right, bottom, left).
      * Returns zeros when {@code insets} is null.
      */
-    @SuppressWarnings("deprecation")
     static int[] from(WindowInsets insets) {
+        return from(insets, Integer.MAX_VALUE);
+    }
+
+    /** As {@link #from(WindowInsets)}, limiting only the legacy bottom system inset. */
+    @SuppressWarnings("deprecation")
+    static int[] from(WindowInsets insets, int legacyBottomLimit) {
         if (insets == null) return new int[4];
         if (hasTypedInsets(Build.VERSION.SDK_INT)) {
             android.graphics.Insets bars =
@@ -87,15 +112,12 @@ final class SafeInsets {
         int right = insets.getSystemWindowInsetRight();
         int bottom = Math.min(insets.getSystemWindowInsetBottom(), insets.getStableInsetBottom());
         int left = insets.getSystemWindowInsetLeft();
-        if (hasDisplayCutout(Build.VERSION.SDK_INT)) {
-            DisplayCutout cutout = insets.getDisplayCutout();
-            if (cutout != null) {
-                return merge(top, right, bottom, left,
-                        cutout.getSafeInsetTop(), cutout.getSafeInsetRight(),
-                        cutout.getSafeInsetBottom(), cutout.getSafeInsetLeft());
-            }
-        }
-        return new int[] {top, right, bottom, left};
+        DisplayCutout cutout = hasDisplayCutout(Build.VERSION.SDK_INT) ? insets.getDisplayCutout() : null;
+        return legacy(top, right, bottom, left,
+                cutout != null ? cutout.getSafeInsetTop() : 0,
+                cutout != null ? cutout.getSafeInsetRight() : 0,
+                cutout != null ? cutout.getSafeInsetBottom() : 0,
+                cutout != null ? cutout.getSafeInsetLeft() : 0, legacyBottomLimit);
     }
 
     @SuppressWarnings("deprecation")

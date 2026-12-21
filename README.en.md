@@ -82,7 +82,7 @@ Use your actual directories if customized. Migration copies the database and its
 
 ## Development and packaging
 
-The desktop UI uses NSH 0.7.0 and the app core uses Rust. Install Rust 1.99.1 and the SDK for your target, then build the pinned NSH CLI from the repository root.
+The desktop UI uses NSH 0.10.1 and the app core uses Rust. Install Rust 1.99.1 and the SDK for your target, then build the pinned NSH CLI from the repository root.
 
 ```sh
 cargo build --locked --manifest-path vendor/nsh/Cargo.toml -p nsh-cli --target-dir target/nsh-cli
@@ -95,7 +95,7 @@ nsh run crates/hongguo-nsh
 nsh check crates/hongguo-nsh
 ```
 
-On macOS, `make dev` also configures the VVdeC wait policy. To package, run `nsh package crates/hongguo-nsh --target <target>` with `macos`, `windows`, `android`, `ios`, or `ios-simulator`. Building a Windows installer requires Inno Setup.
+On macOS, `make dev` also configures the VVdeC wait policy. To package, run `nsh package crates/hongguo-nsh --target <target>` with `macos`, `windows`, `android`, `ios`, or `ios-simulator`; pass `--sign -` on macOS for ad hoc signing and the update archive. Building a Windows installer requires Inno Setup.
 
 The build verifies and extracts the codec SDKs bundled in the repository. Building, packaging, and running `make lint` do not require Node.js or npm. See [nsh.json](crates/hongguo-nsh/nsh.json) for app metadata and platform options.
 

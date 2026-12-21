@@ -42,12 +42,16 @@ use windows::{
             ClientToScreen, GetDC, GetDeviceCaps, GetSysColor, HBITMAP, HDC, HPALETTE, HRGN,
             LOGPIXELSY, ReleaseDC, SYS_COLOR_INDEX, ScreenToClient,
         },
-        System::LibraryLoader::{GetProcAddress, LoadLibraryW},
+        System::{
+            Com::CoIncrementMTAUsage,
+            LibraryLoader::{GetProcAddress, LoadLibraryW},
+        },
         UI::{
             Controls::RichEdit::{
                 CHARFORMAT2W, CHARFORMATW, CHARRANGE, EM_EXGETSEL, EM_EXSETSEL, EM_GETSCROLLPOS,
                 EM_SETSCROLLPOS, ITextServices2, PARAFORMAT, PARAFORMAT2, TXTBACK_TRANSPARENT,
-                TXTBACKSTYLE, TXTBIT_CLIENTRECTCHANGE, TXTBIT_RICHTEXT, TXTVIEW_ACTIVE,
+                TXTBACKSTYLE, TXTBIT_CLIENTRECTCHANGE, TXTBIT_RICHTEXT, TXTNS_FITTOCONTENT,
+                TXTVIEW_ACTIVE,
             },
             Input::Ime::{HIMC, ImmGetContext, ImmReleaseContext},
             WindowsAndMessaging::{
@@ -84,13 +88,15 @@ unsafe impl Sync for Lib {}
 unsafe impl Send for Lib {}
 
 /// Loads `msftedit.dll` once (`None`: it is missing, which no supported
-/// Windows is).
+/// Windows is), and keeps COM up for the rest of the process: msftedit holds
+/// COM objects, such as the spell checker, for the process, so the last
+/// apartment ending must not unload their DLLs under it.
 fn lib() -> Option<&'static Lib> {
     static LIB: OnceLock<Option<Lib>> = OnceLock::new();
     LIB.get_or_init(|| {
         // SAFETY: loading a system library by name and reading its exports:
         // a function with CreateTextServices' signature and GUID data.
-        unsafe {
+        let lib = unsafe {
             let module = LoadLibraryW(w!("msftedit.dll")).ok()?;
             let create = GetProcAddress(module, windows::core::s!("CreateTextServices"))?;
             let guid = |name: windows::core::PCSTR| {
@@ -112,7 +118,16 @@ fn lib() -> Option<&'static Lib> {
                 host2: guid(windows::core::s!("IID_ITextHost2"))
                     .unwrap_or(GUID::from_u128(0x13e670f5_1a5a_11cf_abeb_00aa00b65ea1)),
             })
+        };
+        // SAFETY: a plain call; the usage is held for the process, like the
+        // library.
+        if let Err(error) = unsafe { CoIncrementMTAUsage() } {
+            log::warn!(
+                "COM may unload RichEdit's components: {:#010x}",
+                error.code().0
+            );
         }
+        lib
     })
     .as_ref()
 }
@@ -136,6 +151,12 @@ pub(crate) struct Props {
     pub(crate) password: u16,
     /// The selection's background and text, instead of the system's.
     pub(crate) highlight: Option<(COLORREF, COLORREF)>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LineMetrics {
+    pub(crate) height: i32,
+    pub(crate) ascent: i32,
 }
 
 impl Default for Props {
@@ -362,10 +383,10 @@ const NOTES_LATER: u32 = u32::MAX;
 struct Host {
     vtbl: *const HostVtbl,
     refs: Cell<u32>,
-    /// The window the text services were created on: `TxGetWindow` and the
-    /// input context stay here (moving them to `shown_in` leaves compositions
-    /// lost, #2094), so `update_ime` keeps this window's IMC attached whenever
-    /// any window's field takes IME input.
+    /// The window the text services were created on: `TxGetWindow` stays here,
+    /// while the IME input context is queried from `shown_in`. `update_ime`
+    /// keeps this window's IMC attached alongside `shown_in` whenever any
+    /// window's field takes IME input.
     hwnd: HWND,
     /// The window the field shows in (`hwnd`'s, or one of the app's own):
     /// where its client points are on the screen.
@@ -400,6 +421,9 @@ struct Host {
     visual_dirty: Cell<bool>,
     /// Cached `text_units().is_empty()`, cleared when text may have changed.
     text_empty: Cell<Option<bool>>,
+    /// Monotonic revision bumped whenever the control's text may have changed,
+    /// used by UI Automation to reuse cached UTF-16 text across range queries.
+    text_revision: Cell<u64>,
     /// Asks the field to draw again.
     invalidate: Box<dyn Fn()>,
     /// Called after a timer's message, which may have changed the
@@ -414,6 +438,14 @@ struct Host {
     /// Test-only probe set to `true` when `Host` is dropped.
     #[cfg(test)]
     drop_probe: RefCell<Option<std::rc::Rc<Cell<bool>>>>,
+}
+
+impl Host {
+    fn bump_text(&self) {
+        self.text_empty.set(None);
+        self.text_revision
+            .set(self.text_revision.get().wrapping_add(1));
+    }
 }
 
 #[cfg(test)]
@@ -490,6 +522,7 @@ impl Editor {
             drawing: Cell::new(false),
             visual_dirty: Cell::new(true),
             text_empty: Cell::new(Some(true)),
+            text_revision: Cell::new(1),
             invalidate,
             after_timer,
             #[cfg(test)]
@@ -545,6 +578,11 @@ impl Editor {
     /// The field shows in window `hwnd`: the IME's candidates go by it.
     pub(crate) fn show_in(&self, hwnd: HWND) {
         self.host().shown_in.set(hwnd);
+    }
+
+    /// The window the field currently shows in (where its IME context lives).
+    pub(crate) fn shown_in(&self) -> HWND {
+        self.host().shown_in.get()
     }
 
     /// Sets how RichEdit's client pixels map to the showing window's client
@@ -630,20 +668,37 @@ impl Editor {
             if (mask & !TXTBIT_CLIENTRECTCHANGE) != 0 {
                 self.host().visual_dirty.set(true);
             }
-            let prev_changed = self.host().notes.get().changed;
-            // SAFETY: a plain call; the services read the props again.
-            let _ = unsafe { self.services.OnTxPropertyBitsChange(mask, new | changes) };
             // Formatting / client-rect property updates do not edit text;
             // do not let a synchronous `EN_CHANGE` from RichEdit look like an
             // undelivered user edit blocking pending backend migration.
-            if !prev_changed {
-                let mut notes = self.host().notes.get();
-                if notes.changed {
-                    notes.changed = false;
-                    self.host().notes.set(notes);
-                }
+            self.not_an_edit(|| {
+                // SAFETY: a plain call; the services read the props again.
+                let _ = unsafe { self.services.OnTxPropertyBitsChange(mask, new | changes) };
+            });
+        }
+    }
+
+    /// Runs `f`, which changes properties or formatting but not the text.
+    /// RichEdit raises `EN_CHANGE` for a format change too, synchronously:
+    /// that note goes again unless an edit was noted before, or the field
+    /// would take it for an edit still to report (`has_notes`) after
+    /// `process` took the real ones and then set a run's face or locale.
+    fn not_an_edit(&self, f: impl FnOnce()) {
+        let prev_changed = self.host().notes.get().changed;
+        f();
+        if !prev_changed {
+            let mut notes = self.host().notes.get();
+            if notes.changed {
+                notes.changed = false;
+                self.host().notes.set(notes);
             }
         }
+    }
+
+    /// The selection's background and text it draws with (`TxGetSysColor`'s
+    /// `COLOR_HIGHLIGHT` and `COLOR_HIGHLIGHTTEXT`), `None` for the system's.
+    pub(crate) fn highlight(&self) -> Option<(COLORREF, COLORREF)> {
+        self.host().props.borrow().highlight
     }
 
     /// True when the control's rendered content needs re-recording.
@@ -663,7 +718,12 @@ impl Editor {
 
     /// Marks the cached emptiness unknown (e.g. after editing notifications).
     pub(crate) fn invalidate_empty(&self) {
-        self.host().text_empty.set(None);
+        self.host().bump_text();
+    }
+
+    /// Monotonic revision bumped whenever the control's text may have changed.
+    pub(crate) fn text_revision(&self) -> u64 {
+        self.host().text_revision.get()
     }
 
     /// Whether the control currently holds no text (cached across frames).
@@ -711,13 +771,75 @@ impl Editor {
         let Ok(doc) = self.services.cast::<ITextDocument>() else {
             return;
         };
-        self.without_undo(|| {
-            // SAFETY: valid live COM interface queried from `self.services`.
-            if let Ok(range) = unsafe { doc.Range(start as i32, end as i32) }
-                && let Ok(font) = unsafe { range.GetFont() }
-            {
-                let _ = unsafe { font.SetLanguageID(lcid as i32) };
-            }
+        self.not_an_edit(|| {
+            self.without_undo(|| {
+                // SAFETY: valid live COM interface queried from `self.services`.
+                if let Ok(range) = unsafe { doc.Range(start as i32, end as i32) }
+                    && let Ok(font) = unsafe { range.GetFont() }
+                {
+                    let _ = unsafe { font.SetLanguageID(lcid as i32) };
+                }
+            });
+        });
+    }
+
+    /// Sets the face of the UTF-16 range `start..end` via TOM without
+    /// touching selection or the user's undo stack.
+    pub(crate) fn set_range_face(&self, start: u32, end: u32, face: &str, reset: bool) {
+        use windows::{
+            Win32::UI::Controls::RichEdit::{
+                ITextDocument, ITextRange2, tomBIG5, tomDefaultCharRep, tomGB2312, tomHangul,
+                tomShiftJIS,
+            },
+            core::{BSTR, Interface},
+        };
+        if start >= end {
+            return;
+        }
+        let Ok(doc) = self.services.cast::<ITextDocument>() else {
+            return;
+        };
+        let name = BSTR::from(face);
+        self.not_an_edit(|| {
+            self.without_undo(|| {
+                // SAFETY: valid live COM interface queried from `self.services`.
+                let Ok(range) = (unsafe { doc.Range(start as i32, end as i32) }) else {
+                    return;
+                };
+                let Ok(font) = (unsafe { range.cast::<ITextRange2>().and_then(|r| r.GetFont2()) })
+                else {
+                    return;
+                };
+                let took = || unsafe { font.GetName() }.is_ok_and(|n| n == face);
+                if reset {
+                    // SAFETY: as above. Undo an earlier repertoire move: let
+                    // RichEdit bind the run from its text again.
+                    let _ = unsafe { font.SetCharRep(tomDefaultCharRep.0) };
+                }
+                let _ = unsafe { font.SetName(&name) };
+                if took() || reset {
+                    return;
+                }
+                // RichEdit's font binding keeps a CJK run in a face that covers
+                // the run's character repertoire (e.g. Shift JIS for a Japanese
+                // face) and ignores the new name. Move the run to a repertoire
+                // the fallback face covers, then set the name again.
+                // SAFETY: as above.
+                let original = unsafe { font.GetCharRep() }.unwrap_or(tomDefaultCharRep.0);
+                for rep in [tomGB2312, tomBIG5, tomShiftJIS, tomHangul] {
+                    // SAFETY: as above.
+                    unsafe {
+                        let _ = font.SetCharRep(rep.0);
+                        let _ = font.SetName(&name);
+                    }
+                    if took() {
+                        return;
+                    }
+                }
+                // No repertoire took the face: leave the run as it was.
+                // SAFETY: as above.
+                let _ = unsafe { font.SetCharRep(original) };
+            });
         });
     }
 
@@ -786,14 +908,20 @@ impl Editor {
         (result, hr == S_OK)
     }
 
+    /// Whether RichEdit has notifications waiting to be delivered (`NOTES_LATER`).
+    pub(crate) fn has_notes(&self) -> bool {
+        !self.host().notes.get().is_empty()
+    }
+
     /// Takes the notifications since the last time.
     pub(crate) fn take_notes(&self) -> Notes {
         self.host().notes.take()
     }
 
     /// Delivers `EN_STARTCOMPOSITION` through `tx_notify`, for tests that
-    /// exercise composition transitions without an IME.
-    #[cfg(test)]
+    /// exercise composition transitions without an IME (and the test
+    /// agent's `compose`).
+    #[cfg(any(test, feature = "dev"))]
     pub(crate) fn start_composition(&self) {
         // SAFETY: `self.host` is a live `Host` for the lifetime of `self`.
         unsafe {
@@ -806,7 +934,7 @@ impl Editor {
     }
 
     /// Delivers `EN_ENDCOMPOSITION` through `tx_notify`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "dev"))]
     pub(crate) fn end_composition(&self) {
         // SAFETY: `self.host` is a live `Host` for the lifetime of `self`.
         unsafe {
@@ -821,6 +949,46 @@ impl Editor {
     /// The caret the services placed.
     pub(crate) fn caret(&self) -> Caret {
         self.host().caret.get()
+    }
+
+    pub(crate) fn line_metrics(
+        &self,
+        mut width: i32,
+        mut height: i32,
+    ) -> windows::core::Result<LineMetrics> {
+        let hwnd = self.host().hwnd;
+        let mut ascent = 0;
+        // SAFETY: the window DC is released after the call; the live services
+        // receive a valid HIMETRIC extent and writable pixel outputs.
+        unsafe {
+            let dc = GetDC(Some(hwnd));
+            if dc.is_invalid() {
+                return Err(windows::core::Error::new(
+                    windows::Win32::Foundation::E_FAIL,
+                    "GetDC failed for the RichEdit line measurement",
+                ));
+            }
+            let dpi = f64::from(vertical_dpi(dc));
+            let himetric = |px: i32| (px as f64 * 2540.0 / dpi).round() as i32;
+            let extent = SIZE {
+                cx: himetric(width),
+                cy: himetric(height),
+            };
+            let result = self.services.TxGetNaturalSize2(
+                1,
+                dc,
+                HDC::default(),
+                std::ptr::null_mut(),
+                TXTNS_FITTOCONTENT.0 as u32,
+                &extent,
+                &mut width,
+                &mut height,
+                &mut ascent,
+            );
+            ReleaseDC(Some(hwnd), dc);
+            result?;
+        }
+        Ok(LineMetrics { height, ascent })
     }
 
     /// Shifts the cached caret with a moved client rectangle.
@@ -864,7 +1032,7 @@ impl Editor {
             return false;
         }
         self.host().visual_dirty.set(true);
-        self.host().text_empty.set(None);
+        self.host().bump_text();
         let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
         // SAFETY: a NUL-terminated string that outlives the call.
         let ok = unsafe { self.services.TxSetText(PCWSTR(wide.as_ptr())) }.is_ok();
@@ -1794,7 +1962,7 @@ unsafe extern "system" fn tx_notify(this: This, code: u32, _: *mut c_void) -> HR
         EN_CHANGE => {
             notes.changed = true;
             host.visual_dirty.set(true);
-            host.text_empty.set(None);
+            host.bump_text();
         }
         EN_SELCHANGE => {
             notes.selection = true;
@@ -1802,7 +1970,7 @@ unsafe extern "system" fn tx_notify(this: This, code: u32, _: *mut c_void) -> HR
         }
         EN_STARTCOMPOSITION => {
             host.visual_dirty.set(true);
-            host.text_empty.set(None);
+            host.bump_text();
             let services = host.services.get();
             if !services.is_null() {
                 host.en_composing.set(true);
@@ -1829,7 +1997,7 @@ unsafe extern "system" fn tx_notify(this: This, code: u32, _: *mut c_void) -> HR
         EN_ENDCOMPOSITION => {
             host.en_composing.set(false);
             host.visual_dirty.set(true);
-            host.text_empty.set(None);
+            host.bump_text();
             if let Some(start) = host.active_comp_start.take() {
                 let services = host.services.get();
                 if !services.is_null() {
@@ -1976,10 +2144,19 @@ pub(crate) fn dpi(hwnd: HWND) -> f32 {
     // SAFETY: a DC of the window, released after the query.
     unsafe {
         let dc = GetDC(Some(hwnd));
-        let dpi = GetDeviceCaps(Some(dc), LOGPIXELSY);
+        if dc.is_invalid() {
+            return 96.0;
+        }
+        let dpi = vertical_dpi(dc);
         ReleaseDC(Some(hwnd), dc);
-        if dpi > 0 { dpi as f32 } else { 96.0 }
+        dpi
     }
+}
+
+fn vertical_dpi(dc: HDC) -> f32 {
+    // SAFETY: callers hold the DC until this query returns.
+    let dpi = unsafe { GetDeviceCaps(Some(dc), LOGPIXELSY) };
+    if dpi > 0 { dpi as f32 } else { 96.0 }
 }
 
 #[cfg(test)]
@@ -2033,6 +2210,46 @@ mod tests {
     fn type_in(e: &Editor, text: &str) {
         let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
         e.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
+    }
+
+    /// COM stays up once an editor's thread has ended: a thread that never
+    /// initialized it is in the process's multithreaded apartment. It runs in
+    /// a process of its own, where no other test's thread holds COM up.
+    #[test]
+    fn com_outlives_the_threads_that_made_editors() {
+        const ALONE: &str = "NSH_COM_LIFETIME_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let alone = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "richedit::tests::com_outlives_the_threads_that_made_editors",
+                ])
+                .env(ALONE, "1")
+                .output()
+                .expect("the test's own process");
+            let report = String::from_utf8_lossy(&alone.stdout);
+            assert!(
+                alone.status.success() && report.contains(" 1 passed;"),
+                "alone: {}\n{report}",
+                alone.status
+            );
+            return;
+        }
+        use windows::Win32::System::Com::{
+            APTTYPE, APTTYPE_MTA, APTTYPEQUALIFIER, APTTYPEQUALIFIER_IMPLICIT_MTA,
+            CoGetApartmentType,
+        };
+        std::thread::spawn(|| drop(editor()))
+            .join()
+            .expect("editor thread");
+        let apartment = std::thread::spawn(|| {
+            let (mut kind, mut qualifier) = (APTTYPE::default(), APTTYPEQUALIFIER::default());
+            // SAFETY: both outputs are writable.
+            unsafe { CoGetApartmentType(&mut kind, &mut qualifier) }.map(|()| (kind, qualifier))
+        })
+        .join()
+        .expect("probe thread");
+        assert_eq!(apartment, Ok((APTTYPE_MTA, APTTYPEQUALIFIER_IMPLICIT_MTA)));
     }
 
     /// Where the ink of "MMMM" lands (pixels: left, top, right, bottom),

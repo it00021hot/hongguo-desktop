@@ -8,11 +8,12 @@
 //! frame callback while it has something to do; other views carry
 //! nothing and cost nothing. The backend tells [`Live`] what changed
 //! ([`Live::appear`], [`Live::disappear`], [`Live::move_frame`],
-//! [`restyle`], [`recolor`]) and calls [`Live::step`] on every frame with the view's
-//! frame and style, which it writes the in-between values into: everything
-//! that draws reads the current value without knowing about transitions,
-//! and a change that arrives mid-animation starts from where the view is,
-//! as UIKit's `beginFromCurrentState`.
+//! [`restyle`], [`recolor`]) and calls [`Live::step_frame`] on every
+//! display frame (and [`Live::step`] at a deadline while none is drawn)
+//! with the view's frame and style, which it writes the in-between values
+//! into: everything that draws reads the current value without knowing
+//! about transitions, and a change that arrives mid-animation starts from
+//! where the view is, as UIKit's `beginFromCurrentState`.
 //!
 //! A text's color is not in its style but in its typeset runs, which a
 //! new color replaces (laid out again, not measured again): while its
@@ -34,6 +35,7 @@ use crate::{
     AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Effects, Filter, Gradient,
     KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, Points, Transform,
     TransformKind, Transition, TransitionProps, ViewStyle,
+    animation::first_frame_stall,
     geometry::{Percentage, Point, Radians, Size, deg},
 };
 
@@ -319,6 +321,37 @@ impl Live {
         self.dying = false;
     }
 
+    /// [`Live::step`] for a display frame: a transition whose first step
+    /// came long before this frame (the UI thread held right after it, as
+    /// by laying out the change that started it) counts from about this
+    /// frame instead of having its beginning gone by unseen, as an
+    /// animated value does ([`Graph::tick_frame`]). Steps at a deadline
+    /// while no frames are drawn ([`Live::deadline`]) use [`Live::step`]:
+    /// they keep the real time, so a transition ends on time whatever
+    /// another one's deadline stepped it at. Keyframes count from their
+    /// first step either way.
+    ///
+    /// [`Graph::tick_frame`]: crate::animation::Graph::tick_frame
+    pub fn step_frame(
+        &mut self,
+        now: f64,
+        frame: &mut Bounds<Points>,
+        style: &mut Box<ViewStyle>,
+    ) -> Step {
+        for timing in [
+            self.frame.as_mut().map(|t| &mut t.timing),
+            self.style.as_mut().map(|t| &mut t.timing),
+            self.color.0.as_mut().map(|t| &mut t.timing),
+            self.presence.as_mut().map(|p| &mut p.timing),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            timing.commit_first_frame(now);
+        }
+        self.step(now, frame, style)
+    }
+
     /// One frame at `now` (ms): writes the animated frame and style into
     /// `frame` and `style` and updates [`Live::opacity`] and
     /// [`Live::extra`].
@@ -404,6 +437,28 @@ impl Live {
         }
         step
     }
+}
+
+fn ms_to_duration(ms: f64) -> std::time::Duration {
+    if !ms.is_finite() || ms <= 0.0 {
+        return std::time::Duration::ZERO;
+    }
+    // `ms` is finite and positive, so `try_from_secs_f64` only fails when
+    // the duration exceeds `Duration::MAX`.
+    std::time::Duration::try_from_secs_f64(ms / 1000.0).unwrap_or(std::time::Duration::MAX)
+}
+
+pub(crate) fn settle_time(style: &ViewStyle) -> std::time::Duration {
+    let transition = style
+        .transition
+        .filter(|t| t.properties.0 != 0)
+        .map_or(0.0, |t| f64::from(t.run_ms()) + f64::from(t.delay.max(0.0)));
+    let keyframes = style.animation.as_ref().map_or(0.0, |a| {
+        a.iterations.map_or(0.0, |n| {
+            f64::from(a.delay.max(0.0)) + f64::from(n) * f64::from(a.duration.max(0.0))
+        })
+    });
+    ms_to_duration(transition).max(ms_to_duration(keyframes))
 }
 
 /// What a style change starts, from [`restyle`] for [`Live::restyle`].
@@ -546,6 +601,16 @@ impl TextColor {
             }
             Recoloring::Stop => self.0 = None,
         }
+    }
+
+    /// [`TextColor::step`] for a display frame: a transition whose first
+    /// step came long before it counts from about this frame
+    /// ([`Live::step_frame`]).
+    pub fn step_frame(&mut self, now: f64) -> bool {
+        if let Some(track) = &mut self.0 {
+            track.timing.commit_first_frame(now);
+        }
+        self.step(now)
     }
 
     /// One frame at `now` (ms, any clock that only goes forward; the
@@ -744,6 +809,8 @@ fn spring(damping: f32, x: f32) -> f32 {
 struct Timing {
     /// Frame time (ms) of the first step.
     start: Option<f64>,
+    /// Its only step so far is its first ([`Timing::commit_first_frame`]).
+    first_frame: bool,
     delay: f32,
     duration: f32,
     curve: Curve,
@@ -753,6 +820,7 @@ impl Timing {
     fn new(delay: f32, duration: f32, curve: Curve) -> Self {
         Timing {
             start: None,
+            first_frame: false,
             delay: delay.max(0.0),
             duration: duration.max(0.0),
             curve,
@@ -777,10 +845,27 @@ impl Timing {
             .map_or(now, |start| start + (self.delay + self.duration) as f64)
     }
 
+    /// A display frame at `now` (ms) comes after its first step: when that
+    /// took long ([`first_frame_stall`]), it counts from about this frame
+    /// ([`Live::step_frame`]). Only the display frame right after the
+    /// first step does: one that follows a deadline's step goes by the
+    /// clock.
+    fn commit_first_frame(&mut self, now: f64) {
+        if std::mem::take(&mut self.first_frame)
+            && let Some(start) = self.start
+            && let Some(by) = first_frame_stall(start / 1000.0, now / 1000.0, None)
+        {
+            self.start = Some(start + by * 1000.0);
+        }
+    }
+
     /// Eased progress at `now` (ms): `None` while delayed, then the value
-    /// and whether it finished.
+    /// and whether it finished. The first step starts it.
     fn at(&mut self, now: f64) -> Option<(f32, bool)> {
         let start = *self.start.get_or_insert(now);
+        // A step at its start's time (the same frame again) leaves it its
+        // first.
+        self.first_frame = start == now;
         progress(self.curve, self.delay, self.duration, (now - start) as f32)
     }
 }
@@ -951,6 +1036,32 @@ fn pure_2d_translation(t: &Transform) -> Option<(f32, f32)> {
     Some((tx, ty))
 }
 
+/// Interpolates `TransformKind::Perspective` in reciprocal space (`-1 / d` is
+/// linear), which is what CSS Transforms 2's matrix interpolation gives for
+/// `perspective()` (§14, §13.1.2), with `none` / `0.0` at `1 / d = 0`.
+/// Interpolating `d` linearly from `0.0` produces `d = to * t`, shrinking the
+/// camera distance toward zero at the start or end of a transition and
+/// exploding or inverting 3D projections.
+fn lerp_perspective(a: f32, b: f32, t: f32) -> f32 {
+    if a == b || t == 0.0 {
+        return a;
+    }
+    if t == 1.0 {
+        return b;
+    }
+    let finite = |v: f32| if v > 0.0 && v.is_finite() { v } else { 0.0 };
+    let (a, b) = (finite(a), finite(b));
+    let pa = if a > 0.0 { 1.0 / f64::from(a) } else { 0.0 };
+    let pb = if b > 0.0 { 1.0 / f64::from(b) } else { 0.0 };
+    let p = pa + (pb - pa) * f64::from(t);
+    if p > 0.0 {
+        let d = (1.0 / p) as f32;
+        if d.is_finite() { d } else { 0.0 }
+    } else {
+        0.0
+    }
+}
+
 /// Interpolates transform lists entry by entry when their kinds match (an
 /// empty list stands for the identity of the other); `None` when they
 /// cannot be interpolated and the new list applies at once.
@@ -965,7 +1076,12 @@ fn lerp_transform(a: &Transform, b: &Transform, t: f32) -> Option<Transform> {
     for (i, op) in kinds.iter().enumerate() {
         let va = ao.get(i).map_or(op.kind.identity(), |o| o.value);
         let vb = bo.get(i).map_or(op.kind.identity(), |o| o.value);
-        out.push(op.kind, lerp(va, vb, t));
+        let v = if op.kind == TransformKind::Perspective {
+            lerp_perspective(va, vb, t)
+        } else {
+            lerp(va, vb, t)
+        };
+        out.push(op.kind, v);
     }
     Some(out)
 }
@@ -1183,8 +1299,24 @@ mod tests {
         geometry::{point, size},
     };
 
+    /// Most tests step with [`Live::step`] and [`Timing::at`], which keep
+    /// the real time (a deadline's steps), so a first step followed by one
+    /// far later times by the clock; [`Live::step_frame`]'s first-frame
+    /// stall has tests of its own.
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
+    }
+
+    /// A 100 pt glide to the right over `ms`, linear, and where it starts.
+    fn glide(ms: f32) -> (Live, Bounds<Points>) {
+        let from = Bounds::new(
+            point(Points(0.0), Points(0.0)),
+            size(Points(100.0), Points(50.0)),
+        );
+        let to = Bounds::new(point(Points(100.0), Points(0.0)), from.size);
+        let mut live = Live::default();
+        live.move_frame(from, to, LayoutTransition::new(LayoutCurve::Linear, ms));
+        (live, from)
     }
 
     fn foreground_style(filter: &str) -> Box<ViewStyle> {
@@ -1861,6 +1993,137 @@ mod tests {
     }
 
     #[test]
+    fn perspective_interpolates_reciprocally() {
+        let mut persp = Transform::IDENTITY;
+        persp.push(TransformKind::Perspective, 800.0);
+        persp.push(TransformKind::RotateY, 45.0);
+
+        // From identity (`d = ∞`, represented by 0.0): `a[11] = -1/d` ramps
+        // linearly from `0` to `-1/800` instead of shrinking `d` toward 0.
+        let at_0 = lerp_transform(&Transform::IDENTITY, &persp, 0.0).unwrap();
+        assert_eq!(at_0.ops()[0].value, 0.0);
+
+        let at_early = lerp_transform(&Transform::IDENTITY, &persp, 0.01).unwrap();
+        assert!(
+            (at_early.ops()[0].value - 80_000.0).abs() < 1.0,
+            "expected d = 800 / 0.01 = 80000, got {}",
+            at_early.ops()[0].value
+        );
+        let m_early = crate::Matrix::of(
+            TransformKind::Perspective,
+            f64::from(at_early.ops()[0].value),
+        );
+        assert!(
+            (m_early.0[11] - (-0.01_f64 / 800.0)).abs() < 1e-7,
+            "a[11] must be -0.01/800, got {}",
+            m_early.0[11]
+        );
+
+        let at_half = lerp_transform(&Transform::IDENTITY, &persp, 0.5).unwrap();
+        assert!(
+            close(at_half.ops()[0].value, 1600.0),
+            "expected d = 1600, got {}",
+            at_half.ops()[0].value
+        );
+
+        let at_1 = lerp_transform(&Transform::IDENTITY, &persp, 1.0).unwrap();
+        assert_eq!(at_1.ops()[0].value, 800.0);
+
+        // Two finite perspectives interpolate in 1/d: lerp(1/400, 1/1200, 0.5) = 1/600.
+        let mut p400 = Transform::IDENTITY;
+        p400.push(TransformKind::Perspective, 400.0);
+        let mut p1200 = Transform::IDENTITY;
+        p1200.push(TransformKind::Perspective, 1200.0);
+        let mid = lerp_transform(&p400, &p1200, 0.5).unwrap();
+        assert!(
+            (mid.ops()[0].value - 600.0).abs() < 1e-3,
+            "expected d = 600, got {}",
+            mid.ops()[0].value
+        );
+
+        // Equal finite perspectives preserve exact value without round-trip drift.
+        let mut p49 = Transform::IDENTITY;
+        p49.push(TransformKind::Perspective, 49.0);
+        assert_eq!(
+            lerp_transform(&p49, &p49, 0.37).unwrap().ops()[0].value,
+            49.0
+        );
+    }
+
+    #[test]
+    fn perspective_lerp_clamps_undershoot_and_overflow() {
+        let mut persp = Transform::IDENTITY;
+        persp.push(TransformKind::Perspective, 800.0);
+        let mut p400 = Transform::IDENTITY;
+        p400.push(TransformKind::Perspective, 400.0);
+
+        // Spring undershoot past identity clamps at 0.0 (identity), never negative.
+        let undershoot = lerp_transform(&Transform::IDENTITY, &persp, -0.05).unwrap();
+        assert_eq!(undershoot.ops()[0].value, 0.0);
+        let overshoot_past_none = lerp_transform(&p400, &Transform::IDENTITY, 1.2).unwrap();
+        assert_eq!(overshoot_past_none.ops()[0].value, 0.0);
+
+        // Spring overshoot past target stays smooth and finite.
+        let overshoot = lerp_transform(&Transform::IDENTITY, &persp, 1.1).unwrap();
+        assert!((overshoot.ops()[0].value - (800.0 / 1.1)).abs() < 1e-3);
+
+        // Subnormal t whose reciprocal overflows f32 falls back to identity (0.0), never inf.
+        let tiny = lerp_transform(&Transform::IDENTITY, &persp, 1e-38).unwrap();
+        assert!(tiny.ops()[0].value.is_finite() && tiny.ops()[0].value == 0.0);
+    }
+
+    #[test]
+    fn perspective_live_transition_ramps_projective_term_monotonically() {
+        // End-to-end Live transition (e.g. a child under `perspective-normal`
+        // transitioning from flat IDENTITY to composed parent perspective + rotateY):
+        // projective term `a[11] = -1/d` must ramp monotonically from 0 to -1/500.
+        let mut tilted_transform = Transform::IDENTITY;
+        for (kind, value) in [
+            (TransformKind::TranslateX, -40.0),
+            (TransformKind::TranslateY, -20.0),
+            (TransformKind::Perspective, 500.0),
+            (TransformKind::TranslateX, 40.0),
+            (TransformKind::TranslateY, 20.0),
+            (TransformKind::RotateY, 45.0),
+        ] {
+            tilted_transform.push(kind, value);
+        }
+        let make_style = |transform: Transform| ViewStyle {
+            transform,
+            transition: Some(Transition {
+                properties: TransitionProps(TransitionProps::TRANSFORM),
+                duration: 200.0,
+                delay: 0.0,
+                easing: [0.0, 0.0, 1.0, 1.0],
+                spring: None,
+            }),
+            ..ViewStyle::default()
+        };
+        let old = make_style(Transform::IDENTITY);
+        let mut style = Box::new(make_style(tilted_transform));
+        let mut live = Live::default();
+        live.restyle(restyle(&old, &mut style, false).expect("transform transitions"));
+        let mut frame = Bounds::default();
+        let mut prev_a11 = 0.0_f64;
+        for step_ms in [0.0, 2.0, 20.0, 100.0, 180.0, 200.0] {
+            live.step(step_ms, &mut frame, &mut style);
+            let p_op = style
+                .transform
+                .ops()
+                .iter()
+                .find(|op| op.kind == TransformKind::Perspective)
+                .expect("perspective op");
+            let a11 = crate::Matrix::of(TransformKind::Perspective, f64::from(p_op.value)).0[11];
+            assert!(
+                a11 <= prev_a11 + 1e-9 && a11 >= -1.0 / 500.0 - 1e-6,
+                "a[11] at {step_ms}ms must ramp monotonically in [-0.002, 0], got {a11} (prev {prev_a11})"
+            );
+            prev_a11 = a11;
+        }
+        assert!((prev_a11 - (-1.0 / 500.0)).abs() < 1e-6);
+    }
+
+    #[test]
     fn style_lerp_touches_only_its_groups() {
         let from = ViewStyle {
             opacity: 0.0,
@@ -2229,5 +2492,231 @@ mod tests {
         );
         live.move_frame(f0, f2, LayoutTransition::new(LayoutCurve::Linear, 200.0));
         assert_eq!(live.pure_translation(&from_style), None);
+    }
+
+    #[test]
+    fn a_stalled_first_frame_moves_a_layout_animation_start_up() {
+        let mut style = Box::default();
+        let (mut live, mut frame) = glide(200.0);
+        live.step_frame(0.0, &mut frame, &mut style);
+        assert_eq!(frame.origin.x.0, 0.0);
+        // The UI thread was held 100 ms: it counts from about this frame
+        // (one 60 Hz frame along), not from the first step.
+        live.step_frame(100.0, &mut frame, &mut style);
+        let one = 1000.0 / 60.0;
+        assert!(close(frame.origin.x.0, 100.0 * one / 200.0));
+        // Only the first frame: the next goes by the clock.
+        live.step_frame(150.0, &mut frame, &mut style);
+        assert!(close(frame.origin.x.0, 100.0 * (50.0 + one) / 200.0));
+        // Frames on time move nothing.
+        let (mut live, mut frame) = glide(200.0);
+        live.step_frame(0.0, &mut frame, &mut style);
+        live.step_frame(16.0, &mut frame, &mut style);
+        live.step_frame(100.0, &mut frame, &mut style);
+        assert!(close(frame.origin.x.0, 50.0));
+    }
+
+    #[test]
+    fn a_first_frame_stalled_past_the_duration_still_animates() {
+        let one = 1000.0 / 60.0;
+        for stall in [200.0, 500.0] {
+            let mut style = Box::default();
+            let (mut live, mut frame) = glide(200.0);
+            live.step_frame(0.0, &mut frame, &mut style);
+            let step = live.step_frame(stall, &mut frame, &mut style);
+            assert!(!step.finished, "{stall}");
+            assert!(close(frame.origin.x.0, 100.0 * one / 200.0), "{stall}");
+        }
+        // A text's color the same.
+        let mut color = TextColor::default();
+        let (red, blue) = (Color::rgba(255, 0, 0, 255), Color::rgba(0, 0, 255, 255));
+        color.recolor(Recolor(Recoloring::Start {
+            from: red,
+            to: blue,
+            timing: Timing::new(0.0, 100.0, Curve::Linear),
+        }));
+        color.step_frame(0.0);
+        assert!(color.step_frame(300.0));
+        assert!(color.running());
+    }
+
+    #[test]
+    fn a_deadline_step_is_not_a_frame() {
+        let mut style = Box::default();
+        // A 300 ms glide beside a 100 ms fade-in: the view's deadline (and
+        // so a hidden window's step) is the fade's end.
+        let (mut live, mut frame) = glide(300.0);
+        live.appear(LayoutTransition::new(LayoutCurve::Linear, 100.0));
+        live.step_frame(0.0, &mut frame, &mut style);
+        let at = live.deadline(0.0).unwrap();
+        assert_eq!(at, 101.0);
+        live.step(at, &mut frame, &mut style);
+        assert_eq!(live.opacity(), 1.0);
+        assert!(close(frame.origin.x.0, 100.0 * 101.0 / 300.0));
+        // The window shows again: its frames go by the clock, and the
+        // glide ends on time.
+        live.step_frame(150.0, &mut frame, &mut style);
+        assert!(close(frame.origin.x.0, 50.0));
+        assert!(live.step(301.0, &mut frame, &mut style).finished);
+        assert_eq!(frame.origin.x.0, 100.0);
+        // A deadline at its own end ends it on time.
+        let (mut live, mut frame) = glide(200.0);
+        live.step_frame(0.0, &mut frame, &mut style);
+        assert!(live.step(201.0, &mut frame, &mut style).finished);
+        assert_eq!(frame.origin.x.0, 100.0);
+    }
+
+    fn style_with_transition(duration: f32, delay: f32, spring: Option<Spring>) -> ViewStyle {
+        ViewStyle {
+            transition: Some(Transition {
+                properties: TransitionProps(TransitionProps::ALL),
+                duration,
+                delay,
+                easing: Transition::EASE,
+                spring,
+            }),
+            ..ViewStyle::default()
+        }
+    }
+
+    fn style_with_animation(duration: f32, delay: f32, iterations: Option<u32>) -> ViewStyle {
+        ViewStyle {
+            animation: Some(KeyframeAnimation {
+                keyframes: Keyframes::Spin,
+                duration,
+                delay,
+                easing: Transition::EASE,
+                iterations,
+                frame_rate: None,
+            }),
+            ..ViewStyle::default()
+        }
+    }
+
+    #[test]
+    fn settle_time_saturates_oversized_finite_durations() {
+        assert_eq!(
+            settle_time(&style_with_transition(1e25, 0.0, None)),
+            std::time::Duration::MAX
+        );
+        assert_eq!(
+            settle_time(&style_with_transition(0.0, 1e25, None)),
+            std::time::Duration::MAX
+        );
+        // Finite `f32` terms whose `f32` sum overflows still saturate rather
+        // than collapsing to zero.
+        assert_eq!(
+            settle_time(&style_with_transition(3e38, 3e38, None)),
+            std::time::Duration::MAX
+        );
+        assert_eq!(
+            settle_time(&style_with_animation(1e25, 0.0, Some(1))),
+            std::time::Duration::MAX
+        );
+        assert_eq!(
+            settle_time(&style_with_animation(1e35, 0.0, Some(100_000))),
+            std::time::Duration::MAX
+        );
+
+        let huge_spring = physics(1e-36, 1e-16, 1.0);
+        assert!(huge_spring.settle_ms().is_finite() && huge_spring.settle_ms() > 1e22);
+        assert_eq!(
+            settle_time(&style_with_transition(0.0, 0.0, Some(huge_spring))),
+            std::time::Duration::MAX
+        );
+    }
+
+    #[test]
+    fn settle_time_returns_zero_for_non_finite_zero_or_negative_durations() {
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.0, -200.0] {
+            assert_eq!(
+                settle_time(&style_with_transition(bad, 0.0, None)),
+                std::time::Duration::ZERO,
+                "transition duration {bad}"
+            );
+            assert_eq!(
+                settle_time(&style_with_animation(bad, 0.0, Some(1))),
+                std::time::Duration::ZERO,
+                "animation duration {bad}"
+            );
+        }
+
+        assert_eq!(
+            settle_time(&style_with_transition(0.0, -100.0, None)),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            settle_time(&style_with_transition(200.0, f32::INFINITY, None)),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            settle_time(&style_with_animation(f32::INFINITY, 0.0, Some(0))),
+            std::time::Duration::ZERO
+        );
+
+        let nan_spring = physics(1e-20, 1e10, 1.0);
+        assert!(nan_spring.settle_ms().is_nan());
+        assert_eq!(
+            settle_time(&style_with_transition(0.0, 0.0, Some(nan_spring))),
+            std::time::Duration::ZERO
+        );
+
+        let inf_spring = physics(1e-35, 1e-35, 1.0);
+        assert!(inf_spring.settle_ms().is_infinite());
+        assert_eq!(
+            settle_time(&style_with_transition(0.0, 0.0, Some(inf_spring))),
+            std::time::Duration::ZERO
+        );
+
+        // A non-finite transition does not erase a finite keyframe animation.
+        let mut mixed = style_with_transition(f32::INFINITY, 0.0, None);
+        mixed.animation = style_with_animation(200.0, 0.0, Some(1)).animation;
+        assert_eq!(settle_time(&mixed), std::time::Duration::from_millis(200));
+    }
+
+    #[test]
+    fn settle_time_returns_normal_transition_and_animation_durations() {
+        assert_eq!(
+            settle_time(&ViewStyle::default()),
+            std::time::Duration::ZERO
+        );
+
+        // A transition with no properties selected does not count.
+        let mut no_props = style_with_transition(300.0, 50.0, None);
+        no_props.transition.as_mut().unwrap().properties = TransitionProps(0);
+        assert_eq!(settle_time(&no_props), std::time::Duration::ZERO);
+
+        let transition_only = style_with_transition(250.0, 50.0, None);
+        assert_eq!(
+            settle_time(&transition_only),
+            std::time::Duration::from_millis(300)
+        );
+
+        // Endless keyframes count none.
+        assert_eq!(
+            settle_time(&style_with_animation(1000.0, 100.0, None)),
+            std::time::Duration::ZERO
+        );
+
+        let animation_only = style_with_animation(200.0, 50.0, Some(2));
+        assert_eq!(
+            settle_time(&animation_only),
+            std::time::Duration::from_millis(450)
+        );
+
+        // When both are present, the longer one wins.
+        let mut animation_longer = transition_only.clone();
+        animation_longer.animation = animation_only.animation;
+        assert_eq!(
+            settle_time(&animation_longer),
+            std::time::Duration::from_millis(450)
+        );
+
+        let mut transition_longer = style_with_transition(500.0, 100.0, None);
+        transition_longer.animation = animation_only.animation;
+        assert_eq!(
+            settle_time(&transition_longer),
+            std::time::Duration::from_millis(600)
+        );
     }
 }

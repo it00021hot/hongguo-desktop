@@ -458,6 +458,7 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             app_id,
             url_schemes,
             limits,
+            extensions,
             window,
             application,
         } => {
@@ -489,7 +490,8 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             // taken the first time a session loads.
             bundle = bundle
                 .with_main_window(window.as_deref())
-                .with_application(application.as_deref());
+                .with_application(application.as_deref())
+                .with_extensions(dev_extensions(extensions));
             bundle = match bundle
                 .with_url_schemes(url_schemes)
                 .with_app_id(app_id.as_deref())
@@ -801,17 +803,33 @@ fn show_error(ui: &Rc<RefCell<DevUi>>, title: &str, message: &str, prose: bool) 
     let view = ui.borrow().view.upgrade();
     // A hidden window, held for the app or hidden by it (one hidden since
     // launch whose startup failed: a tray app before its icon came), shows
-    // the error, so it is seen.
+    // the error, so it is seen. The error shows in the app's main `<Window>`
+    // when it opened one ([`host_view`]): that window shows, and the host's
+    // own window stays hidden, or it would come up as a second, blank one.
     if let Some(view) = view {
-        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
-        // SAFETY: a plain query on the app's live window.
-        let visible = unsafe { IsWindowVisible(view.hwnd()) }.as_bool();
-        if held || !visible {
-            view.show();
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_SHOW, ShowWindow};
+        let app_window = ui.borrow().surface.upgrade().and_then(|surface| {
+            crate::app_window::main_content(&surface)
+                .map(|content| crate::app_window::hwnd_showing(&surface, &content))
+        });
+        // SAFETY: plain queries on the app's live windows.
+        let visible = |hwnd| unsafe { IsWindowVisible(hwnd) }.as_bool();
+        match error_window(
+            held,
+            visible(view.hwnd()),
+            app_window.map(|h| (h, visible(h))),
+        ) {
+            ErrorWindow::Host => view.show(),
+            // SAFETY: shows the app's live window.
+            ErrorWindow::App(hwnd) => {
+                let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+            }
+            ErrorWindow::None => {}
         }
     }
     let mut state = ui.borrow_mut();
     state.error = Some(Rc::new(ErrorOverlay {
+        surface: state.surface.clone(),
         key: state.key,
         title: title.to_owned(),
         message: clean_message(message).into_owned(),
@@ -821,6 +839,29 @@ fn show_error(ui: &Rc<RefCell<DevUi>>, title: &str, message: &str, prose: bool) 
     }));
     let size = root_size(&state);
     place(&state, size);
+}
+
+/// Which window [`show_error`] shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorWindow<W> {
+    /// The host's own window, which hosts the error.
+    Host,
+    /// The app's hidden main `<Window>`, which hosts the error.
+    App(W),
+    /// None: the window hosting the error shows already.
+    None,
+}
+
+/// The window to show for an error: the one hosting it, when `held` for
+/// the app or hidden. `app` is the app's main `<Window>` and whether it
+/// shows, when it opened one; the host's window then stays hidden.
+fn error_window<W>(held: bool, host_visible: bool, app: Option<(W, bool)>) -> ErrorWindow<W> {
+    match app {
+        Some((window, false)) => ErrorWindow::App(window),
+        Some((_, true)) => ErrorWindow::None,
+        None if held || !host_visible => ErrorWindow::Host,
+        None => ErrorWindow::None,
+    }
 }
 
 fn hide_error(ui: &RefCell<DevUi>) {
@@ -1253,9 +1294,10 @@ fn copy_rect(size: (f32, f32)) -> (f32, f32, f32, f32) {
 /// A panel over the whole app with an error's title and message; a click
 /// dismisses it, one on its Copy button copies the error.
 struct ErrorOverlay {
-    /// The session it belongs to (read by `pointer`, which goes unused
-    /// until the input module routes pointers to hosted items).
-    #[allow(dead_code)]
+    /// The surface it is drawn on: its window owns what Copy puts on the
+    /// clipboard.
+    surface: Weak<crate::surface::Surface>,
+    /// The dev session it belongs to.
     key: u64,
     title: String,
     message: String,
@@ -1405,7 +1447,11 @@ impl Hosted for ErrorOverlay {
                 let (x, y, w, h) = copy_rect(size);
                 if (x..=x + w).contains(&event.x) && (y..=y + h).contains(&event.y) {
                     let error = format!("{}\n\n{}", self.title, self.message);
-                    if !crate::system::set_clipboard_text(&error) {
+                    let owner = self
+                        .surface
+                        .upgrade()
+                        .map_or_else(Default::default, |surface| surface.hwnd());
+                    if !crate::system::set_clipboard_text(owner, &error) {
                         log::debug!("windows: cannot set the clipboard");
                     }
                     self.copied.set(true);
@@ -1528,9 +1574,52 @@ fn truncate_at(text: &str, keep: usize) -> String {
     }
 }
 
+/// The extensions the dev server sends with the app (`nsh run --extension`),
+/// as the engine runs them: from source, on no trial.
+fn dev_extensions(
+    extensions: Vec<nsh_dev::protocol::DevExtension>,
+) -> Vec<nsh_engine::LaunchedExtension> {
+    extensions
+        .into_iter()
+        .filter_map(|e| {
+            let id = e.id.clone();
+            let extension = nsh_engine::LaunchedExtension::development(
+                e.id,
+                e.version,
+                e.build,
+                &e.api,
+                e.source,
+                e.source_map,
+            );
+            if extension.is_none() {
+                log::warn!("extension {id}: API {:?} is not MAJOR.MINOR", e.api);
+            }
+            extension
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_shows_in_the_app_window_not_a_blank_host() {
+        // The app opened its main `<Window>`: the host's own window stays
+        // hidden even while held, so no second, blank window comes up.
+        assert_eq!(
+            error_window(true, false, Some((7, true))),
+            ErrorWindow::None
+        );
+        assert_eq!(
+            error_window(false, false, Some((7, false))),
+            ErrorWindow::App(7)
+        );
+        // No `<Window>` of its own: the host window hosts the error.
+        assert_eq!(error_window::<u8>(true, true, None), ErrorWindow::Host);
+        assert_eq!(error_window::<u8>(false, false, None), ErrorWindow::Host);
+        assert_eq!(error_window::<u8>(false, true, None), ErrorWindow::None);
+    }
 
     #[test]
     fn asset_base_from_ws_url() {
@@ -1610,6 +1699,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let overlay = ErrorOverlay {
+            surface: Weak::new(),
             key: 0,
             title: "Build failed".to_owned(),
             message,

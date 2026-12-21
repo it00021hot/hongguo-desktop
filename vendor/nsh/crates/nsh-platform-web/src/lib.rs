@@ -39,6 +39,7 @@ mod event;
 mod ffi;
 #[cfg(feature = "browser-core")]
 mod filesystem;
+mod gpu;
 mod net;
 mod shader;
 mod storage;
@@ -61,7 +62,7 @@ use nsh_engine::{
     LocalEngine, MountSink, Os,
 };
 
-use crate::{animation::UiAnimation, encode::Out, text::WebTextEngine};
+use crate::{animation::UiAnimation, encode::Out, event::key_modifiers, text::WebTextEngine};
 pub use crate::{
     net::{nsh_fetch_body_wanted, nsh_fetch_data, nsh_fetch_end, nsh_fetch_failed, nsh_fetch_head},
     storage::{nsh_storage_changed, nsh_storage_reply},
@@ -80,6 +81,10 @@ thread_local! {
     /// Batches submitted during a pump, applied after it (the sink cannot
     /// reach the running app while it pumps).
     static BATCHES: RefCell<Vec<MountBatch>> = const { RefCell::new(Vec::new()) };
+    /// Encoded DOM batches produced before `pump()` (animation ticks, shaders)
+    /// held until `flush()` so text measurements during `pump()` never force
+    /// a layout of freshly mutated DOM.
+    static PENDING_SUBMITS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The bytes of the asset JS hands over in `read_asset`.
     pub(crate) static ASSET: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
     static FRAME_REQUESTED: Cell<bool> = const { Cell::new(false) };
@@ -111,6 +116,10 @@ thread_local! {
     /// [`add_ui_set_part`], [`ui_set_part!`]), served after `nsh/base`'s
     /// parts.
     static APP_SETS: RefCell<app_sets::AppSets> = const { RefCell::new(app_sets::AppSets::new()) };
+    /// A Rust app's components whose part of its own UI set the page
+    /// loads on demand, with the part's gate ([`ui_set_parts_on_demand`]).
+    #[cfg(feature = "app-parts")]
+    static APP_PARTS: Cell<&'static [(&'static str, &'static str)]> = const { Cell::new(&[]) };
     /// What makes the Rust app's root ([`set_root`]), for [`nsh_start_rust`].
     static ROOT: RefCell<Option<Box<dyn Fn() -> nsh_core::element::Root>>> = const { RefCell::new(None) };
     /// What the last [`nsh_compile`] made: the module or the error.
@@ -169,6 +178,72 @@ pub fn add_ui_set_part(
     });
 }
 
+/// Says which of an app's components (feature `app-parts`) are registered
+/// by a part of its own UI sets the page loads on demand:
+/// `(component, gate)`, the gate a [`ui_set_part!`] exports. An element of
+/// one made by name (`ComponentElement::by_name`) loads its part the first
+/// time it is made, as one of `nsh/base`'s does in a Rust app (`nsh.json`
+/// `"root"`). A TSX app's runtime calls it from its gate
+/// `nsh_feature_app_parts`, which also installs the requester: its
+/// `nsh/base` parts follow the app's imports, so only the app's own parts
+/// load this way ([`request_tsx_part`]).
+///
+/// Only the code `nsh` generates calls it; it may change.
+#[doc(hidden)]
+#[cfg(feature = "app-parts")]
+pub fn ui_set_parts_on_demand(parts: &'static [(&'static str, &'static str)]) {
+    APP_PARTS.with(|p| p.set(parts));
+    #[cfg(not(feature = "rust-parts"))]
+    nsh_core::set_part_requester(request_tsx_part);
+}
+
+/// Asks the page for the parts of a TSX app's own UI sets that register
+/// component `name`, made by name and not registered yet
+/// ([`ui_set_parts_on_demand`]); warns, once per name, when none does, as
+/// the core does without a requester.
+#[cfg(all(feature = "app-parts", not(feature = "rust-parts")))]
+fn request_tsx_part(name: &str) {
+    thread_local! {
+        static WARNED: RefCell<std::collections::BTreeSet<String>> = const { RefCell::new(std::collections::BTreeSet::new()) };
+    }
+    if !request_app_parts(name) && WARNED.with(|w| w.borrow_mut().insert(name.to_owned())) {
+        log::warn!(
+            "no UI set the app links registers `{name}`, which Rust code makes by name: it shows nothing until one does"
+        );
+    }
+}
+
+/// Asks the page for each part of the app's own UI sets that registers
+/// component `name` ([`ui_set_parts_on_demand`]): whether one does.
+#[cfg(feature = "app-parts")]
+fn request_app_parts(name: &str) -> bool {
+    let mut any = false;
+    for data in app_part_data(APP_PARTS.with(Cell::get), name) {
+        ffi::load_data(&data);
+        any = true;
+    }
+    any
+}
+
+/// The runtime data (`ui_set:<set>__<part>`, [`ffi::load_data`]) of each
+/// of `parts` that registers component `name`: every one, as two of the
+/// app's sets may each have a component of that name.
+#[cfg(any(feature = "app-parts", test))]
+fn app_part_data<'a>(
+    parts: &'a [(&str, &'a str)],
+    name: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    parts
+        .iter()
+        .filter(move |(component, _)| *component == name)
+        .map(|(_, gate)| {
+            format!(
+                "ui_set:{}",
+                gate.strip_prefix("nsh_ui_set_").unwrap_or(gate)
+            )
+        })
+}
+
 /// The UI sets engines serve: [`set_ui_sets`]'s, else `nsh/base`'s parts
 /// and the app's sets their gates added ([`add_ui_set`]). A Rust app's
 /// runtime (feature `rust-parts`) has no `nsh/base` default: `rust_app!`
@@ -220,13 +295,17 @@ fn open_current_filesystem() -> Option<std::sync::Arc<dyn nsh_core::filesystem::
     FS_NAMESPACE.with(|n| n.borrow().as_deref().and_then(open_filesystem))
 }
 
-/// A Rust app's sets with the parts of `nsh/base` whose gates ran since
-/// (feature `rust-parts`): the side modules of the components it makes by
+/// A Rust app's sets with the parts of `nsh/base`, and of its own sets
+/// when it loads some on demand (feature `rust-app-parts`), whose gates
+/// ran since (feature `rust-parts`): those of its main module, which ran
+/// before it started, and the side modules of the components it makes by
 /// name (`ComponentElement::by_name`).
 fn with_gated_parts(sets: Vec<Registry>) -> Vec<Registry> {
     #[cfg(feature = "rust-parts")]
     {
         let mut sets = sets;
+        #[cfg(feature = "app-parts")]
+        APP_SETS.with(|a| sets.extend(a.borrow_mut().sets()));
         for part in nsh_base::gated_parts() {
             let mut set = Registry::ui_set(nsh_base::SPECIFIER);
             part(&mut set);
@@ -241,10 +320,24 @@ fn with_gated_parts(sets: Vec<Registry>) -> Vec<Registry> {
 /// Asks the page for the part of `nsh/base` that registers component
 /// `name`, made by name and not registered yet: it loads the part's side
 /// module and runs its gate, then [`nsh_after_gate`].
+///
+/// Each part of the app's own UI sets that registers a component of that
+/// name ([`ui_set_parts_on_demand`], feature `rust-app-parts`) loads the
+/// same way, by its gate. A name several register loads them all: the
+/// request names no type, and the one whose type the element has makes it.
 #[cfg(feature = "rust-parts")]
 fn request_part(name: &str) {
+    #[cfg(feature = "app-parts")]
+    let app = request_app_parts(name);
     match nsh_base::part_of_component(name) {
         Some(part) => ffi::load_data(&format!("part:{part}")),
+        #[cfg(feature = "app-parts")]
+        None if app => {}
+        #[cfg(feature = "app-parts")]
+        None => log::warn!(
+            "`{name}` is made by name, and neither nsh/base nor a part of the app's UI sets registers it"
+        ),
+        #[cfg(not(feature = "app-parts"))]
         None => log::warn!("`{name}` is made by name, and no part of nsh/base registers it"),
     }
 }
@@ -637,11 +730,17 @@ struct Running {
     /// The in-memory images (`data:` URIs, blobs) the page has blob URLs
     /// of, by URI, while a view's source holds their bytes.
     inline_images: nsh_core::image::InlineImages,
+    shader_layers: encode::ShaderLayers,
 }
 
 struct Sink;
 
 impl MountSink for Sink {
+    /// Tab follows the tree, not the DOM order `zIndex` changes (#6276).
+    fn needs_tree_order_on_restack(&self) -> bool {
+        true
+    }
+
     fn submit(&self, batch: MountBatch) {
         #[cfg(feature = "dev")]
         TEST_MODEL.with(|m| {
@@ -842,7 +941,9 @@ fn page() -> Environment {
 
 /// What the page knows about the user and the device, as JSON: `idiom`
 /// (`"phone"`, `"pad"`, `"desktop"`), `locale` (a BCP 47 tag), `rtl`,
-/// `reduceMotion`, `fontScale`, `pixelRatio`, `safeArea` (`[top, right,
+/// `reduceMotion`, `accentColor` (`{ light, dark }` hex colors, `null`
+/// without one), `fontScale`, `uiScale` (the page's interface zoom over
+/// the app: `Core::set_ui_scale`), `pixelRatio`, `safeArea` (`[top, right,
 /// bottom, left]`), `keyboard` (the height the on-screen keyboard
 /// covers), `appleKeyboard` (the browser runs on an Apple platform: its
 /// shortcuts are Apple's), `network` (`{ kind, expensive, constrained }`:
@@ -898,6 +999,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
             nsh_core::platform::LocaleSettings::parse(locale.unwrap_or(env.locale.as_str()));
         let preferences = &mut env.locale_settings;
         preferences.hour_cycle = parsed.hour_cycle;
+        preferences.short_date_pattern = parsed.short_date_pattern;
         preferences.first_day_of_week = parsed.first_day_of_week;
         preferences.measurement_system = parsed.measurement_system;
         preferences.temperature_unit = parsed.temperature_unit;
@@ -927,8 +1029,22 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
     env.rtl = flag("rtl").unwrap_or(env.rtl);
     env.apple_keyboard = flag("appleKeyboard").unwrap_or(env.apple_keyboard);
     env.reduce_motion = flag("reduceMotion").unwrap_or(env.reduce_motion);
+    if let Some(accent) = value.get("accentColor") {
+        let shade = |scheme: &str| {
+            accent
+                .get(scheme)
+                .and_then(|v| v.as_str())
+                .and_then(|hex| nsh_core::Hsla::parse_hex(hex).ok())
+        };
+        env.accent_color = shade("light")
+            .zip(shade("dark"))
+            .map(|(light, dark)| nsh_core::element::AdaptiveColor::new(light, dark));
+    }
     if let Some(scale) = num("fontScale").filter(|s| *s > 0.0) {
         env.font_scale = scale;
+    }
+    if let Some(scale) = num("uiScale") {
+        env.ui_scale = nsh_core::platform::clamp_ui_scale(scale);
     }
     if let Some(ratio) = num("pixelRatio").filter(|r| *r > 0.0) {
         env.pixel_ratio = ratio;
@@ -971,7 +1087,9 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.rtl = env.rtl;
         e.apple_keyboard = env.apple_keyboard;
         e.reduce_motion = env.reduce_motion;
+        e.accent_color = env.accent_color;
         e.font_scale = env.font_scale;
+        e.ui_scale = env.ui_scale;
         let rescaled = e.pixel_ratio != env.pixel_ratio;
         e.pixel_ratio = env.pixel_ratio;
         e.safe_area = env.safe_area;
@@ -1061,6 +1179,8 @@ pub unsafe extern "C" fn nsh_data(
 
 /// Starts `app` in the page's surface.
 fn run(app: App, width: f32, height: f32, environment: Environment, limits: Limits) -> f64 {
+    // Whatever ran before defined classes for views this app does not have.
+    encode::forget_classes();
     let storage =
         BASE_URL.with(|b| storage::LocalStorage::open(app.app_id(), b.borrow().as_deref()));
     #[cfg(feature = "browser-core")]
@@ -1158,6 +1278,7 @@ fn run(app: App, width: f32, height: f32, environment: Environment, limits: Limi
             js_frame: false,
             environment,
             inline_images: Default::default(),
+            shader_layers: Default::default(),
         });
     });
     pump()
@@ -1197,7 +1318,7 @@ pub unsafe extern "C" fn nsh_after_gate(ptr: *const u8, len: usize) -> f64 {
             for item in &waiting {
                 encode::encode(&mut out, item);
             }
-            ffi::submit(&out.finish());
+            queue_submit(out);
         }
         return pump();
     }
@@ -1444,15 +1565,30 @@ pub extern "C" fn nsh_test_answer_ptr() -> *const u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_stop() {
     APP.with(|a| a.borrow_mut().take());
+    gpu::clear();
+    encode::forget_classes();
     KEYMAP.with(|k| k.borrow_mut().take());
     BATCHES.with(|b| b.borrow_mut().clear());
+    PENDING_SUBMITS.with(|p| p.borrow_mut().clear());
     #[cfg(feature = "browser-core")]
     FS_NAMESPACE.with(|n| n.borrow_mut().take());
+}
+
+/// Holds an encoded pre-pump DOM batch until [`flush`] so [`pump`] finishes
+/// all text measurements before the page's DOM is mutated.
+fn queue_submit(out: Out) {
+    if !out.is_empty() {
+        PENDING_SUBMITS.with(|p| p.borrow_mut().push(out.finish()));
+    }
 }
 
 /// Applies the submitted batches: animation items to the animator, the
 /// rest to the DOM.
 fn flush() {
+    let pending = PENDING_SUBMITS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    for batch in &pending {
+        ffi::submit(batch);
+    }
     let batches = BATCHES.with(|b| std::mem::take(&mut *b.borrow_mut()));
     if batches.is_empty() {
         request_frames();
@@ -1464,6 +1600,9 @@ fn flush() {
         let mut out = Out::new();
         for batch in &batches {
             for item in &batch.items {
+                if app.shader_layers.update(&mut out, item) {
+                    continue;
+                }
                 app.animation.apply(item);
                 if let MountItem::Keymap(keymap) = item {
                     // A table of typed characters alone (a list's typeahead)
@@ -1481,7 +1620,17 @@ fn flush() {
                         if let Some(data) = &source.data
                             && app.inline_images.register(source)
                         {
-                            ffi::image_bytes(&source.uri, data);
+                            match data.rgba() {
+                                // An `<img>` shows files only: a pixel
+                                // buffer goes as a PNG made for the hand-over
+                                // and dropped after it, not kept with the
+                                // pixels.
+                                Some((width, height, pixels)) => ffi::image_bytes(
+                                    &source.uri,
+                                    &nsh_core::image::rgba_png(width, height, pixels),
+                                ),
+                                None => ffi::image_bytes(&source.uri, data),
+                            }
                         }
                     }
                 }
@@ -1531,11 +1680,31 @@ fn request_frames() {
 
 /// Runs the engine; the delay (ms) until it is due again, or -1.
 fn pump() -> f64 {
-    let deadline = APP.with(|a| {
+    let mut deadline = APP.with(|a| {
         let mut app = a.borrow_mut();
         app.as_mut().map(|app| app.engine.pump())
     });
     flush();
+    // Applying the batch can queue JS ops (a host callback into the app
+    // during the apply): this platform applies after the pump returns, so
+    // the engine could not see them as leftover work, and they waited for
+    // the next scheduled wake — the engine's deadline, which can be the
+    // idle-GC deadline seconds away. Pump again while they remain, bounded
+    // like the engine's own rounds; what is left then waits for a frame.
+    for _ in 0..8 {
+        let pending = APP.with(|a| {
+            let mut app = a.borrow_mut();
+            app.as_mut().is_some_and(|app| app.engine.has_pending_ops())
+        });
+        if !pending {
+            break;
+        }
+        deadline = APP.with(|a| {
+            let mut app = a.borrow_mut();
+            app.as_mut().map(|app| app.engine.pump())
+        });
+        flush();
+    }
     match deadline.flatten() {
         Some(at) => {
             at.saturating_duration_since(nsh_core::time::Instant::now())
@@ -1576,9 +1745,10 @@ pub extern "C" fn nsh_frame(now: f64, drawn: u32) -> f64 {
             app.animation.tick(now / 1000.0, drawn != 0);
             let mut out = Out::new();
             app.animation.outputs(&mut out, false);
-            if !out.is_empty() {
-                ffi::submit(&out.finish());
+            if drawn != 0 {
+                app.animation.handoff(now, &mut out);
             }
+            queue_submit(out);
             finish_animations(app);
         }
         if std::mem::take(&mut app.js_frame) {
@@ -1806,6 +1976,24 @@ pub unsafe extern "C" fn nsh_picked_too_large(
             Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(last_modified as u64));
     }
     PICKED.with_borrow_mut(|files| files.push(file));
+}
+
+/// The path in the folder picked (`Picker.pickFolder`: the input's
+/// `File.webkitRelativePath`) of the file [`nsh_picked_file`] or
+/// [`nsh_picked_too_large`] gave last.
+///
+/// # Safety
+///
+/// The range is memory from [`nsh_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_picked_relative_path(path: *const u8, path_len: usize) {
+    // SAFETY: guaranteed by the caller.
+    let path = unsafe { string(path, path_len) };
+    PICKED.with_borrow_mut(|files| {
+        if let Some(file) = files.last_mut() {
+            file.relative_path = path;
+        }
+    });
 }
 
 /// Answers pick `request` with the files [`nsh_picked_file`] and
@@ -2084,18 +2272,6 @@ pub extern "C" fn nsh_key_command(id: u32) -> f64 {
     })
 }
 
-/// The keymap's modifiers of `nsh_key`'s and [`nsh_key_typed`]'s bits: 1
-/// Ctrl, 2 Alt, 4 Shift, 8 Meta, 16 AltGraph (`getModifierState`).
-fn key_modifiers(bits: u32) -> Modifiers {
-    Modifiers {
-        ctrl: bits & 1 != 0,
-        alt: bits & 2 != 0,
-        shift: bits & 4 != 0,
-        cmd: bits & 8 != 0,
-        alt_graph: bits & 16 != 0,
-    }
-}
-
 /// [`nsh_key_typed`]'s answer from `keymap`: the binding of typed
 /// characters `text` fires, -1 for none, -2 for a held key's repeat.
 fn typed_match(
@@ -2188,7 +2364,7 @@ pub unsafe extern "C" fn nsh_key_typed_command(id: u32, text: *const u8, text_le
 /// `captureKeys`, the raw logical key `KeyboardEvent.key` names (`"A"`,
 /// `"é"`, `"ArrowLeft"`), and the DOM's own `KeyboardEvent.code` (`"KeyA"`,
 /// `"ArrowLeft"`, `"NumpadEnter"`; empty when the page names none), with
-/// `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8 Meta, `repeat` for an
+/// `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8 Meta, 16 AltGraph, `repeat` for an
 /// auto-repeat and `time`, the event's `timeStamp` (milliseconds since the
 /// page's time origin, the clock of the touches' time).
 ///
@@ -2225,20 +2401,17 @@ pub unsafe extern "C" fn nsh_key_event(
     let key = unsafe { string(key, key_len) };
     // SAFETY: guaranteed by the caller.
     let code = unsafe { string(code, code_len) };
-    let modifiers = Modifiers {
-        ctrl: modifiers & 1 != 0,
-        alt: modifiers & 2 != 0,
-        shift: modifiers & 4 != 0,
-        cmd: modifiers & 8 != 0,
-        alt_graph: false,
-    };
-    let stroke = key_of(stroke).map(|key| Keystroke { key, modifiers });
-    let mut event = nsh_core::keyboard::KeyEvent::default();
-    event.key = nsh_core::element::SharedString::from(key);
-    event.code = nsh_core::element::SharedString::from(code);
-    event.modifiers = modifiers;
-    event.repeat = repeat != 0;
-    event.timestamp = time;
+    let modifiers = key_modifiers(modifiers);
+    // The capture stroke is the canonical shortcut key: AltGraph is not a
+    // part of it, as on the native backends.
+    let stroke = key_of(stroke).map(|key| Keystroke {
+        key,
+        modifiers: Modifiers {
+            alt_graph: false,
+            ..modifiers
+        },
+    });
+    let event = event::key_event(key, code, modifiers, repeat != 0, time);
     let kind = if down != 0 {
         EventKind::KeyDown
     } else {
@@ -2291,9 +2464,7 @@ pub extern "C" fn nsh_scroll(id: u32, x: f32, y: f32, applied: u32) -> f64 {
         if app.animation.scrolled(id, x, y) {
             let mut out = Out::new();
             app.animation.outputs(&mut out, false);
-            if !out.is_empty() {
-                ffi::submit(&out.finish());
-            }
+            queue_submit(out);
         }
         app.control.scroll(id, point(px(x), px(y)), applied);
     })
@@ -2347,9 +2518,7 @@ pub extern "C" fn nsh_pull(id: u32, distance: f32) -> f64 {
         if app.animation.pulled(id, distance) {
             let mut out = Out::new();
             app.animation.outputs(&mut out, false);
-            if !out.is_empty() {
-                ffi::submit(&out.finish());
-            }
+            queue_submit(out);
         }
     })
 }
@@ -2400,9 +2569,7 @@ pub extern "C" fn nsh_pan(
         }
         let mut out = Out::new();
         app.animation.outputs(&mut out, false);
-        if !out.is_empty() {
-            ffi::submit(&out.finish());
-        }
+        queue_submit(out);
         let (value_x, value_y) = app.animation.pan_values(id);
         let origin = point(Points(ox), Points(oy));
         let payload = if phase == 3 {
@@ -2445,9 +2612,7 @@ pub extern "C" fn nsh_transform_gesture(id: u32, rotation: u32, phase: u32, amou
         }
         let mut out = Out::new();
         app.animation.outputs(&mut out, false);
-        if !out.is_empty() {
-            ffi::submit(&out.finish());
-        }
+        queue_submit(out);
         let key = if rotation { "rotation" } else { "scale" };
         let payload = EventPayload::Map(vec![
             (key, PayloadValue::Number(amount as f64)),
@@ -2571,7 +2736,8 @@ pub extern "C" fn nsh_states(id: u32, states: u32) -> f64 {
 
 /// The user gave the page input with a pointer (`modality` 1: a mouse
 /// button, a pen or a finger going down) or the keyboard (0: a key that
-/// is not a modifier alone), before it acts: `focus-visible:` follows it.
+/// is not a modifier alone nor a shortcut, `Modifiers::holds_shortcut`),
+/// before it acts: `focus-visible:` follows it.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_input_modality(modality: u32) -> f64 {
     let modality = if modality == 1 {
@@ -2644,5 +2810,28 @@ mod typed_key_tests {
         // Not while a field edits, nor a held key's repeat.
         assert_eq!(typed_match(&table, "a", 0, 1, false, false), -1.0);
         assert_eq!(typed_match(&table, "a", 0, 0, true, false), -2.0);
+    }
+}
+
+#[cfg(test)]
+mod app_part_tests {
+    use super::app_part_data;
+
+    #[test]
+    fn a_name_two_of_the_app_s_sets_register_loads_both_parts() {
+        let parts = [
+            ("Notes", "nsh_ui_set_app_ui__Notes"),
+            ("Editor", "nsh_ui_set_app_ui__Editor"),
+            ("Notes", "nsh_ui_set_app_extra__Notes"),
+        ];
+        assert_eq!(
+            app_part_data(&parts, "Notes").collect::<Vec<_>>(),
+            ["ui_set:app_ui__Notes", "ui_set:app_extra__Notes"]
+        );
+        assert_eq!(
+            app_part_data(&parts, "Editor").collect::<Vec<_>>(),
+            ["ui_set:app_ui__Editor"]
+        );
+        assert_eq!(app_part_data(&parts, "Chart").count(), 0);
     }
 }

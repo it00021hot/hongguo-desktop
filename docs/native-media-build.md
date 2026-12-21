@@ -59,7 +59,7 @@ Packaging rejects undefined link symbols and unresolved C++ imports in the final
 
 ## 分发与打包
 
-`nsh package crates/hongguo-nsh --target macos|windows|android|ios|ios-simulator` 使用相同的随附 SDK。Android 加 `--abi arm64-v8a`；输出目录通过 `--out` 指定。NSH 统一生成平台包并签名。
+`nsh package crates/hongguo-nsh --target macos|windows|android|ios|ios-simulator` 使用相同的随附 SDK。Android 加 `--abi arm64-v8a`；macOS 加 `--sign -` 做 ad hoc 签名并生成更新归档；输出目录通过 `--out` 指定。NSH 统一生成平台包并签名。
 
 Windows：EXE 旁仅 `libde265.dll` 一个媒体 DLL（609,280 字节），VVdeC 静态链接。
 PE 审计遍历普通和 delay imports，验证 GUI manifest、图标、8 MiB stack、静态 CRT，

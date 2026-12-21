@@ -87,6 +87,10 @@ websocket = [
 woff-gate = []
 # The stock TSX page always lays out in CSS pixels. Other hosts can supply a cell grid.
 web-page-layout = []
+# Terminal cell-grid layout (`core::terminal_layout`): opt-in so GUI runtimes
+# (macOS, iOS, Linux, Windows, Android, web) dead-strip the TUI layout engine.
+# Enabled by `nsh-platform-tui` and `nsh-testing`.
+terminal-layout = []
 # URL parsing from the host (`url_host`): the runtime gets it from
 # `url_host::set_parser` (the browser's `URL`), so a web runtime can leave
 # `url`, `idna` and ICU's normalization tables out of a blank app's main
@@ -110,6 +114,11 @@ fs-gate = []
 # Only the web runtime turns it on; without it every target, wasm32
 # included, includes `Sound` and `AudioPlayer` in `nsh`.
 audio-gate = []
+# The browser host renders `<WebView>` as an `<iframe>` and never intercepts
+# or stages native web view downloads (`webview::downloads`). Only the web
+# runtime turns this on; native hosts and standalone `nsh-core` builds keep
+# the full download coordinator and file layer.
+webview-no-downloads = []
 # App self-updates (`nsh/updater`, on nsh-updater). Without it a check finds
 # nothing and downloads, installs and package restarts reject.
 updater = ["dep:nsh-updater"]

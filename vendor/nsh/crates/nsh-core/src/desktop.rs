@@ -165,6 +165,21 @@ pub enum TitleBarStyle {
     Hidden,
 }
 
+/// Who draws a window's buttons ([`TitleBarOptions::controls`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
+pub enum TitleBarControls {
+    /// The system's: macOS's traffic lights, Windows' caption buttons,
+    /// GTK's window buttons.
+    #[default]
+    System,
+    /// The app's own, drawn with `windowControl` views: the platform draws
+    /// none and the environment's `title_bar` reports zero `left` and
+    /// `right` widths. `closable`, `minimizable` and `maximizable` keep
+    /// their meaning, and on Linux the client-side frame keeps its shadow,
+    /// rounded corners and resize edges.
+    App,
+}
+
 /// When the window's menu bar shows (`Menu.setMenuBar`), where the app's
 /// window draws one (the GPUI backend on Windows and Linux).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
@@ -281,6 +296,7 @@ impl JsValue for WindowFrame {
 
 /// How high a window floats (its `level`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
+#[non_exhaustive]
 pub enum WindowLevel {
     /// The normal level.
     #[default]
@@ -294,6 +310,9 @@ pub enum WindowLevel {
     /// the current z-order (later activation can raise the window).
     #[prop(rename = "desktopIcon")]
     DesktopIcon,
+    /// Above other apps' popup menus on macOS. Topmost on Windows.
+    #[prop(rename = "screenSaver")]
+    ScreenSaver,
 }
 
 /// Whether a window has the system's frame (its `frame`).
@@ -343,6 +362,8 @@ pub enum Key {
     PageDown,
     /// A function key, F1 to F24.
     F(u8),
+    /// Print Screen (Windows `VK_SNAPSHOT`, X11 `Print`)..
+    PrintScreen,
 }
 
 impl Key {
@@ -373,6 +394,7 @@ impl Key {
             Key::PageUp => "PgUp".into(),
             Key::PageDown => "PgDn".into(),
             Key::F(n) => format!("F{n}"),
+            Key::PrintScreen => "PrtSc".into(),
         }
     }
 }
@@ -455,17 +477,21 @@ impl Shortcut {
         if os != Os::MacOs {
             return self.label();
         }
-        self.keystroke().label(os, true)
+        // Print Screen is no key of `nsh/keymap`.
+        match self.keystroke() {
+            Some(keystroke) => keystroke.label(os, true),
+            None => self.label(),
+        }
     }
 
     /// Whether a focused text field uses this shortcut itself, as it uses
     /// the same keystroke of `nsh/keymap` ([`Keystroke::edits_text`]).
     pub fn edits_text(&self) -> bool {
-        self.keystroke().edits_text()
+        self.keystroke().is_some_and(|k| k.edits_text())
     }
 
     /// The same keystroke as `nsh/keymap` reads it.
-    fn keystroke(&self) -> Keystroke {
+    fn keystroke(&self) -> Option<Keystroke> {
         let key = match self.key {
             Key::Char(c) => keymap::Key::Char(c),
             Key::Space => keymap::Key::Char(' '),
@@ -484,6 +510,7 @@ impl Shortcut {
             Key::PageUp => keymap::Key::PageUp,
             Key::PageDown => keymap::Key::PageDown,
             Key::F(n) => keymap::Key::F(n),
+            Key::PrintScreen => return None,
         };
         let modifiers = Modifiers {
             ctrl: self.ctrl,
@@ -492,7 +519,7 @@ impl Shortcut {
             cmd: self.meta,
             alt_graph: false,
         };
-        Keystroke { modifiers, key }
+        Some(Keystroke { modifiers, key })
     }
 }
 
@@ -561,6 +588,9 @@ const NAMED: &[(&str, Key)] = &[
     ("end", Key::End),
     ("pageup", Key::PageUp),
     ("pagedown", Key::PageDown),
+    ("printscreen", Key::PrintScreen),
+    ("print", Key::PrintScreen),
+    ("prtsc", Key::PrintScreen),
     // The plus key is the one typing `=`, as on the US layout.
     ("plus", Key::Char('=')),
     ("minus", Key::Char('-')),
@@ -678,9 +708,11 @@ pub enum MenuRole {
     ShowAll,
     /// Quits the app.
     Quit,
-    /// Undo in the focused text field.
+    /// Undo in the focused text field, or what the focused view binds to
+    /// the key (`mod+z`; an editor's or an app canvas's own history).
     Undo,
-    /// Redo in the focused text field.
+    /// Redo in the focused text field, or what the focused view binds to
+    /// the key (`mod+shift+z` on macOS).
     Redo,
     /// Cut the focused text field's selection.
     Cut,
@@ -948,12 +980,15 @@ pub struct MenuAction {
     pub when: When,
     /// What it shows beside its label, the app's own image ([`menu_icon`]).
     pub icon: Option<ImageSource>,
-    /// An SF Symbol name beside its label in iOS header menus; ignored
-    /// elsewhere (including macOS). Prefer this over putting a symbol name
+    /// An SF Symbol name beside its label in iOS header menus and macOS
+    /// menus; ignored elsewhere. Prefer this over putting a symbol name
     /// in [`Self::icon`], which is an image source.
     pub symbol: Option<String>,
     /// Shown as a destructive action on iOS (red); the desktops ignore it.
     pub destructive: bool,
+    /// A second line under its label, on macOS 14.4 and later
+    /// (`NSMenuItem.subtitle`); the other desktops show the label alone.
+    pub subtitle: Option<String>,
 }
 
 impl MenuAction {
@@ -989,8 +1024,8 @@ pub enum MenuItem {
         /// What it shows beside its label ([`menu_icon`]), but for the
         /// top-level menus of a menu bar, which show their titles alone.
         icon: Option<ImageSource>,
-        /// An SF Symbol name beside its label in iOS header menus; ignored
-        /// elsewhere (including macOS).
+        /// An SF Symbol name beside its label in iOS header menus and macOS
+        /// menus; ignored elsewhere.
         symbol: Option<String>,
         /// An inline section: on iOS, `UIMenuOptions.displayInline` with
         /// `label` as the section title; on the desktops, its items between
@@ -1052,7 +1087,12 @@ impl MenuItem {
                     if !out.is_empty() && !matches!(out.last(), Some(MenuItem::Separator)) {
                         out.push(MenuItem::Separator);
                     }
-                    let expanded = Self::with_inline_expanded(items);
+                    // A separator leading the section would double the one
+                    // pushed above, or lead the menu.
+                    let expanded: Vec<MenuItem> = Self::with_inline_expanded(items)
+                        .into_iter()
+                        .skip_while(|item| matches!(item, MenuItem::Separator))
+                        .collect();
                     if *enabled {
                         out.extend(expanded);
                     } else {
@@ -1276,6 +1316,7 @@ pub fn menu_bar(items: &[MenuItem], mac: bool) -> Vec<MenuItem> {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         })
     };
     let menu = |label: &str, roles: &[Option<MenuRole>]| MenuItem::Submenu {
@@ -1460,6 +1501,10 @@ pub enum DesktopCommand {
     /// Windows and Linux; not shown there while the title bar is hidden,
     /// its shortcuts still work); `None` restores the platform's default.
     SetMenu(Option<Arc<[MenuItem]>>),
+    /// The menu of the app's Dock icon on macOS, shown above the items
+    /// the system adds (Options, Show All Windows, Hide, Quit); `None`
+    /// removes it. Other platforms ignore this command.
+    SetDockMenu(Option<Arc<[MenuItem]>>),
     /// When the menu bar the window draws for the application menu shows.
     SetMenuBar(MenuBarMode),
     /// Performs a menu role as the application menu's item of that role
@@ -1645,6 +1690,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         vec![MenuItem::Submenu {
@@ -1870,6 +1916,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         let sub = |items: Vec<MenuItem>| MenuItem::Submenu {
@@ -1997,6 +2044,15 @@ mod tests {
             Shortcut::parse("ctrl+=", false)
         );
         assert_eq!(Key::parse("PageUp"), Some(Key::PageUp));
+        // Print Screen is a key of a shortcut.
+        for name in ["print", "PrintScreen", "prtsc"] {
+            assert_eq!(Key::parse(name), Some(Key::PrintScreen), "{name}");
+        }
+        let print = Shortcut::parse("ctrl+shift+print", false).unwrap();
+        assert_eq!(print.label(), "Ctrl+Shift+PrtSc");
+        // `nsh/keymap` has no such key: the label stays the plain one.
+        assert_eq!(print.label_for(Os::MacOs), print.label());
+        assert!(!print.edits_text());
         // The plus key is the `=` key.
         assert_eq!(
             Shortcut::parse("ctrl+plus", false),
@@ -2053,6 +2109,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         let menu = vec![MenuItem::Submenu {
@@ -2085,6 +2142,7 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         };
         let fires = |shortcut, when| item(shortcut, when).fires_while_editing();
         assert!(fires("ctrl+z", When::Always));
@@ -2113,6 +2171,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         let items = [
@@ -2235,6 +2294,49 @@ mod tests {
     }
 
     #[test]
+    fn an_inline_section_with_leading_separators_does_not_double_them() {
+        let action = |label: &str| {
+            MenuItem::Action(MenuAction {
+                id: 1,
+                label: label.into(),
+                shortcut: None,
+                enabled: true,
+                checked: None,
+                role: None,
+                when: When::Always,
+                icon: None,
+                symbol: None,
+                destructive: false,
+                subtitle: None,
+            })
+        };
+        let section = |items: Vec<MenuItem>| MenuItem::Submenu {
+            label: "Group".into(),
+            enabled: true,
+            items,
+            icon: None,
+            symbol: None,
+            inline: true,
+        };
+        let outline = |items: &[MenuItem]| {
+            MenuItem::with_inline_expanded(items)
+                .iter()
+                .map(|i| match i {
+                    MenuItem::Separator => "—",
+                    MenuItem::Action(a) => a.label.as_str(),
+                    _ => "?",
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let body = || vec![MenuItem::Separator, action("B")];
+        // After an item: one separator, not two.
+        assert_eq!(outline(&[action("A"), section(body())]), "A,—,B");
+        // First in the menu: no separator leads it.
+        assert_eq!(outline(&[section(body()), action("C")]), "B,—,C");
+    }
+
+    #[test]
     fn a_disabled_inline_section_disables_its_items() {
         let action = |label: &str| {
             MenuItem::Action(MenuAction {
@@ -2248,6 +2350,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         let section = |enabled: bool| MenuItem::Submenu {
