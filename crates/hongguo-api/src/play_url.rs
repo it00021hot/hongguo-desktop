@@ -1,5 +1,6 @@
 //! 取流地址：平台把每集的可用流放在 `video_model`（**JSON 字符串**）里二次解析，
-//! 挑哪一条由 [`super::stream_pick`] 决定；单集与两种批量场景共用 MetaSec v5 签名。
+//! 挑哪一条由 [`super::stream_pick`] 决定；单集与批量均优先走便携 V5 签名，
+//! 未命中时回退 MetaSec v5 签名。
 //! ⚠️ 服务端不发货时返回 **HTTP 200 + 0 字节**——排查「接口没数据」先看字节数，不是状态码。
 
 use std::collections::HashMap;
@@ -382,10 +383,12 @@ pub async fn fetch_play_url(
         ))
     })?;
     let request_epoch = batch_cache().lock().epoch;
-    let portable_body = format!(
-        "{{\"biz_param\":{{\"detail_page_version\":0,\"device_level\":3,\"disable_digg_stat\":false,\"need_all_video_definition\":true,\"need_mp4_align\":false,\"use_os_player\":false,\"use_server_dns\":false,\"video_platform\":1024}},\"mixed_video_id_map\":{{\"{ct}\":[\"{vid}\"]}}}}"
-    );
-    match crate::client::api_call_portable_playback(portable_body.into_bytes(), env).await {
+    let portable_body = serde_json::to_vec(&crate::params::portable_model_payload(&[(
+        ct,
+        vid.to_owned(),
+    )]))
+    .map_err(|error| AppError::Media(error.to_string()))?;
+    match crate::client::api_call_portable_playback(portable_body, env).await {
         Ok(response) => match select_single_response(&response, vid, ct, definition, cap) {
             Ok((model, play)) => {
                 let Some(stored) = batch_cache().lock().store_models(
@@ -697,10 +700,40 @@ pub async fn fetch_play_scene(
     let Some(_prefetch) = PendingModelPrefetch::begin(&mut pending, entrance) else {
         return Ok(0);
     };
+    let request_epoch = batch_cache().lock().epoch;
+    let vids: Vec<_> = pending.iter().map(|(_, vid)| vid.clone()).collect();
+    let portable_body = serde_json::to_vec(&crate::params::portable_model_payload(&pending))
+        .map_err(|error| AppError::Media(error.to_string()))?;
+    match crate::client::api_call_portable_playback(portable_body, env).await {
+        Ok(response) => match parse_model_response(&response.bytes) {
+            Ok(value) => {
+                let models = batch_models(value.as_ref(), &vids, cap, response.clock);
+                if !models.is_empty() {
+                    let stored = batch_cache()
+                        .lock()
+                        .store_models(request_epoch, models, Some(requested_at))
+                        .unwrap_or_default();
+                    log::info!(
+                        "[PlayUrl] 便携 V5 批量模型命中 scene={scene:?} entrance={entrance:?} requested={} stored={stored}",
+                        vids.len()
+                    );
+                    return Ok(stored);
+                }
+                log::warn!(
+                    "[PlayUrl] 便携 V5 批量模型未命中 scene={scene:?} entrance={entrance:?} requested={vids:?}，回退旧通道"
+                );
+            }
+            Err(error) => {
+                log::warn!("[PlayUrl] 便携 V5 批量响应不可用 scene={scene:?}: {error}，回退旧通道");
+            }
+        },
+        Err(error) => {
+            log::warn!("[PlayUrl] 便携 V5 批量请求失败 scene={scene:?}: {error}，回退旧通道");
+        }
+    }
     let (path, payload) = crate::params::player_model_request(&pending, scene, policy);
     let payload =
         serde_json::to_vec(&payload).map_err(|error| AppError::Media(error.to_string()))?;
-    let request_epoch = batch_cache().lock().epoch;
     let response = crate::client::api_call_playback_response(
         crate::client::SINFONLINEA_API_ORIGIN,
         path,
@@ -709,7 +742,6 @@ pub async fn fetch_play_scene(
     )
     .await?;
     let value = parse_model_response(&response.bytes)?;
-    let vids: Vec<_> = pending.into_iter().map(|(_, vid)| vid).collect();
     let models = batch_models(value.as_ref(), &vids, cap, response.clock);
     let matched_vids = log::log_enabled!(log::Level::Debug).then(|| {
         vids.iter()
