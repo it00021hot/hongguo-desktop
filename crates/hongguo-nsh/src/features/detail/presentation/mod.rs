@@ -1,5 +1,6 @@
-use super::{DetailState, creators, hero, related};
+use super::{DetailPrefill, DetailState, creators, hero, related};
 use crate::{features::error_state, i18n::tr, navigation::Route, ui};
+use nsh_base::theme;
 use nsh_core::prelude::*;
 
 pub(super) fn render(state: DetailState) -> View {
@@ -8,6 +9,8 @@ pub(super) fn render(state: DetailState) -> View {
         result,
         metadata,
         resolving,
+        upcoming,
+        awaiting_metadata,
         social,
         resume,
         selected_episode,
@@ -18,20 +21,17 @@ pub(super) fn render(state: DetailState) -> View {
         reservation,
     } = state;
     let prefill = stored(prefill);
-    let upcoming = computed(move || {
-        prefill.with(|seed| seed.is_some())
-            && !resolving.get()
-            && result.with(|series| series.is_none())
-            && result.error().is_some()
-    });
     let displayed = computed(move || {
         result.get().or_else(|| {
             upcoming.get().then(|| {
-                prefill.with(|seed| {
-                    seed.as_ref()
-                        .expect("upcoming has a source snapshot")
-                        .series()
-                })
+                prefill
+                    .with(|seed| seed.as_ref().map(|seed| seed.series()))
+                    .unwrap_or_else(|| {
+                        metadata.with(|meta| {
+                            meta.map(|meta| DetailPrefill::from_metadata(meta).series())
+                                .unwrap_or_default()
+                        })
+                    })
             })
         })
     });
@@ -98,8 +98,8 @@ pub(super) fn render(state: DetailState) -> View {
         .child(when(move ||!social.load_error.get().is_empty(),move ||error_state(social.load_error,move ||social.retry())))
         .child(when(move ||resume_error.get().is_some(),move ||error_state(move ||resume_error.get().map_or_else(SharedString::default,|error|error.text()),move ||resume.refetch())))
         .child(when(move ||metadata.with(|meta|meta.is_some_and(|meta|!meta.record_number.is_empty())),move ||text(move ||metadata.with(|meta|meta.map(|meta|meta.record_number.clone()).unwrap_or_default())).mt_4().text_xs().font_weight(FontWeight::NORMAL).text_color(move ||nsh_base::theme().muted_foreground.opacity(0.7))))
-        .child(when(resolving, move || ui::status(move || tr("common.resolving"))))
-        .child(when(move || result.error().is_some()&&!upcoming.get(), move || error_state(move || result.error().map_or_else(SharedString::default, |error| error.text()), move || result.refetch())))
+        .child(when(move || resolving.get() || awaiting_metadata.get(), move || ui::status(move || tr("common.resolving"))))
+        .child(when(move || result.error().is_some()&&!upcoming.get()&&!awaiting_metadata.get(), move || error_state(move || result.error().map_or_else(SharedString::default, |error| error.text()), move || result.refetch())))
         .child(ui::tabs().mt_8()
             .child(ui::tab(move || format!("{} {}", tr("detail.tabEpisodes"), result.with(|series| series.map_or(0, |series| series.episodes.len())))).selected(move || tab.get() == "episodes").on_press(move || tab.set("episodes")))
             .child(ui::tab(move || tr("detail.tabComments")).selected(move || tab.get() == "comments").on_press(move || tab.set("comments")))
@@ -235,6 +235,18 @@ pub(super) fn render(state: DetailState) -> View {
                     move || social.like(),
                 )
             },
+        ))
+        .child(ui::confirmation(
+            reservation.confirm_open,
+            move || tr("detail.seriesReservePrompt"),
+            move || tr("common.confirm"),
+            move || {
+                text(move || tr("detail.seriesReserveHint"))
+                    .text_sm()
+                    .line_height(px(20.0))
+                    .text_color(move || theme().muted_foreground)
+            },
+            move || reservation.confirm(),
         ))
 }
 

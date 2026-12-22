@@ -78,8 +78,17 @@ pub struct SeriesMeta {
     /// 付费信息（官方模型 VideoDetailVideoData.payInfo 原样透传；
     /// Null=免费。官方模型对照新增，防御性读取）
     pub pay_info: serde_json::Value,
-    /// 上线时间戳（online_time；UTC 毫秒，0=未知）
+    /// 上线时间戳（online_time；UTC 毫秒，0=未知，非上线判据）
     pub online_time: i64,
+    /// 是否已上线（二态显式信号，无「未知」态）：`false` = 未上线/无法确认。
+    ///
+    /// 详情解析口径：`video_data.online_time` 明确晚于当前时间为未上线；否则只有
+    /// 正面证据才算已上线——`online_time` 为正且已到达，或 `video_list` 含至少
+    /// 一条有效分集（非空 `vid` 且 `vid_index` 为 1..=u32::MAX）。
+    /// 字段缺失、`online_time=0`、`episode_cnt`/`episode_total_cnt`/`series_status`
+    /// 等无已上线语义把握的字段均不算证据，一律按未上线（`false`）。列表/预约 prefill 应由来源页显式态赋值：
+    /// 日历/预约 `CalendarItem.is_online`、相关作品 `episode_cnt > 0`、榜单 `!RankItem.upcoming`。
+    pub is_online: bool,
     /// 官方统计行原文（episode_right_text：完结「全139集」/ 连载「更新至83集」；
     /// 旧字段名 update_tag 在真实响应里不存在，留作兜底键）
     pub update_tag: String,

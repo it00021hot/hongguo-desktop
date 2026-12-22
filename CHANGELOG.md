@@ -9,6 +9,33 @@
 - 只写用户可感知的变化：新功能、行为改进、修掉的问题。重构、依赖升级、纯文档不进这里
   （对用户有可感影响才提一句）。
 
+## [0.10.4] - 2026-12-17
+
+### 🐛 修复
+
+- 修复从「我的 → 预约 → 待上线」点进未上线短剧时，详情页标题与封面空白、提示「视频处理失败」且不显示预约按钮的问题；现正常显示封面、标题、简介与「即将上线」「预约/取消预约」。
+- 修复未上线或未定档的短剧从其它入口进入详情页时被当作已上线剧集处理、出现分集报错的问题。
+
+English: Fixed the broken detail page when opening an un-aired drama from the Reservations list: cover, title, synopsis and reservation actions now display correctly. Also fixed un-aired or undated dramas opened from other entries being treated as live series and showing episode errors.
+
+## [0.10.3] - 2026-12-16
+
+### 🐛 修复
+
+- 修复 0.10.2 播放一段时间后或重启后再次出现无法取流、一直转圈或服务器未返回内容的问题。播放取流迁移到新版接口与便携 V5 签名，旧签名通道仅作回退。
+
+English: Fixed playback failures returning after a short time or after restarting 0.10.2. Playback now uses the updated mobile endpoint and portable V5 signing, with the previous channel kept only as a fallback.
+
+## [0.10.2] - 2026-12-16
+
+### 🐛 修复
+
+- 修复 0.10.1 无法播放、一直转圈或提示服务器未返回内容的问题。适配更新后的取流与分集接口；正式版旧设备档案升级后会自动重新注册，账号、观看历史、收藏和追剧数据保留。
+- 修复部分剧集详情刷新后已有分集或元数据丢失、集号重复的问题；网络中断时保留真实错误并继续重试。
+- 修复部分 Windows 设备进入无边框全屏时画面亮度异常的问题。
+
+English: Fixed playback failures and empty responses after the upstream API update. Existing installations automatically obtain a fresh device identity while keeping accounts, history, favorites and followed series. Also fixed series metadata loss/duplicate episodes and abnormal SDR brightness in borderless fullscreen on some Windows devices.
+
 ## [0.10.1] - 2026-12-11
 
 ### 🐛 Windows 修复

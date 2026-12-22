@@ -2,19 +2,49 @@
 //! `GET /reading/user/subscribe/list/v1/`（预约 tab_type=13）；
 //! 路径常量与响应解析归 calendar 域。
 
+use serde::Serialize;
 use serde_json::Value;
 
 use super::calendar::{CalendarPage, SUBSCRIBE_LIST_PATH, parse_calendar};
 use super::client::{ApiEnv, api_call_reading};
 use super::danmaku::LQ_API_ORIGIN;
 use super::discover::check_code;
-use hongguo_common::{AppError, AppResult, utils::json::check_code_rejected};
+use hongguo_common::{
+    AppError, AppResult,
+    utils::json::{check_code_rejected, int_field},
+};
 
 /// 预约 / 取消预约端点：`POST`，body 为 **gzip 压缩的 JSON**
 ///（`op_type` 1 预约 / 2 取消），reading 轻签名、**必须带登录 cookie**；响应 `code==0` 即成功。
 pub const SUBSCRIBE_OP_PATH: &str = "/reading/bookapi/search/uncover_subscribe/v";
 const SUBSCRIBE_DELETE_PATH: &str = "/reading/user/subscribe/delete/v";
 const MY_SUBSCRIBED_CLIENT: i32 = 13;
+/// 单季预约的 `item_type`（官方 `SearchUncoverSubscribeRequest.item_type`）。
+pub const ITEM_TYPE_SEASON: i32 = 1;
+/// 整季预约的 `item_type`（官方确认框后对同一端点发第二次请求时固定为 18）。
+pub const ITEM_TYPE_SERIES: i32 = 18;
+/// 单季/整季预约共用的 `shark_param`（埋点上下文，官方原样字节对齐）。
+#[derive(Clone, Copy, Debug, Serialize)]
+struct SubscribeSharkParam {
+    enter_from: &'static str,
+    page_list: &'static str,
+    previous_page: &'static str,
+}
+
+const SUBSCRIBE_SHARK_PARAM: SubscribeSharkParam = SubscribeSharkParam {
+    enter_from: "BulletActivity",
+    page_list: "MainFragmentActivity,BulletActivity",
+    previous_page: "MainFragmentActivity",
+};
+
+#[derive(Serialize)]
+struct UncoverSubscribePayload {
+    item_id: i64,
+    item_type: i32,
+    op_type: i32,
+    shark_param: SubscribeSharkParam,
+    wish_list_all_del: i32,
+}
 
 /// 预约列表拉全（串行翻页，只给「需要全集做成员判定」的消费方用；预约页走 [`fetch_reservations_page`] 懒翻页）。
 /// **session_id 绝不能自造常量**（服务端按它快照会话，操作后重读命中操作前缓存）；角标计数按拉全条数兜底（响应 total 部分形态缺失）。
@@ -214,32 +244,137 @@ fn verification_error(online: bool, reason: &str) -> AppError {
     AppError::ReservationVerification(format!("online={online}: {reason}"))
 }
 
-/// 预约（reserve=true）或取消预约一部短剧。需要登录环境（env 带
-/// sessionid cookie），匿名调用会被服务端静默拒绝。
-pub async fn reserve_series(series_id: &str, reserve: bool, env: &ApiEnv) -> AppResult<()> {
-    let item_id: i64 = series_id
+/// `subscribe_series_album_detail[item_id]` 条目（官方响应模型
+/// `SearchUncoverSubscribeResponse.subscribe_series_album_detail`，键为 item_id 字符串）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeriesAlbumDetail {
+    /// `RelatedAlbumID`：去首尾空白后非空才保留；缺失、空白或非字符串为 `None`。
+    pub related_album_id: Option<String>,
+    /// `SeasonIndex`：缺失/非数为 0；官方仅 `> 0` 当作有效季号。
+    pub season_index: i64,
+}
+
+impl SeriesAlbumDetail {
+    /// 可发往整季预约请求的 `item_id`：`RelatedAlbumID` 须为正整数。
+    pub fn related_item_id(&self) -> Option<i64> {
+        self.related_album_id
+            .as_deref()
+            .and_then(|raw| parse_related_album_id(raw).ok())
+    }
+
+    /// 官方弹窗展示的季号：仅 `SeasonIndex > 0` 且在 `u32` 范围内。
+    pub fn season_number(&self) -> Option<u32> {
+        u32::try_from(self.season_index).ok().filter(|no| *no > 0)
+    }
+}
+
+/// 单次 `uncover_subscribe` 成功响应的解析结果（`code==0` 之后）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubscribeOutcome {
+    /// `subscribe_series_album_detail[item_id]` 条目；未命中为 `None`。
+    pub series_album_detail: Option<SeriesAlbumDetail>,
+}
+
+fn parse_subscribe_outcome(response: &Value, item_id: i64) -> SubscribeOutcome {
+    let key = item_id.to_string();
+    let detail = response
+        .get("subscribe_series_album_detail")
+        .and_then(Value::as_object)
+        .and_then(|details| details.get(&key))
+        .filter(|entry| entry.is_object())
+        .map(|entry| {
+            let related_album_id = entry
+                .get("RelatedAlbumID")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|raw| !raw.is_empty())
+                .map(str::to_owned);
+            SeriesAlbumDetail {
+                related_album_id,
+                season_index: int_field(entry, "SeasonIndex"),
+            }
+        });
+    SubscribeOutcome {
+        series_album_detail: detail,
+    }
+}
+
+/// 校验整季二次请求的 `RelatedAlbumID`：去空白后须全为 ASCII 数字且解析为正整数。
+pub fn parse_related_album_id(raw: &str) -> AppResult<i64> {
+    let trimmed = raw.trim();
+    let invalid = || AppError::InvalidArgs("整季预约标识无效".into());
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    trimmed
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(invalid)
+}
+
+fn parse_series_id(series_id: &str) -> AppResult<i64> {
+    series_id
         .parse()
         .ok()
         .filter(|id| *id > 0)
-        .ok_or_else(|| AppError::InvalidArgs("预约剧集标识无效".into()))?;
-    let payload = serde_json::json!({
-        "item_id": item_id,
-        "item_type": 1,
-        "op_type": if reserve { 1 } else { 2 },
-        // 埋点上下文（官方原样字节对齐）
-        "shark_param": {
-            "enter_from": "BulletActivity",
-            "page_list": "MainFragmentActivity,BulletActivity",
-            "previous_page": "MainFragmentActivity",
-        },
-        "wish_list_all_del": 0,
-    });
-    let raw = serde_json::to_vec(&payload)
-        .map_err(|e| AppError::Internal(format!("构造预约请求失败: {e}")))?;
+        .ok_or_else(|| AppError::InvalidArgs("预约剧集标识无效".into()))
+}
+
+fn subscribe_payload(item_id: i64, item_type: i32, op_type: i32) -> AppResult<Vec<u8>> {
+    let payload = UncoverSubscribePayload {
+        item_id,
+        item_type,
+        op_type,
+        shark_param: SUBSCRIBE_SHARK_PARAM,
+        wish_list_all_del: 0,
+    };
+    serde_json::to_vec(&payload).map_err(|e| AppError::Internal(format!("构造预约请求失败: {e}")))
+}
+
+async fn send_uncover_subscribe(
+    item_id: i64,
+    item_type: i32,
+    op_type: i32,
+    action: &str,
+    env: &ApiEnv,
+) -> AppResult<Value> {
+    let raw = subscribe_payload(item_id, item_type, op_type)?;
     let bytes = api_call_reading(LQ_API_ORIGIN, SUBSCRIBE_OP_PATH, Some(raw), &[], env).await?;
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|e| AppError::Rejected(format!("解析预约响应失败: {e}")))?;
-    check_code_rejected(&value, if reserve { "预约" } else { "取消预约" })
+    check_code_rejected(&value, action)?;
+    Ok(value)
+}
+
+/// 预约（`reserve=true`）或取消预约（`reserve=false`）一部短剧（单季 `item_type=1`），
+/// 并解析响应里的 `subscribe_series_album_detail[item_id]`（整季确认/取消提示用）。
+/// 需要登录环境（env 带 sessionid cookie），匿名调用会被服务端静默拒绝。
+pub async fn subscribe_series(
+    series_id: &str,
+    reserve: bool,
+    env: &ApiEnv,
+) -> AppResult<SubscribeOutcome> {
+    let item_id = parse_series_id(series_id)?;
+    let op_type = if reserve { 1 } else { 2 };
+    let action = if reserve { "预约" } else { "取消预约" };
+    let response = send_uncover_subscribe(item_id, ITEM_TYPE_SEASON, op_type, action, env).await?;
+    Ok(parse_subscribe_outcome(&response, item_id))
+}
+
+/// 预约整季：官方在用户确认「为你预约该系列全部季」后向同一 `uncover_subscribe`
+/// 端点发第二次请求（`item_id = RelatedAlbumID`、`item_type=18`、`op_type=1`、
+/// `wish_list_all_del=0`）。`RelatedAlbumID` 非正整数直接拒绝，不发 `item_id=0` 请求。
+pub async fn subscribe_whole_series(related_album_id: &str, env: &ApiEnv) -> AppResult<()> {
+    let item_id = parse_related_album_id(related_album_id)?;
+    send_uncover_subscribe(item_id, ITEM_TYPE_SERIES, 1, "预约整季", env).await?;
+    Ok(())
+}
+
+/// 预约（`reserve=true`）或取消预约一部短剧，兼容只要成功/失败的调用方；
+/// 需要整季确认信息的调用方用 [`subscribe_series`]。
+pub async fn reserve_series(series_id: &str, reserve: bool, env: &ApiEnv) -> AppResult<()> {
+    subscribe_series(series_id, reserve, env).await.map(|_| ())
 }
 
 #[derive(serde::Serialize)]
@@ -310,6 +445,184 @@ mod tests {
                     "is_online": is_online,
                     "tab_type": 13,
                 })
+            );
+        }
+    }
+
+    const ITEM_ID: i64 = 7708022468123839512;
+    const RELATED_ID: &str = "7708022468123839513";
+
+    fn response_with_detail(detail: Value) -> Value {
+        let mut details = serde_json::Map::new();
+        details.insert(ITEM_ID.to_string(), detail);
+        serde_json::json!({
+            "code": 0,
+            "subscribe_series_album_detail": Value::Object(details),
+        })
+    }
+
+    #[test]
+    fn single_season_payload_keeps_the_existing_wire_bytes() {
+        let reserve = subscribe_payload(ITEM_ID, ITEM_TYPE_SEASON, 1).unwrap();
+        assert_eq!(
+            String::from_utf8(reserve).unwrap(),
+            concat!(
+                r#"{"item_id":7708022468123839512,"item_type":1,"op_type":1,"#,
+                r#""shark_param":{"enter_from":"BulletActivity","#,
+                r#""page_list":"MainFragmentActivity,BulletActivity","#,
+                r#""previous_page":"MainFragmentActivity"},"wish_list_all_del":0}"#
+            )
+        );
+        let cancel: Value =
+            serde_json::from_slice(&subscribe_payload(ITEM_ID, ITEM_TYPE_SEASON, 2).unwrap())
+                .unwrap();
+        assert_eq!(cancel["op_type"], 2);
+        assert_eq!(cancel["item_type"], 1);
+    }
+
+    #[test]
+    fn whole_series_payload_uses_item_type_18_and_the_same_shark_param() {
+        let payload = subscribe_payload(7708022468123839513, ITEM_TYPE_SERIES, 1).unwrap();
+        assert_eq!(
+            String::from_utf8(payload).unwrap(),
+            concat!(
+                r#"{"item_id":7708022468123839513,"item_type":18,"op_type":1,"#,
+                r#""shark_param":{"enter_from":"BulletActivity","#,
+                r#""page_list":"MainFragmentActivity,BulletActivity","#,
+                r#""previous_page":"MainFragmentActivity"},"wish_list_all_del":0}"#
+            )
+        );
+    }
+
+    #[test]
+    fn subscribe_outcome_reads_detail_by_item_id_string() {
+        let response = response_with_detail(serde_json::json!({
+            "RelatedAlbumID": RELATED_ID,
+            "SeasonIndex": 2,
+        }));
+        let outcome = parse_subscribe_outcome(&response, ITEM_ID);
+        let detail = outcome.series_album_detail.expect("detail");
+        assert_eq!(detail.related_album_id.as_deref(), Some(RELATED_ID));
+        assert_eq!(detail.related_item_id(), Some(7708022468123839513));
+        assert_eq!(detail.season_index, 2);
+        assert_eq!(detail.season_number(), Some(2));
+        assert!(
+            parse_subscribe_outcome(&response, 1)
+                .series_album_detail
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn subscribe_outcome_handles_missing_or_malformed_details() {
+        for response in [
+            serde_json::json!({"code": 0}),
+            serde_json::json!({"code": 0, "subscribe_series_album_detail": null}),
+            serde_json::json!({"code": 0, "subscribe_series_album_detail": []}),
+            serde_json::json!({
+                "code": 0,
+                "subscribe_series_album_detail": {"1": {"RelatedAlbumID": RELATED_ID}},
+            }),
+            response_with_detail(Value::Null),
+        ] {
+            assert!(
+                parse_subscribe_outcome(&response, ITEM_ID)
+                    .series_album_detail
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn subscribe_outcome_marks_unusable_related_album_ids_and_season_bounds() {
+        for raw in [
+            Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("   "),
+            serde_json::json!(123),
+        ] {
+            let detail = parse_subscribe_outcome(
+                &response_with_detail(serde_json::json!({
+                    "RelatedAlbumID": raw,
+                    "SeasonIndex": 0,
+                })),
+                ITEM_ID,
+            )
+            .series_album_detail
+            .expect("detail");
+            assert_eq!(detail.related_album_id, None);
+            assert_eq!(detail.related_item_id(), None);
+            assert_eq!(detail.season_number(), None);
+        }
+        for raw in ["abc", "0", "-1", "12x", "1.5", "9223372036854775808"] {
+            let detail = parse_subscribe_outcome(
+                &response_with_detail(serde_json::json!({
+                    "RelatedAlbumID": raw,
+                    "SeasonIndex": 3,
+                })),
+                ITEM_ID,
+            )
+            .series_album_detail
+            .expect("detail");
+            assert_eq!(detail.related_album_id.as_deref(), Some(raw));
+            assert_eq!(detail.related_item_id(), None);
+            assert_eq!(detail.season_number(), Some(3));
+        }
+        let detail = parse_subscribe_outcome(
+            &response_with_detail(serde_json::json!({
+                "RelatedAlbumID": format!(" {RELATED_ID} "),
+                "SeasonIndex": "4",
+            })),
+            ITEM_ID,
+        )
+        .series_album_detail
+        .expect("detail");
+        assert_eq!(detail.related_album_id.as_deref(), Some(RELATED_ID));
+        assert_eq!(detail.related_item_id(), Some(7708022468123839513));
+        assert_eq!(detail.season_number(), Some(4));
+        for season in [
+            serde_json::json!(-2),
+            serde_json::json!(0),
+            serde_json::json!("bad"),
+        ] {
+            let detail = parse_subscribe_outcome(
+                &response_with_detail(serde_json::json!({
+                    "RelatedAlbumID": RELATED_ID,
+                    "SeasonIndex": season,
+                })),
+                ITEM_ID,
+            )
+            .series_album_detail
+            .expect("detail");
+            assert_eq!(detail.season_number(), None);
+        }
+    }
+
+    #[test]
+    fn related_album_id_validation_rejects_blank_and_non_positive_values() {
+        assert_eq!(
+            parse_related_album_id(RELATED_ID).unwrap(),
+            7708022468123839513
+        );
+        assert_eq!(
+            parse_related_album_id(&format!(" {RELATED_ID} ")).unwrap(),
+            7708022468123839513
+        );
+        for raw in [
+            "",
+            "   ",
+            "0",
+            "000",
+            "-1",
+            "abc",
+            "12x",
+            "1.5",
+            "+1",
+            "9223372036854775808",
+        ] {
+            assert!(
+                matches!(parse_related_album_id(raw), Err(AppError::InvalidArgs(_))),
+                "{raw}"
             );
         }
     }

@@ -1000,6 +1000,10 @@
     "reviewsEmpty": "暂无剧评",
     "deleteReplyTitle": "删除这条回复？",
     "deleteReviewTitle": "删除这条剧评？",
-    "deleteDesc": "删除后不可恢复。"
+    "deleteDesc": "删除后不可恢复。",
+    "seriesReservePrompt": "本季预约成功，为你预约该系列全部季？",
+    "seriesReserveHint": "确认后将预约该系列全部季；取消则仅保留当季预约。",
+    "seriesReserveDone": "已预约该系列全部季",
+    "seriesReserveCancelled": "系列预约已取消"
   }
 }
