@@ -475,7 +475,7 @@
     "installNow": "Update now",
     "retry": "Retry",
     "later": "Later",
-    "downloadingNote": "Downloading the update; progress is shown live. Click \"Later\" to close this window and keep using the app.",
+    "downloadingNote": "Downloading and verifying the update in the background. Click \"Later\" to close this window and keep using the app; the download continues.",
     "downloadedNote": "Update downloaded. Click \"Update now\" to install and restart — your settings and login state are kept.",
     "downloadFailed": "Download failed: {error}",
     "installFailed": "Install failed: {error}",

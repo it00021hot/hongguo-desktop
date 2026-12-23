@@ -164,6 +164,7 @@ pub fn App() -> impl IntoElement {
                         move |appearance| appearance::save(handle, appearance, theme_pending),
                     )
                     .child(account_dialogs)
+                    .child(update::available_dialog())
                     .child(window_modes)
                     .children(
                         window_modes::WindowModes::current()
