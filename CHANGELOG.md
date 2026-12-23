@@ -9,6 +9,18 @@
 - 只写用户可感知的变化：新功能、行为改进、修掉的问题。重构、依赖升级、纯文档不进这里
   （对用户有可感影响才提一句）。
 
+## [0.10.5] - 2026-12-23
+
+### ✨ 新增
+
+- 发现新版本时，启动后会自动弹窗展示版本号和更新说明，可直接下载并安装更新；点「稍后」后同一版本不再重复提示。
+
+### 🐛 修复
+
+- 修复自动切换下一集时预取未走新版取流通道，导致片尾出现黑屏和「缓冲中…」的问题；现在会提前准备下一集并平滑衔接。
+
+English: Added an update prompt on startup when a new version is available. It shows the release notes and lets you download and install the update directly; choosing "Later" hides the prompt for that version until a newer one is released. Also fixed black screens and buffering notices at the end of an episode by preparing the next episode through the updated prefetch channel.
+
 ## [0.10.4] - 2026-12-17
 
 ### 🐛 修复
