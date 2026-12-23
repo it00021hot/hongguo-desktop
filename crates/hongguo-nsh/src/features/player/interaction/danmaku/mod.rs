@@ -64,22 +64,26 @@ pub(in crate::features::player) fn observe(
     );
     effect(move || {
         let Some(target) = target.get() else {
-            query.set(None);
-            handle.timeline.set(Timeline::default());
+            untracked(move || {
+                query.set(None);
+                handle.timeline.set(Timeline::default());
+            });
             return;
         };
         if handle.timeline.get().vid != target.vid
             || handle.timeline.get().series != target.series_id
         {
-            handle
-                .timeline
-                .set(Timeline::new(target.series_id, target.vid));
-            handle.error.set(SharedString::default());
-            query.set(None);
+            untracked(move || {
+                handle
+                    .timeline
+                    .set(Timeline::new(target.series_id, target.vid));
+                handle.error.set(SharedString::default());
+                query.set(None);
+            });
             return;
         }
         if !handle.enabled.get() || !visible.get() {
-            query.set(None);
+            untracked(move || query.set(None));
             return;
         }
         let (at, duration) = position.get();
@@ -87,19 +91,21 @@ pub(in crate::features::player) fn observe(
             && let Some(next) = handle.timeline.get().request(millis(at), millis(duration))
             && query.get_untracked().as_ref() != Some(&next)
         {
-            query.set(Some(next));
+            untracked(move || query.set(Some(next)));
         }
     });
     effect(move || {
         if !loaded.loading()
             && let Some((request, page)) = loaded.get()
         {
-            handle
-                .timeline
-                .update(|timeline| timeline.accept(request, page));
+            untracked(move || {
+                handle
+                    .timeline
+                    .update(|timeline| timeline.accept(request, page));
+            });
         }
         if let Some(error) = loaded.error() {
-            handle.error.set(error.text());
+            untracked(move || handle.error.set(error.text()));
         }
     });
     handle

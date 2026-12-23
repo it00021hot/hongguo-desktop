@@ -40,14 +40,16 @@ fn content(session: SessionHandle, nav: Navigation) -> View {
         } else {
             channel.get_untracked()
         };
-        batch(|| {
-            manual.set(false);
-            channel.set(next_channel.clone());
-            channels.set(HashMap::new());
-            query.set(Some(Query {
-                channel: next_channel,
-                ..Default::default()
-            }));
+        untracked(move || {
+            batch(|| {
+                manual.set(false);
+                channel.set(next_channel.clone());
+                channels.set(HashMap::new());
+                query.set(Some(Query {
+                    channel: next_channel,
+                    ..Default::default()
+                }));
+            });
         });
     });
     let active = computed(move || {
@@ -153,9 +155,12 @@ fn content(session: SessionHandle, nav: Navigation) -> View {
             page.items.len(),
             page.has_more,
         );
-        batch(|| {
-            query.set(None);
-            channels.update(|channels| channels.entry(request.channel).or_default().merge(page));
+        untracked(move || {
+            batch(|| {
+                query.set(None);
+                channels
+                    .update(|channels| channels.entry(request.channel).or_default().merge(page));
+            });
         });
     });
     effect(move || {
@@ -166,10 +171,12 @@ fn content(session: SessionHandle, nav: Navigation) -> View {
         if !cached(&id) {
             // One new attempt when returning to a channel that had no content;
             // a successful empty response is not a warm cache hit.
-            query.set(Some(Query {
-                channel: id,
-                ..Default::default()
-            }));
+            untracked(move || {
+                query.set(Some(Query {
+                    channel: id,
+                    ..Default::default()
+                }));
+            });
         }
     });
     let selected = computed(move || {
@@ -221,7 +228,7 @@ fn content(session: SessionHandle, nav: Navigation) -> View {
         if let Some((id, _)) = explicit.get()
             && selected.with(|item| item.as_ref().is_none_or(|item| item.series_id != id))
         {
-            explicit.set(None);
+            untracked(move || explicit.set(None));
         }
     });
     let target_key = computed(move || {
@@ -293,7 +300,7 @@ fn content(session: SessionHandle, nav: Navigation) -> View {
     effect(move || {
         let next = (channel.get(), selected.get().map(|item| item.series_id));
         if context.replace(Some(next.clone())).as_ref() != Some(&next) {
-            feed_navigation.invalidate();
+            untracked(move || feed_navigation.invalidate());
         }
     });
     let feed_error = move || {
@@ -357,8 +364,10 @@ fn content(session: SessionHandle, nav: Navigation) -> View {
                     })
                 })
                 .flatten();
-            feed_navigation.set_switch_label(label);
-            feed_navigation.playable().set(next);
+            untracked(move || {
+                feed_navigation.set_switch_label(label);
+                feed_navigation.playable().set(next);
+            });
         }
     });
     let overlay = computed(move || {
@@ -409,7 +418,7 @@ fn content(session: SessionHandle, nav: Navigation) -> View {
                 })
         });
         if let Some(next) = next {
-            query.set(Some(next));
+            untracked(move || query.set(Some(next)));
         }
     });
     view()

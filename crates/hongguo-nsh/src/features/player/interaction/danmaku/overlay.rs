@@ -18,12 +18,12 @@ pub(super) fn build(handle: Handle) -> View {
             .with(|timeline| (timeline.series.clone(), timeline.vid.clone()));
         if source.replace(current.clone()) != current {
             cursor.replace(Cursor::default());
-            flights.set(Vec::new());
+            untracked(move || flights.set(Vec::new()));
         }
         if handle.motion.seek_pending.get().is_some() {
             cursor.replace(Cursor::default());
             if !flights.with_untracked(Vec::is_empty) {
-                flights.set(Vec::new());
+                untracked(move || flights.set(Vec::new()));
             }
             return;
         }
@@ -44,11 +44,13 @@ pub(super) fn build(handle: Handle) -> View {
             })
         });
         if update.clear || !update.launched.is_empty() {
-            flights.update(|flights| {
-                if update.clear {
-                    flights.clear();
-                }
-                flights.extend(update.launched);
+            untracked(move || {
+                flights.update(|flights| {
+                    if update.clear {
+                        flights.clear();
+                    }
+                    flights.extend(update.launched);
+                });
             });
         }
     });

@@ -20,8 +20,10 @@ pub(crate) fn remember_scroll<S: Clone + PartialEq + 'static, T: Scrollable>(
         let current = scope.get();
         if position.with_untracked(|(saved, _)| *saved != current) {
             let zero = Point::new(px(0.0), px(0.0));
-            position.set((current, zero));
-            reference.scroll_to(zero, false);
+            untracked(move || {
+                position.set((current, zero));
+                reference.scroll_to(zero, false);
+            });
         }
     });
     element

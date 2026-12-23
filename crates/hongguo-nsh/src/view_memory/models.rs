@@ -51,7 +51,7 @@ pub(crate) fn track_identity<T: Clone + PartialEq + 'static>(
     effect(move || {
         let identity = identity();
         if seen.replace(Some(identity)) != Some(identity) {
-            query.update(|query| reset(query, identity));
+            untracked(move || query.update(|query| reset(query, identity)));
         }
     });
 }

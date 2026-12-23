@@ -125,7 +125,7 @@ fn content(
     effect(move || {
         let next = selection.get();
         if previous_clip.replace(next.clone()) != next {
-            open_linked.cancel();
+            untracked(move || open_linked.cancel());
         }
     });
     let direction = feed.map_or_else(|| signal(1), navigation::FeedNavigation::direction);
@@ -175,8 +175,10 @@ fn content(
     });
     effect(move || {
         if source.loading() {
-            failure.set(SharedString::default());
-            buffering.set(false);
+            untracked(move || {
+                failure.set(SharedString::default());
+                buffering.set(false);
+            });
         }
     });
     let retry = move || active_source.retry(position);
@@ -286,7 +288,8 @@ fn content(
             let Some((id, episode)) = feed.playable().get() else {
                 return;
             };
-            apply_series(id, episode, feed.take_switch_label());
+            let label = untracked(move || feed.take_switch_label());
+            untracked(move || apply_series(id, episode, label));
         });
     }
     let relay = relay::observe(
@@ -378,7 +381,7 @@ fn content(
             && pending_seek.get().is_none()
             && position.get().0 > 0.0
         {
-            chrome.mark_played();
+            untracked(move || chrome.mark_played());
         }
     });
     effect(move || {
@@ -392,7 +395,7 @@ fn content(
                 })
             })
         {
-            manual_label.set(None);
+            untracked(move || manual_label.set(None));
         }
     });
     if files.is_none() {
