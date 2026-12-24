@@ -21,6 +21,12 @@ pub fn upsert_and_persist(state: &AppState, mut series: Series) -> AppResult<()>
     state.store.upsert_series(&series)
 }
 
+/// 播放前从官方重新解析的完整档案：上游可能下线或重排分集，播放映射以这次
+/// 响应为准，不保留旧集数或旧序号，否则会继续请求已经失效的 VID。
+pub(crate) fn replace_and_persist(state: &AppState, series: Series) -> AppResult<()> {
+    state.store.upsert_series(&series)
+}
+
 /// A later lightweight or partial response must not erase an episode that was
 /// already present in the archive. Incoming values remain authoritative for
 /// matching episode numbers and for a changed `vid`.

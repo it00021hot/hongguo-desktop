@@ -3,7 +3,7 @@
 use super::{online, position};
 use crate::app_state::AppState;
 use hongguo_api::params::{ModelPrefetchEntrance, PlayerModelScene};
-use hongguo_common::model::{PlayRequest, PlayResponse, Series};
+use hongguo_common::model::{Episode, PlayRequest, PlayResponse, Series};
 use hongguo_common::{AppError, AppResult};
 use hongguo_store::Store;
 
@@ -49,24 +49,9 @@ pub async fn resolve_play(
 
     crate::cold_start::wait(state).await?;
 
-    let series = resolve_episode_archive(state, request).await?;
-    let episode = series
-        .episodes
-        .iter()
-        .find(|ep| ep.vid_index == request.vid_index && !ep.vid.trim().is_empty())
-        .ok_or_else(|| AppError::NotFound(format!("找不到第 {} 集的 vid", request.vid_index)))?;
-    if episode
-        .playback
-        .is_some_and(|metadata| metadata.disable_play)
-    {
-        return Err(AppError::Rejected("详情标记该分集不可播放".into()));
-    }
-    let vid = &episode.vid;
-    for ep in &series.episodes {
-        if let Some(metadata) = ep.playback {
-            hongguo_api::play_url::register_episode_playback(&ep.vid, metadata);
-        }
-    }
+    let (series, cached_archive) = resolve_episode_archive(state, request).await?;
+    let mut episode = playback_episode(&series, request.vid_index)?.clone();
+    register_episode_playback(&series);
 
     super::start_play_strategy_poller(state);
 
@@ -90,32 +75,69 @@ pub async fn resolve_play(
             (Some(budget.bytes), origin)
         }
     };
-    let staged_content_type = match intent {
-        PlaybackIntent::StageNext(PlaybackOrigin::Player) => Some(
-            episode
-                .playback
-                .and_then(|metadata| metadata.content_type)
-                .unwrap_or(1),
-        ),
-        PlaybackIntent::Active(_)
-        | PlaybackIntent::Reload(_)
-        | PlaybackIntent::StageNext(PlaybackOrigin::Feed) => None,
+    let device_generation = state.device_generation();
+    let mut archive_is_stale = cached_archive;
+    let mut rotated_identity = false;
+    let prepared = loop {
+        let error = match online::prepare(
+            state,
+            &episode.vid,
+            &progress_key,
+            request.definition,
+            prefetch_bytes,
+            online::ModelRequest {
+                staged_content_type: staged_content_type(intent, &episode),
+                scene: origin.model_scene(),
+                episode_metadata: episode.playback,
+                from_video_id: request.from_video_id.as_deref(),
+                force_reload: matches!(intent, PlaybackIntent::Reload(_)),
+            },
+        )
+        .await
+        {
+            Ok(prepared) => break prepared,
+            Err(error) => error,
+        };
+        if archive_is_stale && archive_may_be_stale(&error) {
+            archive_is_stale = false;
+            log::warn!(
+                "[Play] 第 {} 集取流失败（{}），刷新分集档案后重试",
+                request.vid_index,
+                error
+            );
+            match refresh_playback_archive(state, &request.series_id).await {
+                Ok(refreshed) => {
+                    let updated = playback_episode(&refreshed, request.vid_index)?;
+                    if updated.vid != episode.vid {
+                        log::info!(
+                            "[Play] 第 {} 集 VID 已更新 {} -> {}，使用最新档案重试",
+                            request.vid_index,
+                            episode.vid,
+                            updated.vid
+                        );
+                        episode = updated.clone();
+                        register_episode_playback(&refreshed);
+                        continue;
+                    }
+                }
+                Err(refresh_error) => {
+                    log::warn!("[Play] 刷新分集档案失败: {refresh_error}");
+                }
+            }
+        }
+        if !rotated_identity && playback_identity_may_be_rejected(&error) {
+            rotated_identity = true;
+            if crate::device::recover_playback_identity(state, device_generation).await {
+                log::info!(
+                    "[Play] 第 {} 集已换用新设备身份重试（vid={}）",
+                    request.vid_index,
+                    episode.vid
+                );
+                continue;
+            }
+        }
+        return Err(error);
     };
-    let prepared = online::prepare(
-        state,
-        vid,
-        &progress_key,
-        request.definition,
-        prefetch_bytes,
-        online::ModelRequest {
-            staged_content_type,
-            scene: origin.model_scene(),
-            episode_metadata: episode.playback,
-            from_video_id: request.from_video_id.as_deref(),
-            force_reload: matches!(intent, PlaybackIntent::Reload(_)),
-        },
-    )
-    .await?;
     if matches!(
         intent,
         PlaybackIntent::Active(PlaybackOrigin::Player)
@@ -136,20 +158,80 @@ pub async fn resolve_play(
     })
 }
 
-async fn resolve_episode_archive(state: &AppState, request: &PlayRequest) -> AppResult<Series> {
+fn playback_episode(series: &Series, vid_index: u32) -> AppResult<&Episode> {
+    let episode = series
+        .episodes
+        .iter()
+        .find(|ep| ep.vid_index == vid_index && !ep.vid.trim().is_empty())
+        .ok_or_else(|| AppError::NotFound(format!("找不到第 {vid_index} 集的 vid")))?;
+    if episode
+        .playback
+        .is_some_and(|metadata| metadata.disable_play)
+    {
+        return Err(AppError::Rejected("详情标记该分集不可播放".into()));
+    }
+    Ok(episode)
+}
+
+fn register_episode_playback(series: &Series) {
+    for ep in &series.episodes {
+        if let Some(metadata) = ep.playback {
+            hongguo_api::play_url::register_episode_playback(&ep.vid, metadata);
+        }
+    }
+}
+
+fn staged_content_type(intent: PlaybackIntent, episode: &Episode) -> Option<i64> {
+    match intent {
+        PlaybackIntent::StageNext(PlaybackOrigin::Player) => Some(
+            episode
+                .playback
+                .and_then(|metadata| metadata.content_type)
+                .unwrap_or(1),
+        ),
+        PlaybackIntent::Active(_)
+        | PlaybackIntent::Reload(_)
+        | PlaybackIntent::StageNext(PlaybackOrigin::Feed) => None,
+    }
+}
+
+/// 只有取流本身失败才可能是本地分集映射过期；鉴权、网络和签名错误直接返回。
+fn archive_may_be_stale(error: &AppError) -> bool {
+    matches!(
+        error,
+        AppError::EmptyResponse(_)
+            | AppError::StreamMiss(_)
+            | AppError::Media(_)
+            | AppError::ContentTypeUnknown(_)
+    )
+}
+
+/// 所有取流通道均未给出可播流时，当前匿名设备可能已被官方静默拒绝。
+fn playback_identity_may_be_rejected(error: &AppError) -> bool {
+    matches!(
+        error,
+        AppError::EmptyResponse(_) | AppError::StreamMiss(_) | AppError::Media(_)
+    )
+}
+
+async fn resolve_episode_archive(
+    state: &AppState,
+    request: &PlayRequest,
+) -> AppResult<(Series, bool)> {
     if let Some(series) = state.store.series_by_id(&request.series_id)?
         && series.episodes.iter().any(|ep| {
             ep.vid_index == request.vid_index && !ep.vid.trim().is_empty() && ep.playback.is_some()
         })
     {
-        return Ok(series);
+        return Ok((series, true));
     }
-    refresh_playback_archive(state, &request.series_id).await
+    let series = refresh_playback_archive(state, &request.series_id).await?;
+    Ok((series, false))
 }
 
 async fn refresh_playback_archive(state: &AppState, series_id: &str) -> AppResult<Series> {
     let series = crate::series_service::resolve(series_id, state).await?;
-    crate::series_service::registry::upsert_and_persist(state, series)?;
+    crate::series_service::registry::replace_and_persist(state, series)?;
     state
         .store
         .series_by_id(series_id)?

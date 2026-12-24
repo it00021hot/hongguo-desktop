@@ -37,6 +37,75 @@ pub(super) async fn ensure(state: &AppState) {
     }
 }
 
+const PLAYBACK_RECOVERY_COOLDOWN_MS: i64 = 10 * 60 * 1000;
+static PLAYBACK_RECOVERY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 服务端对播放接口的拒绝可能只针对当前匿名设备身份：读取接口仍正常，单集、
+/// 批量与便携通道却全部返回空体。串行化处理，同一设备代次只由第一个失败请求
+/// 换档，其他等待者复用它；冷却期内不重复注册，避免把上游波动放大成批量换档。
+pub(super) async fn recover_playback(state: &AppState, observed_generation: u64) -> bool {
+    let _guard = PLAYBACK_RECOVERY.lock().await;
+    if state.device_generation() != observed_generation {
+        return true;
+    }
+    if reuse_json_path().is_some() {
+        return false;
+    }
+    let mut meta = read_meta(&state.store);
+    let now = now_ms();
+    if registration_blocked(&meta, now) {
+        log::warn!("[Device] 播放身份恢复跳过：设备注册限制仍有效");
+        return false;
+    }
+    if meta
+        .last_playback_recovery_ms
+        .is_some_and(|last| now.saturating_sub(last) < PLAYBACK_RECOVERY_COOLDOWN_MS)
+    {
+        log::warn!("[Device] 播放身份恢复跳过：冷却期内不重复换档");
+        return false;
+    }
+    meta.last_playback_recovery_ms = Some(now);
+    if let Err(error) = write_meta_strict(&state.store, &meta) {
+        log::warn!("[Device] 记录播放身份恢复时间失败: {error}");
+        return false;
+    }
+    let request = Request {
+        reason: "取流被拒后自动换档".into(),
+        origin: hongguo_api::register::REGISTER_ORIGIN.into(),
+        pause: Duration::ZERO,
+    };
+    let material = RegisterMaterial::mint();
+    match attempt_registration(state, &request, &material).await {
+        Outcome::Activated(result) if result.ok => {
+            state.registration.publish(RegistrationStatus {
+                phase: RegistrationPhase::Ready,
+                ..Default::default()
+            });
+            log::info!(
+                "[Device] 播放身份已换档 device_id_tail={} install_id_tail={}",
+                id_tail(&result.device_id),
+                id_tail(&result.iid)
+            );
+            true
+        }
+        Outcome::Activated(result) => {
+            log::warn!(
+                "[Device] 播放身份换档激活失败: {}",
+                result.error.unwrap_or_else(|| "未知错误".into())
+            );
+            false
+        }
+        Outcome::Retry(error) | Outcome::Failed(error) => {
+            log::warn!("[Device] 播放身份换档失败: {error}");
+            false
+        }
+        Outcome::Blocked(error) => {
+            log::warn!("[Device] 播放身份换档被限流或拒绝: {error}");
+            false
+        }
+    }
+}
+
 fn startup_request() -> Request {
     Request {
         reason: "启动自动注册".into(),

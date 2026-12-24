@@ -50,6 +50,10 @@ pub struct BootstrapMeta {
     /// 注册时的客户端与 SDK 版本，供诊断读取。
     #[serde(default)]
     pub register_regime: String,
+    /// 最近一次因取流连续空响应而轮换匿名设备的时间（毫秒）；避免上游短暂
+    /// 波动时在冷却期内反复注册新身份。
+    #[serde(default)]
+    pub last_playback_recovery_ms: Option<i64>,
 }
 
 static BLOCK_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -590,6 +594,13 @@ fn swap_profile(
 /// 补齐缺失的设备身份，已有注册档案直接复用。
 pub async fn ensure_registered(state: &AppState) {
     registration::ensure(state).await;
+}
+
+/// 设备仍能读取目录与详情，但播放接口持续以空响应拒绝时，换一份已注册的
+/// 匿名档案并重试取流。已有账号与业务数据不受影响；失败或处于冷却期时保留
+/// 当前身份，不把恢复失败暴露成换档成功。
+pub async fn recover_playback_identity(state: &AppState, observed_generation: u64) -> bool {
+    registration::recover_playback(state, observed_generation).await
 }
 
 /// 预取与在线播放共用内置解码约束。
