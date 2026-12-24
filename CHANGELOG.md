@@ -9,6 +9,15 @@
 - 只写用户可感知的变化：新功能、行为改进、修掉的问题。重构、依赖升级、纯文档不进这里
   （对用户有可感影响才提一句）。
 
+## [0.10.6] - 2026-12-24
+
+### 🐛 修复
+
+- 修复部分用户打开软件或起播时提示「服务器没有返回内容，请稍后再试一次」的问题。当前播放身份被官方静默拒绝时，客户端会自动重新注册匿名设备身份并重试当前播放，保留账号登录、历史、收藏、下载和设置。
+- 修复上游下线或重排分集后，部分剧集一直无法播放的问题。取流失败时会自动刷新最新分集列表并清理过期映射，再使用当前有效的集数重试。
+
+English: Fixed "the server returned no content" errors on startup or playback for some users. When the official playback service silently rejects the current anonymous device identity, the app now registers a new anonymous identity and retries the current playback while keeping the signed-in account, history, favorites, downloads and settings. Also fixed episodes that stayed unplayable after the provider removed or renumbered episodes: the app now refreshes the episode list, replaces the stale mapping and retries with the current episode IDs.
+
 ## [0.10.5] - 2026-12-23
 
 ### ✨ 新增
