@@ -1,6 +1,6 @@
 //! 取流地址：平台把每集的可用流放在 `video_model`（**JSON 字符串**）里二次解析，
-//! 挑哪一条由 [`super::stream_pick`] 决定；单集与批量均优先走便携 V5 签名，
-//! 未命中时回退 MetaSec v5 签名。
+//! 挑哪一条由 [`super::stream_pick`] 决定；单集与批量统一走官方 APK 的
+//! MetaSec v5 签名播放链路。
 //! ⚠️ 服务端不发货时返回 **HTTP 200 + 0 字节**——排查「接口没数据」先看字节数，不是状态码。
 
 use std::collections::HashMap;

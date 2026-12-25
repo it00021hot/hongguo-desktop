@@ -323,7 +323,7 @@ pub struct PlayerModelPayload {
     pub video_id: Option<String>,
 }
 
-/// 便携 V5 播放接口的 `biz_param`（字段取自官方移动端原始 JSON 请求）。
+/// 构造官方播放接口的批量取流请求。
 pub(crate) fn player_model_request(
     episodes: &[(i64, String)],
     scene: PlayerModelScene,
