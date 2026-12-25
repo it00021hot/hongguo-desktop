@@ -9,6 +9,15 @@
 - 只写用户可感知的变化：新功能、行为改进、修掉的问题。重构、依赖升级、纯文档不进这里
   （对用户有可感影响才提一句）。
 
+## [0.10.8] - 2026-12-25
+
+### 🐛 修复
+
+- 在线取流改为官方 APK 使用的签名路径，不再先发送实测长期返回空响应的便携 V5 请求；单集、批量与预取均直接复用官方签名通道，减少无效等待和回退。
+- 修复自动切集片尾停住：漏掉续填信号的当前流会自动恢复填充，预取失败也不再误换正在播放的匿名设备身份。
+
+English: Online playback now uses the signed request path used by the official APK instead of first trying the portable V5 endpoint that returned empty responses in repeated real-device tests. Episode transitions recover lost fill signals automatically, and background prefetch failures no longer rotate the identity used by the playing episode.
+
 ## [0.10.7] - 2026-12-25
 
 ### 🐛 修复
