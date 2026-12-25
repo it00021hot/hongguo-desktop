@@ -324,63 +324,6 @@ pub struct PlayerModelPayload {
 }
 
 /// 便携 V5 播放接口的 `biz_param`（字段取自官方移动端原始 JSON 请求）。
-#[derive(Debug, Clone, Serialize)]
-pub struct PortableModelBizParam {
-    #[serde(rename = "detail_page_version")]
-    pub detail_page_version: i64,
-    #[serde(rename = "device_level")]
-    pub device_level: i64,
-    #[serde(rename = "disable_digg_stat")]
-    pub disable_digg_stat: bool,
-    #[serde(rename = "need_all_video_definition")]
-    pub need_all_video_definition: bool,
-    #[serde(rename = "need_mp4_align")]
-    pub need_mp4_align: bool,
-    #[serde(rename = "use_os_player")]
-    pub use_os_player: bool,
-    #[serde(rename = "use_server_dns")]
-    pub use_server_dns: bool,
-    #[serde(rename = "video_platform")]
-    pub video_platform: i64,
-}
-
-/// 便携 V5 多模型请求体（单集与批量共用同一无场景路径）。
-#[derive(Debug, Clone, Serialize)]
-pub struct PortableModelPayload {
-    #[serde(rename = "biz_param")]
-    pub biz_param: PortableModelBizParam,
-    #[serde(rename = "mixed_video_id_map")]
-    pub mixed_video_id_map: BTreeMap<String, Vec<String>>,
-}
-
-/// 构造便携 V5 多模型请求体：按内容类型分组 `mixed_video_id_map`。
-#[expect(
-    dead_code,
-    reason = "portable V5 request shape retained for protocol probes and regression tests"
-)]
-pub(crate) fn portable_model_payload(episodes: &[(i64, String)]) -> PortableModelPayload {
-    let mut mixed_video_id_map = BTreeMap::<_, Vec<_>>::new();
-    for (content_type, vid) in episodes {
-        mixed_video_id_map
-            .entry(content_type.to_string())
-            .or_default()
-            .push(vid.clone());
-    }
-    PortableModelPayload {
-        biz_param: PortableModelBizParam {
-            detail_page_version: 0,
-            device_level: 3,
-            disable_digg_stat: false,
-            need_all_video_definition: true,
-            need_mp4_align: false,
-            use_os_player: false,
-            use_server_dns: false,
-            video_platform: 1024,
-        },
-        mixed_video_id_map,
-    }
-}
-
 pub(crate) fn player_model_request(
     episodes: &[(i64, String)],
     scene: PlayerModelScene,
@@ -663,8 +606,8 @@ mod tests {
     use super::{
         DetailRequestPolicy, DetailScene, ModelRequestPolicy, PlayerModelScene, SeriesMetaContext,
         SeriesMetaViewport, SingleModelRequest, SingleModelSource, detail_request,
-        detail_request_with_context, player_model_request, portable_model_payload,
-        single_model_payload, video_detail_payload_with_context,
+        detail_request_with_context, player_model_request, single_model_payload,
+        video_detail_payload_with_context,
     };
     use base64::{Engine, engine::general_purpose::STANDARD};
     use serde_json::{Value, json, to_value};
@@ -820,32 +763,6 @@ mod tests {
             assert_eq!(biz["need_all_video_definition"], false);
             assert_eq!(biz["need_mp4_align"], true);
         }
-    }
-
-    #[test]
-    fn portable_model_payload_groups_ids_by_content_type_and_matches_single_shape() {
-        let episodes = [(1004, "first"), (1, "second"), (1004, "third")]
-            .map(|(content_type, vid)| (content_type, vid.to_owned()));
-        let payload = to_value(portable_model_payload(&episodes)).unwrap();
-        assert_eq!(
-            payload,
-            json!({
-                "biz_param": {
-                    "detail_page_version": 0,
-                    "device_level": 3,
-                    "disable_digg_stat": false,
-                    "need_all_video_definition": true,
-                    "need_mp4_align": false,
-                    "use_os_player": false,
-                    "use_server_dns": false,
-                    "video_platform": 1024
-                },
-                "mixed_video_id_map": {
-                    "1": ["second"],
-                    "1004": ["first", "third"]
-                }
-            })
-        );
     }
 
     #[test]

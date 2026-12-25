@@ -19,8 +19,6 @@ pub mod device;
 pub mod helios;
 pub mod medusa;
 pub mod medusa_v5;
-pub mod portable_v5;
-mod portable_v5_tables;
 pub mod primitives;
 pub mod protobuf;
 pub mod ticket;
