@@ -12,6 +12,7 @@ use crate::app_state::AppState;
 pub(crate) struct ResolutionState {
     controller: Mutex<Controller>,
     pub(super) poller: AtomicBool,
+    pub(super) repairer: AtomicBool,
 }
 
 #[derive(Default)]

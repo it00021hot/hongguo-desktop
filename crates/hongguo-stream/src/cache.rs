@@ -392,6 +392,28 @@ impl StreamCache {
             })
     }
 
+    /// A current progressive stream with a blocked reader but no writer.
+    /// The prefetch-to-playback handoff can lose its resume signal when the
+    /// stream is activated while its bounded prefetch is finishing. Readers
+    /// must not depend on that one-shot signal to make progress.
+    pub fn stalled_current(&self) -> Option<(String, u32)> {
+        let current = self.current();
+        if current.is_empty() {
+            return None;
+        }
+        let entries = self.entries.lock();
+        entries.iter().find_map(|(key, entry)| {
+            if key.vid != current {
+                return None;
+            }
+            let prog = entry.progressive.lock().clone()?;
+            if !prog.demand.has_waiters() || prog.sparse.downloaded() >= prog.sparse.len() {
+                return None;
+            }
+            (*entry.fetch.lock() == FetchState::Idle).then(|| (key.vid.clone(), key.definition))
+        })
+    }
+
     /// 只续填前台的同代渐进流。已有写入方时，由它在退出时交接。
     pub fn request_resume(&self, generation: &StreamGeneration) -> Option<Arc<ProgressiveStream>> {
         if *self.current.lock() != generation.key.vid {
@@ -495,5 +517,36 @@ mod tests {
         sparse.write(8, &[0; 8]);
         assert!(!cache.end_fetch(&writer));
         assert!(cache.request_resume(&writer).is_none());
+    }
+
+    #[test]
+    fn blocked_current_reader_without_writer_is_reported_for_resume() {
+        let cache = StreamCache::default();
+        let vid = "promoted";
+        let definition = 1080;
+        let sparse = SparseBuffer::new(16);
+        sparse.write(0, &[0; 8]);
+        let progress = Arc::new(ProgressiveStream {
+            sparse: sparse.clone(),
+            plan: None,
+            plain_len: sparse.len(),
+            demand: Default::default(),
+            cdn_url: String::new(),
+            media_cache_key: None,
+            proxy: Default::default(),
+        });
+        let writer = cache.begin_fetch(vid, definition).unwrap();
+        assert!(cache.set_progressive(&writer, progress.clone()));
+        cache.set_current(vid);
+        let ticket = progress.demand.register(&[(8, 16)]);
+        assert_eq!(cache.stalled_current(), None, "writer still owns the fill");
+        assert!(!cache.end_fetch(&writer), "the handoff signal was lost");
+        assert_eq!(cache.stalled_current(), Some((vid.to_owned(), definition)));
+        assert!(cache.request_resume(&writer).is_some());
+        assert_eq!(cache.stalled_current(), None);
+        sparse.write(8, &[0; 8]);
+        progress.demand.unregister(ticket);
+        assert_eq!(cache.stalled_current(), None);
+        assert!(!cache.end_fetch(&writer));
     }
 }

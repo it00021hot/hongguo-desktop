@@ -91,14 +91,36 @@ pub fn start_play_strategy_poller(state: &AppState) {
     {
         return;
     }
-    let state = state.clone();
+    let policy_state = state.clone();
     crate::runtime::spawn(async move {
-        let (_, mut gap) = tokio::join!(prefetch::policy(&state), refresh_play_strategy(&state));
+        let (_, mut gap) = tokio::join!(
+            prefetch::policy(&policy_state),
+            refresh_play_strategy(&policy_state)
+        );
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(gap)).await;
-            gap = refresh_play_strategy(&state).await;
+            gap = refresh_play_strategy(&policy_state).await;
         }
     });
+    if !state
+        .playback_resolution
+        .repairer
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        let state = state.clone();
+        crate::runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                let Some((vid, definition)) = hongguo_stream::cache().stalled_current() else {
+                    continue;
+                };
+                log::warn!(
+                    "[Online] 当前集读者受阻且无填充任务，恢复续填 vid={vid} definition={definition}"
+                );
+                online::resume_fill(&state, &vid, definition, &format!("repair:{vid}"));
+            }
+        });
+    }
 }
 
 async fn refresh_play_strategy(state: &AppState) -> u64 {

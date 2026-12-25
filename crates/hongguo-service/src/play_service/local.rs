@@ -125,7 +125,14 @@ pub async fn resolve_play(
                 }
             }
         }
-        if !rotated_identity && playback_identity_may_be_rejected(&error) {
+        // Background next-episode prefetch shares this resolver, but its failure
+        // must not rotate the identity playing the current episode. The server
+        // can transiently miss one staged model; switching identities also
+        // invalidates caches and can disturb in-flight progressive fills.
+        // Only a foreground start or reload is evidence that playback itself
+        // cannot proceed with this identity.
+        let foreground = !matches!(intent, PlaybackIntent::StageNext(_));
+        if foreground && !rotated_identity && playback_identity_may_be_rejected(&error) {
             rotated_identity = true;
             if crate::device::recover_playback_identity(state, device_generation).await {
                 log::info!(
