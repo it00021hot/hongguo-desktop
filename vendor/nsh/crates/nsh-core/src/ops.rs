@@ -243,7 +243,7 @@ events! {
     FileDrop = "onFileDrop": "Local files or web links were dropped (payload: [`EventPayload::FileDropAt`] with where they were let go, or [`EventPayload::FileDrop`] where the backend gives no point; [`EventPayload::FileContents`] for contents and web links).",
     MouseMove = "onMouseMove": "The mouse moved over the view or a view inside it, with or without a button down, or a modifier key changed while it rests there with none down (payload: [`EventPayload::Mouse`]; at most one per frame).",
     ContextMenu = "onContextMenu": "The secondary button was pressed over the view (payload: [`EventPayload::ContextMenu`]): the nearest listener around the view under the pointer hears it, unless a text input or selectable text is nearer.",
-    CompositionChange = "onCompositionChange": "An input method's composition in an input started, changed or ended (payload: `composing`, `text`: the text being composed, empty once it ends; after the `onChange` of the committed text).",
+    CompositionChange = "onCompositionChange": "An input method's composition in an input or in a view that listens with `onTextInput` started, changed or ended (payload: `composing`, `text`: the text being composed, empty once it ends; after the committed text's `onChangeText` or `onTextInput`).",
     PressOutside = "onPressOutside": "A press went down outside an overlay, its anchor and the overlays inside it (payload: `pagePosition`, in the root view; raised by the core).",
     Cancel = "onCancel": "Escape or the Android back button was pressed while the overlay was the top one listening to it (raised by the core). A dialog shown above the overlay's root view takes the key first: the overlay hears it once no dialog is above.",
     Position = "onPosition": "The core placed an overlay (payload: `placement`, the side it went on, `x`, `y`, `width`, `height` in the root view, `availableWidth`, `availableHeight`: the room on that side).",
@@ -279,7 +279,7 @@ events! {
     DetentChange = "onDetentChange": "The user moved an iOS sheet dialog to another of its `detents` (dragging it, its grabber, a scroll at its edge, a screen reader; payload: [`EventPayload::Json`], `{ detent }`, [`SheetDetent::change_payload`]).",
     FocusIn = "onFocusIn": "The keyboard focus came into the view: onto it or a view inside it, from outside (it entered `focus-within`; raised by the core). Moving between views inside it is no new coming in.",
     FocusOut = "onFocusOut": "The keyboard focus left the view: from it or a view inside it to one outside, or to none (it left `focus-within`; raised by the core).",
-    TextDrop = "onTextDrop" as "": "Text dragged from another app or view was dropped on the view (payload: [`EventPayload::TextDrop`]): a Rust component's, such as `RichEditor`'s, which inserts it where it was let go (iOS).",
+    TextDrop = "onTextDrop" as "": "Text dragged from another app or view was dropped on the view (payload: [`EventPayload::TextDrop`]): a Rust component's, such as `RichEditor`'s, which inserts it where it was let go (iOS, Android).",
     OpenAppSettings = "onOpenAppSettings" as "": "A [`Command::OpenAppSettings`] request finished (root only; payload: `id`, `opened`: whether the system opened the app's page in its settings; [`crate::mobile::open_app_settings`]; never reaches a listener).",
     BackProgress = "onBackProgress" as "": "A step of the system's back gesture that no modal takes, while the app listens (root only; Android 14 and later; payload: [`BackProgressEvent::payload`], `phase`, `progress` and `edge`).",
     FloatingCursor = "onFloatingCursor" as "": "The keyboard's trackpad (UIKit's floating cursor: the space bar held, two fingers on an iPad's keyboard) started, moved or ended on an input that listens, and leaves the input's own caret where it is: a Rust component that draws the caret itself, such as `RichEditor`, moves it (iOS 17 and later; payload: `phase`, `\"start\"`, `\"move\"` or `\"end\"`; `position`, but at the end, the trackpad's point in the input, which moves as the finger does).",
@@ -294,6 +294,8 @@ events! {
     Drop = "onDrop": "A drag was let go over the view, a drop destination that takes it (payload: [`EventPayload::Drag`] with the pointer in it; raised by the core). Listening makes a view a drop destination.",
     ShareText = "onShareText": "Text another app shared to this app (root only; payload: `text`, `subject`, [`crate::share_text`]); the core keeps what came before the app listened ([`crate::element::next_open_text`]).",
     AuxClick = "onAuxClick": "A non-primary mouse button was pressed and released within the press slop without an existing action taking either transition, bubbling from the nearest live shared ancestor after `onMouseUp` (payload: [`EventPayload::AuxClick`]; desktops, the terminal and the web).",
+    MediaSession = "onMediaSession" as "": "The user pressed a system media control (root only; payload: `action`, [`crate::media_session::ACTION`]).",
+    TextInput = "onTextInput": "Text committed into a focused view that listens with `onTextInput`: an input method's result string, and the characters a key types directly (payload: `text`). Text inputs report edits as `onChangeText` instead. Raised only while the view holds the focus; nothing while it composes.",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -2147,7 +2149,8 @@ pub enum KeyboardDismissMode {
     /// As soon as a drag starts.
     #[prop(rename = "on-drag")]
     OnDrag,
-    /// Follows the finger while dragging down (iOS).
+    /// Follows the finger once a drag reaches the keyboard, and goes away or
+    /// comes back when it lifts (iOS, Android 11 on; before, as `OnDrag`).
     Interactive,
 }
 
@@ -2500,11 +2503,14 @@ pub enum TransitionFallback {
 /// How a screen enters and leaves (`animation`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
 pub enum ScreenAnimation {
-    /// The platform's push / pop transition (`"slide"` too: a
-    /// dialog's default, which shares the prop).
+    /// The system's push / pop transition on mobile, no animation on
+    /// desktop ([`crate::element::is_desktop`]).
     #[default]
-    #[prop(alias = "slide")]
     Default,
+    /// The page slides in from the side, on desktop too; iOS and Android
+    /// run the system's push / pop transition. A dialog, which shares the
+    /// prop, slides up (its default).
+    Slide,
     /// Cross-fade.
     Fade,
     /// A shared-element (hero) transition: each view of the page with a
@@ -2527,6 +2533,60 @@ pub enum HeaderTitleAlign {
     Left,
     /// Centered across the header, between the leading and trailing items.
     Center,
+}
+
+/// How a shared element's content follows its bounds while they move
+/// (`sharedResize`, `View::shared_resize`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
+#[non_exhaustive]
+pub enum SharedResize {
+    /// The content is laid out at both ends, and each view in it moves
+    /// from where it is at one end to where it is at the other with the
+    /// element, on the same curve: an image keeps filling its frame as its
+    /// fit says on every frame of the move. A text keeps the size it has at
+    /// its end (its lines never break anew mid-move) and moves from where
+    /// the other end's layout puts it, by the edge its alignment holds.
+    /// Content that does not fit the bounds at an end (smaller than its
+    /// minimum sizes) shows as the element's `overflow` says.
+    #[default]
+    Layout,
+    /// The content keeps the layout it has at its end and is clipped to
+    /// the moving bounds; once they settle it shows as its `overflow` says.
+    Clip,
+    /// The content is scaled from the size it is laid out at to the
+    /// moving bounds, as Compose's `ScaleToBounds` does: evenly, filling
+    /// their width, centered in them, and clipped to them. The element's
+    /// own background, border and corners follow the bounds unscaled.
+    Scale,
+}
+
+impl SharedResize {
+    /// Where [`SharedResize::Scale`] draws content laid out at `content`
+    /// in bounds of size `bounds`: the scale (the same on both axes, the
+    /// bounds' width over the content's) and where the content's top left
+    /// corner goes in the bounds, centering it. `None` when the content
+    /// has no width (it is drawn as it is). As the scale is linear in the
+    /// bounds' size, a platform may also animate it from where it starts to
+    /// where it ends on the frame's curve.
+    pub fn scale_to(content: Size<Points>, bounds: Size<Points>) -> Option<(f32, Point<Points>)> {
+        let (w, h) = (content.width.0, content.height.0);
+        if !(w > 0.0 && w.is_finite() && h.is_finite()) {
+            return None;
+        }
+        let s = bounds.width.0 / w;
+        if !s.is_finite() {
+            return None;
+        }
+        let x = (bounds.width.0 - w * s) / 2.0;
+        let y = (bounds.height.0 - h * s) / 2.0;
+        Some((
+            s,
+            Point {
+                x: Points(x),
+                y: Points(y),
+            },
+        ))
+    }
 }
 
 /// A screen option (`<NavPage title headerVisible ...>`).
@@ -2883,6 +2943,13 @@ pub enum ModalProp {
     /// every detent).
     #[prop(js = "largestUndimmedDetent", on = MODAL)]
     LargestUndimmedDetent(Option<SheetDetent>),
+    /// Internal (components): it is on its way out, kept mounted while its
+    /// component's own exit motion runs (`nsh-base`'s `Sheet`), as
+    /// [`OverlayProp::Closing`] is for an overlay. The web player keeps no
+    /// history entry for it from then on.
+    #[doc(hidden)]
+    #[prop(reset = ModalProp::Closing(false))]
+    Closing(bool),
 }
 
 /// An overlay option (`<Overlay …>`, [`crate::overlay`]).
@@ -3134,6 +3201,11 @@ impl RevealOptions {
 pub enum Command {
     /// Focus an input (show the keyboard).
     Focus,
+    /// [`Command::Focus`], leaving the scroll views around the view where
+    /// they are: the pointer gave it the focus, so it is where the pointer
+    /// is (`ElementRef::focus_in_place`). Where a focus never scrolls, the
+    /// same as [`Command::Focus`].
+    FocusInPlace,
     /// Unfocus an input; on the root view, unfocus whatever is focused.
     Blur,
     /// Clear the selection of a selectable view (`ViewProps::selectable_view`)
@@ -3150,6 +3222,17 @@ pub enum Command {
         y: Points,
         /// Animate the change.
         animated: bool,
+    },
+    /// Move a scroll view's content by a delta, as the core's own anchoring
+    /// does (resolved by the core into `MountItem::ScrollBy`; never mounted
+    /// as a command): a drag, a glide or an animation going on moves along
+    /// instead of ending, as a `ScrollTo` ends it. A list ignores it: it
+    /// keeps its rows in place itself.
+    ScrollBy {
+        /// Horizontal distance (used by a horizontal scroll view).
+        x: Points,
+        /// Vertical distance (used by a vertical scroll view).
+        y: Points,
     },
     /// Animate the layout changes of the next commit. On the root, all of
     /// them; on a node, with its `update`, only the frames that node's
@@ -3286,6 +3369,12 @@ pub enum Command {
         /// End.
         end: u32,
     },
+    /// Put an input's caret where a press at this point (the input's
+    /// coordinates) would: a press a component passes on to the input
+    /// (`ElementRef::press_at`), sent after [`Command::FocusInPlace`].
+    /// Platforms that cannot place it leave the caret where the focus put
+    /// it.
+    SetSelectionAt(Point<Points>),
     /// Insert text into an input in place of its selection, as the user's
     /// edit: the input's `maxLength` and line rules apply, `onChangeText`
     /// reports it, no key is reported, and where the platform keeps an
@@ -3477,6 +3566,10 @@ pub enum Command {
     /// Show a notification, ask for the permission, set the app's badge
     /// (on the root; `Notifications` of `nsh`, [`crate::notifications`]).
     Notification(crate::notifications::NotificationCommand),
+    /// Drive the system's media controls: Now Playing metadata, playback
+    /// state and enabled transport actions (on the root; `MediaSession` of
+    /// `nsh`, [`crate::media_session`]).
+    MediaSession(crate::media_session::MediaSessionCommand),
     /// Play a haptic (on the root; `Haptics` of `nsh/mobile`,
     /// [`crate::element::haptic`]). Platforms without haptics ignore it.
     Haptic(Haptic),
@@ -3911,11 +4004,27 @@ pub enum Prop {
     /// (`View::shared_bounds`, `core/shared.rs`); `null` is none.
     #[prop(js = "sharedBounds")]
     SharedBounds(Option<std::sync::Arc<str>>),
+    /// `sharedScope`: the scope of the shared element keys on the view and
+    /// in it (the nearest one set wins, scopes do not nest): two views pair,
+    /// and a hero page or an `ios={{ zoomTransition }}` page finds its
+    /// source, only with the same key in the same scope; the page's own
+    /// scope is theirs (`View::shared_scope`, `core/shared.rs`); `null` is
+    /// none (keys pair as when no scope is set).
+    #[prop(js = "sharedScope", on = ALL | SCREEN)]
+    SharedScope(Option<std::sync::Arc<str>>),
     /// `sharedTransition`: how a shared element moves from its pair's
     /// frame, as a layout animation's phase (`{ type, duration, stiffness,
     /// damping, mass, bezier }`); `null`: ease in and out over 300ms.
     #[prop(js = "sharedTransition", with = crate::js::host_values::shared_transition, reset = Prop::SharedTransition(None), ts = "LayoutAnimationAnimation | null")]
     SharedTransition(Option<crate::LayoutTransition>),
+    /// `sharedResize`: how a shared element's content follows its bounds
+    /// while they move: `"layout"` (the default) lays it out at both ends
+    /// and moves each view in it from one layout to the other with them,
+    /// `"clip"` keeps the layout of where it is going and clips it to them,
+    /// `"scale"` scales that layout to them (`View::shared_resize`,
+    /// `core/shared.rs`).
+    #[prop(js = "sharedResize")]
+    SharedResize(SharedResize),
     /// `uniforms` (shaders): the values of the members of the shader's
     /// `struct Uniforms`, by name: numbers, colors, lists of them (vectors,
     /// arrays of `vec4f`) and animated values, which move it natively.
@@ -3938,6 +4047,10 @@ pub enum Prop {
     /// they are.
     #[prop(js = "renderScale", default = 1.0, min = 0, max = 1, on = FILL)]
     ShaderRenderScale(f32),
+    /// `frameRate` (`<Shader>`): caps how often a time-driven shader
+    /// redraws, in frames per second. By default it follows the display.
+    #[prop(js = "frameRate", on = FILL)]
+    ShaderFrameRate(f32),
     /// `value` (shader transitions): a string, number or boolean; when it
     /// changes, the transition runs (not for the first one).
     #[prop(js = "value", on = TRANSITION, shared)]
@@ -4457,6 +4570,15 @@ pub enum Prop {
     /// them ([`crate::selection`]). Set by components
     /// (`Element::continues_text`), never by JS.
     ContinuesText(bool),
+    /// Every line a selectable view that mounts only those in view shows
+    /// ([`crate::selection::SelectionDocument`]). Set by components
+    /// (`Element::__selection_document`), never by JS.
+    #[doc(hidden)]
+    SelectionDocument(Option<crate::selection::SelectionDocument>),
+    /// The line of its area's document a text shows. Set by components
+    /// (`Element::__document_line`), never by JS.
+    #[doc(hidden)]
+    DocumentLine(Option<u32>),
     /// The view's children take its own position among its siblings
     /// (`first:`, `last:`, `odd:`, `even:`, `only:`), not theirs among
     /// its children: a node that only wraps its content. Set by

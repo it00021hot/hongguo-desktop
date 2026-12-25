@@ -693,6 +693,8 @@ fn update(surface: &Surface) -> Lifecycle {
     env.lifecycle = lifecycle(surface.mtm, surface.testing());
     env.window_state = crate::window_state::read(surface);
     env.network = nsh_platform_apple::network::network(surface.mtm);
+    // Chinese and Japanese words for double clicks (once per process).
+    nsh_platform_apple::words::install();
     surface.set_environment(env);
     if env.lifecycle != Lifecycle::Background {
         TRIMMED.with(|t| t.set(false));
@@ -810,7 +812,7 @@ fn follow_background(surface: &Surface) {
         surface.background.set(None);
         return;
     };
-    if surface.main_window.transparent() {
+    if surface.main_window.shows_through() {
         return;
     }
     crate::surface::quiet(|| layer.setBackgroundColor(Some(&crate::text::cg_color(color))));
@@ -1005,6 +1007,9 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         }),
         Command::Notification(command) => {
             surface.control(|c| crate::notifications::command(c, command))
+        }
+        Command::MediaSession(command) => {
+            surface.control(|c| crate::media_session::command(&surface.media_session, c, command))
         }
         Command::FileRequest { id, request } => {
             crate::file_requests::request(surface, *id, request)

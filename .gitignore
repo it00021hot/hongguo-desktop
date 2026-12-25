@@ -9,6 +9,7 @@ dist-ssr/
 
 # Rust（workspace 化后 target 落在仓库根）
 target/
+crates/hongguo-nsh/macos-assets/
 
 # 临时脚本
 fix_*.py

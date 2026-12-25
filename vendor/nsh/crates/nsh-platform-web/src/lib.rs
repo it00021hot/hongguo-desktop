@@ -43,6 +43,8 @@ mod gpu;
 mod net;
 mod shader;
 mod storage;
+#[cfg(test)]
+mod test_log;
 mod text;
 mod websocket;
 
@@ -270,6 +272,9 @@ fn ui_sets() -> Vec<Registry> {
         if let Some(audio) = audio_registry() {
             sets.push(audio);
         }
+        if let Some(media_session) = media_session_registry() {
+            sets.push(media_session);
+        }
     }
     sets
 }
@@ -329,7 +334,7 @@ fn with_gated_parts(sets: Vec<Registry>) -> Vec<Registry> {
 fn request_part(name: &str) {
     #[cfg(feature = "app-parts")]
     let app = request_app_parts(name);
-    match nsh_base::part_of_component(name) {
+    match nsh_base::parts::web_control_part(name).or_else(|| nsh_base::part_of_component(name)) {
         Some(part) => ffi::load_data(&format!("part:{part}")),
         #[cfg(feature = "app-parts")]
         None if app => {}
@@ -355,53 +360,92 @@ thread_local! {
     static PARTS: RefCell<Vec<nsh_base::parts::Part>> = const { RefCell::new(Vec::new()) };
 }
 
+#[cfg(feature = "base-full")]
+fn add_base_part(part: nsh_base::parts::Part) {
+    PARTS.with(|p| {
+        let mut parts = p.borrow_mut();
+        if !parts.iter().any(|q| std::ptr::fn_addr_eq(*q, part)) {
+            parts.push(part);
+        }
+    });
+}
+
 /// Exports one `nsh_part_<name>` per part of `nsh/base`: the page calls
 /// those of the parts its app uses, and a runtime linked for the app keeps
 /// only the parts it exports. The list must name every part of
 /// [`nsh_base::parts::ALL`] (checked at compile time): a part without its
 /// gate is never registered, and an app importing one of its exports fails
 /// to link ("does not provide an export named …").
+///
+/// `core` registers [`nsh_base::parts::core_base`] (the `Scrollbar` and
+/// `AlertDialog` modules and the built-in scroll bar factory); each control
+/// family in `core` has its own gate in [`base_control_parts!`].
 macro_rules! base_parts {
-    ($($name:ident => $export:ident),* $(,)?) => {
+    (core => $core_export:ident, $($name:ident => $export:ident),* $(,)?) => {
         #[cfg(feature = "base-full")]
         const _: () = assert!(
-            covers_every_part(&[$(stringify!($name)),*]),
+            covers_every_part(&["core", $(stringify!($name)),*]),
             "base_parts! must list every part of nsh_base::parts::ALL",
         );
+        /// Adds `nsh/base`'s core modules and built-in scroll bars to the
+        /// apps started from now on.
+        #[cfg(feature = "base-full")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $core_export() {
+            add_base_part(nsh_base::parts::core_base as nsh_base::parts::Part);
+        }
         $(
         /// Adds this part of `nsh/base` to the apps started from now on.
         #[cfg(feature = "base-full")]
         #[unsafe(no_mangle)]
         pub extern "C" fn $export() {
-            PARTS.with(|p| {
-                let mut parts = p.borrow_mut();
-                let part = nsh_base::parts::$name as nsh_base::parts::Part;
-                if !parts.iter().any(|q| std::ptr::fn_addr_eq(*q, part)) {
-                    parts.push(part);
-                }
-            });
+            add_base_part(nsh_base::parts::$name as nsh_base::parts::Part);
         }
         )*
     };
 }
 
+/// Exports one `nsh_part_<control>` per control family of `nsh/base`'s core
+/// ([`nsh_base::parts::CONTROL_PART_NAMES`], checked at compile time).
+macro_rules! base_control_parts {
+    ($($name:ident => $export:ident),* $(,)?) => {
+        #[cfg(feature = "base-full")]
+        const _: () = assert!(
+            covers_every_control_part(&[$(stringify!($name)),*]),
+            "base_control_parts! must list every family of nsh_base::parts::CONTROL_PART_NAMES",
+        );
+        $(
+        /// Adds this core control family of `nsh/base` to the apps started
+        /// from now on.
+        #[cfg(feature = "base-full")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $export() {
+            add_base_part(nsh_base::parts::controls::$name as nsh_base::parts::Part);
+        }
+        )*
+    };
+}
+
+/// Whether `a` and `b` are equal byte for byte (const helper).
+#[cfg(feature = "base-full")]
+const fn same_str(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Whether `names` are exactly the parts of [`nsh_base::parts::ALL`].
 #[cfg(feature = "base-full")]
 const fn covers_every_part(names: &[&str]) -> bool {
-    const fn same(a: &str, b: &str) -> bool {
-        let (a, b) = (a.as_bytes(), b.as_bytes());
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut i = 0;
-        while i < a.len() {
-            if a[i] != b[i] {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
     let all = nsh_base::parts::ALL;
     if names.len() != all.len() {
         return false;
@@ -411,7 +455,30 @@ const fn covers_every_part(names: &[&str]) -> bool {
         let mut j = 0;
         let mut found = false;
         while j < names.len() {
-            found |= same(all[i].0, names[j]);
+            found |= same_str(all[i].0, names[j]);
+            j += 1;
+        }
+        if !found {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `names` are exactly [`nsh_base::parts::CONTROL_PART_NAMES`].
+#[cfg(feature = "base-full")]
+const fn covers_every_control_part(names: &[&str]) -> bool {
+    let all = nsh_base::parts::CONTROL_PART_NAMES;
+    if names.len() != all.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < all.len() {
+        let mut j = 0;
+        let mut found = false;
+        while j < names.len() {
+            found |= same_str(all[i], names[j]);
             j += 1;
         }
         if !found {
@@ -446,6 +513,25 @@ base_parts!(
     resizable => nsh_part_resizable,
     plot => nsh_part_plot,
     term => nsh_part_term,
+);
+
+base_control_parts!(
+    accordion => nsh_part_accordion,
+    avatar => nsh_part_avatar,
+    button => nsh_part_button,
+    link => nsh_part_link,
+    checkbox => nsh_part_checkbox,
+    collapsible => nsh_part_collapsible,
+    pagination => nsh_part_pagination,
+    radio => nsh_part_radio,
+    slider => nsh_part_slider,
+    scrollbar => nsh_part_scrollbar,
+    switch => nsh_part_switch,
+    progress => nsh_part_progress,
+    tabs => nsh_part_tabs,
+    toggle => nsh_part_toggle,
+    title_bar => nsh_part_title_bar,
+    toolbar => nsh_part_toolbar,
 );
 
 /// Makes `TextView`'s formulas typeset: no app imports this. A published
@@ -612,6 +698,58 @@ pub(crate) fn decode_audio_payload(value: &serde_json::Value) -> nsh_core::Event
         Some(decode) => decode(value),
         None => nsh_core::EventPayload::None,
     }
+}
+
+#[cfg(feature = "browser-core")]
+type MediaSessionRegistryFn = fn() -> Registry;
+#[cfg(feature = "browser-core")]
+type EncodeMediaSessionFn =
+    fn(&mut encode::Out, u32, &nsh_core::media_session::MediaSessionCommand);
+
+#[cfg(feature = "browser-core")]
+thread_local! {
+    static MEDIA_SESSION_REGISTRY: Cell<Option<MediaSessionRegistryFn>> = const { Cell::new(None) };
+    static ENCODE_MEDIA_SESSION: Cell<Option<EncodeMediaSessionFn>> = const { Cell::new(None) };
+}
+
+/// Links `MediaSession` (`nsh_core::runtime::media_session`) together with the
+/// web runtime's media-session command encoder. Kept in the main module when
+/// the entry imports `MediaSession` (or `nsh` whole), in a side module when
+/// only a lazy chunk does, or omitted otherwise.
+#[cfg(feature = "browser-core")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_feature_media_session() {
+    MEDIA_SESSION_REGISTRY.with(|s| {
+        s.set(Some(std::hint::black_box(
+            nsh_core::runtime::media_session_registry as MediaSessionRegistryFn,
+        )))
+    });
+    ENCODE_MEDIA_SESSION.with(|s| {
+        s.set(Some(std::hint::black_box(
+            encode::encode_media_session as EncodeMediaSessionFn,
+        )))
+    });
+}
+
+/// The gated `MediaSession` registry when [`nsh_feature_media_session`] has run.
+#[cfg(feature = "browser-core")]
+pub(crate) fn media_session_registry() -> Option<Registry> {
+    MEDIA_SESSION_REGISTRY.with(Cell::get).map(|build| build())
+}
+
+/// Encodes a media-session command when linked (always in Rust-only apps;
+/// after [`nsh_feature_media_session`] in browser apps).
+pub(crate) fn encode_media_session_command(
+    out: &mut encode::Out,
+    id: u32,
+    command: &nsh_core::media_session::MediaSessionCommand,
+) {
+    #[cfg(feature = "browser-core")]
+    if let Some(encode) = ENCODE_MEDIA_SESSION.with(Cell::get) {
+        encode(out, id, command);
+    }
+    #[cfg(not(feature = "browser-core"))]
+    encode::encode_media_session(out, id, command);
 }
 
 /// `nsh/base` in the lite runtime (feature `base-full` off): its controls
@@ -1077,6 +1215,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
     env.screen_color = flag("screenColor").unwrap_or(env.screen_color);
     env.clipboard_write_result = flag("clipboardWriteResult").unwrap_or(env.clipboard_write_result);
     env.notifications = flag("notifications").unwrap_or(env.notifications);
+    env.media_session = flag("mediaSession").unwrap_or(env.media_session);
     env.audio = flag("audio").unwrap_or(env.audio);
     env.shaders = flag("shaders").unwrap_or(env.shaders);
     PAGE.with(|p| p.set(Some(env)));
@@ -1099,6 +1238,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.screen_color = env.screen_color;
         e.clipboard_write_result = env.clipboard_write_result;
         e.notifications = env.notifications;
+        e.media_session = env.media_session;
         e.audio = env.audio;
         e.shaders = env.shaders;
         app.control.set_environment(app.environment);
@@ -1310,7 +1450,7 @@ pub unsafe extern "C" fn nsh_after_gate(ptr: *const u8, len: usize) -> f64 {
         return pump();
     }
     // A Rust app's shaders that waited for their gate (`shader::note`).
-    #[cfg(feature = "rust-parts")]
+    #[cfg(all(feature = "rust-parts", feature = "shader"))]
     if gate == "nsh_feature_shader" {
         let waiting = shader::gate_ran();
         if !waiting.is_empty() {
@@ -1477,12 +1617,15 @@ pub unsafe extern "C" fn nsh_test_answer(ptr: *const u8, len: usize) -> usize {
                 Some(Err(message)) => serde_json::json!({ "failed": message }),
                 None => serde_json::json!({ "page": true }),
             };
-            // The engine runs on this thread: the clock gets there before the
-            // step is answered, and the page then waits for what comes next.
-            if let nsh_dev::protocol::TestStep::Scene {
-                query: nsh_dev::protocol::SceneQuery::Clock { .. },
-            } = step
-            {
+            // The engine runs on this thread: the clock or pick answer runs
+            // before the step is answered, and the page then waits for what
+            // comes next.
+            if matches!(
+                step,
+                nsh_dev::protocol::TestStep::Scene {
+                    query: nsh_dev::protocol::SceneQuery::Clock { .. },
+                } | nsh_dev::protocol::TestStep::AnswerPick { .. }
+            ) {
                 pump();
                 ffi::request_pump();
             }
@@ -1976,24 +2119,6 @@ pub unsafe extern "C" fn nsh_picked_too_large(
             Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(last_modified as u64));
     }
     PICKED.with_borrow_mut(|files| files.push(file));
-}
-
-/// The path in the folder picked (`Picker.pickFolder`: the input's
-/// `File.webkitRelativePath`) of the file [`nsh_picked_file`] or
-/// [`nsh_picked_too_large`] gave last.
-///
-/// # Safety
-///
-/// The range is memory from [`nsh_alloc`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsh_picked_relative_path(path: *const u8, path_len: usize) {
-    // SAFETY: guaranteed by the caller.
-    let path = unsafe { string(path, path_len) };
-    PICKED.with_borrow_mut(|files| {
-        if let Some(file) = files.last_mut() {
-            file.relative_path = path;
-        }
-    });
 }
 
 /// Answers pick `request` with the files [`nsh_picked_file`] and

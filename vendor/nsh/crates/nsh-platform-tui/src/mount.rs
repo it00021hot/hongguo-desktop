@@ -384,7 +384,11 @@ impl Mounter {
                     if let Some(view) = self.get_mut(id) {
                         view.style = *style;
                         if view.states & nsh_core::tailwind::state::HOVERED == 0 {
-                            view.rest_fill = view.style.background_color;
+                            view.rest_fill = if crate::render::clips_background(view) {
+                                nsh_core::Color::TRANSPARENT
+                            } else {
+                                view.style.background_color
+                            };
                         }
                     }
                 }
@@ -441,7 +445,7 @@ impl Mounter {
                 }
                 MountItem::Command {
                     id,
-                    command: Command::Focus,
+                    command: Command::Focus | Command::FocusInPlace,
                 } => self.focus_requests.push((id, true)),
                 MountItem::Command {
                     id,
@@ -631,7 +635,7 @@ impl Mounter {
                 // already have the tokens resolved in the core: there is
                 // nothing left for them to change here.
                 MountItem::Command {
-                    command: Command::Tokens(_),
+                    command: Command::Tokens(_) | Command::MediaSession(_),
                     ..
                 } => {}
                 MountItem::Command {

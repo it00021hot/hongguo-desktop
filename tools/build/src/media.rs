@@ -107,27 +107,19 @@ pub fn notices(prefix: &Path, triple: &str, destination: &Path) -> Result<()> {
 
 pub fn copy_desktop(prefix: &Path, triple: &str, destination: &Path) -> Result<()> {
     sdk::verify(triple, prefix.parent().context("SDK root")?)?;
-    let manifest: Value = read_json(prefix.join("manifest.json"))?;
     let windows = triple.contains("windows");
-    let runtime = if windows {
-        destination.into()
-    } else {
-        destination.join("Contents/Frameworks")
-    };
-    fs::create_dir_all(&runtime)?;
-    let pattern = Regex::new(if windows {
-        r"^bin/[^/]+\.dll$"
-    } else {
-        r"^lib/[^/]+\.dylib$"
-    })?;
-    let artifacts: Vec<sdk::Artifact> = serde_json::from_value(manifest["artifacts"].clone())?;
-    for artifact in artifacts {
-        if pattern.is_match(&artifact.path) {
-            let source = prefix.join(relative(&artifact.path)?);
-            copy(
-                &source,
-                runtime.join(source.file_name().context("Library name")?),
-            )?;
+    if windows {
+        let manifest: Value = read_json(prefix.join("manifest.json"))?;
+        let pattern = Regex::new(r"^bin/[^/]+\.dll$")?;
+        let artifacts: Vec<sdk::Artifact> = serde_json::from_value(manifest["artifacts"].clone())?;
+        for artifact in artifacts {
+            if pattern.is_match(&artifact.path) {
+                let source = prefix.join(relative(&artifact.path)?);
+                copy(
+                    &source,
+                    destination.join(source.file_name().context("Library name")?),
+                )?;
+            }
         }
     }
     notices(
@@ -139,6 +131,19 @@ pub fn copy_desktop(prefix: &Path, triple: &str, destination: &Path) -> Result<(
             "Contents/Resources/NativeMedia"
         }),
     )
+}
+
+/// Prepares the architecture-matched dylib as a declared NSH app asset so the
+/// upstream packager copies and signs it with the application identity.
+pub fn stage_macos_asset(prefix: &Path, triple: &str) -> Result<()> {
+    ensure!(
+        triple.ends_with("-apple-darwin"),
+        "Not a macOS SDK: {triple}"
+    );
+    let destination = Path::new("crates/hongguo-nsh/macos-assets/libde265.0.dylib");
+    fs::create_dir_all(destination.parent().context("macOS asset directory")?)?;
+    fs::copy(prefix.join("lib/libde265.0.dylib"), destination)?;
+    Ok(())
 }
 
 pub fn audit_windows(destination: &Path) -> Result<()> {
@@ -200,8 +205,8 @@ pub fn audit_windows(destination: &Path) -> Result<()> {
 }
 
 pub fn audit_macos(destination: &Path) -> Result<()> {
-    let frameworks = destination.join("Contents/Frameworks");
-    let mut libraries = list(&frameworks)?
+    let assets = destination.join("Contents/Resources/nsh/assets/macos-assets");
+    let mut libraries = list(&assets)?
         .iter()
         .map(fs::canonicalize)
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -231,7 +236,7 @@ pub fn audit_macos(destination: &Path) -> Result<()> {
                 .strip_prefix("@rpath/")
                 .context("macOS dependency is not bundle-relative")?;
             ensure!(
-                !name.contains('/') && frameworks.join(name).exists(),
+                !name.contains('/') && assets.join(name).exists(),
                 "macOS runtime dependency is not bundled: {dependency}"
             );
         }

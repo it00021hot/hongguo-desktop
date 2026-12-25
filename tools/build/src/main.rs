@@ -28,7 +28,7 @@ fn main() -> Result<()> {
     }
     if args.is_empty() || args[0] == "--help" {
         println!(
-            "hongguo-build <setup|build|stage|release-preflight|release-assets|codec-build|sdk-package|enhancement-assets|theme-check|relink|resign-ios|cross-tools|reuse-runtime> [arguments]"
+            "hongguo-build <setup|macos-assets|build|stage|release-preflight|release-assets|codec-build|sdk-package|enhancement-assets|theme-check|relink|resign-ios|cross-tools|reuse-runtime> [arguments]"
         );
         return Ok(());
     }
@@ -47,6 +47,15 @@ fn main() -> Result<()> {
                     .map(String::as_str)
                     .unwrap_or(&io::rust_target()?),
             )?;
+        }
+        "macos-assets" => {
+            let triple = args
+                .first()
+                .map(String::as_str)
+                .map(str::to_owned)
+                .unwrap_or(io::rust_target()?);
+            let prefix = sdk::prepare(&triple)?;
+            media::stage_macos_asset(&prefix, &triple)?;
         }
         "build" => host::build(&args)?,
         "stage" => host::stage(&args)?,

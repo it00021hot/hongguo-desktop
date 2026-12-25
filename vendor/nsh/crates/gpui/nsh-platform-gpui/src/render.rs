@@ -44,14 +44,9 @@ use gpui::{
     HitboxBehavior, Hsla, InspectorElementId, LayoutId, PaintQuad, Pixels, Point, Window, point,
     px, size,
 };
-use nsh_core::{Color, Points};
+use nsh_core::{ClipPath, Color, CornerRadii, Points};
 
-use crate::{
-    decor::shape,
-    geom::Mat4,
-    surface::Surface,
-    view::{Hosted, NshView},
-};
+use crate::{beyond::Drawn, decor::shape, geom::Mat4, surface::Surface, view::NshView};
 
 /// A color as GPUI's.
 pub(crate) fn hsla(c: Color) -> Hsla {
@@ -116,10 +111,13 @@ pub(crate) struct DrawCx<'a> {
     clip_polygon: Option<Rc<[shape::Pt]>>,
     saved: Vec<Saved>,
     /// Hosted items drawn in this pass, with their window bounds.
-    pub(crate) drawn: Vec<(Rc<dyn Hosted>, Bounds<Pixels>)>,
+    pub(crate) drawn: Drawn,
     /// Paths painted in this pass, and milliseconds spent rasterizing
     /// canvases, while frame statistics are kept ([`crate::stats`]).
     pub(crate) measured: Option<(u32, f64)>,
+    /// The root view's overlays shown beyond it are left out: a layer of
+    /// their own draws them over the window ([`crate::beyond`]).
+    pub(crate) skip_beyond: bool,
 }
 
 impl<'a> DrawCx<'a> {
@@ -146,6 +144,7 @@ impl<'a> DrawCx<'a> {
             saved: Vec::new(),
             drawn: Vec::new(),
             measured: None,
+            skip_beyond: false,
         }
     }
 
@@ -660,7 +659,10 @@ pub(crate) fn border_quad(
 /// ([`crate::view::ViewState::child_matrix`]).
 pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, local: Mat4) {
     let state = view.state();
-    if state.style.hidden || state.concealed {
+    if state.style.hidden
+        || state.concealed
+        || (cx.skip_beyond && state.props.beyond_root && state.props.overlay_anchor.is_some())
+    {
         return;
     }
     let opacity = state.opacity();
@@ -673,8 +675,12 @@ pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, local
     }
     let matrix = crate::decor::color_matrix(&state);
     // `clipPath`: everything below is drawn inside it, the view's border
-    // and children included.
-    let clip_path = state.style.clip_path().map(|c| c.resolve(state.frame.size));
+    // and children included. GPUI clips to rounded rectangles only, so a
+    // polygon draws inside the rectangle around it.
+    let clip_path = state.style.clip_path().map(|c| match c {
+        ClipPath::Inset(inset) => inset.resolve(state.frame.size),
+        c => (c.bounds(state.frame.size), CornerRadii::default()),
+    });
     drop(state);
     cx.set_transform(world);
     cx.push_opacity(opacity);
@@ -872,6 +878,8 @@ impl Element for SurfaceElement {
         // Native components and web views take the input over their boxes.
         surface.main_window.set(Some(window.window_handle()));
         crate::native::prepaint(surface, window, cx);
+        // Anchored overlays past the surface's edges, in the window.
+        crate::beyond::prepaint(surface, bounds, &hitbox, window, cx);
         hitbox
     }
 
@@ -915,6 +923,7 @@ impl Element for SurfaceElement {
         let drawn = {
             crate::canvas::begin_pass(surface.key());
             let mut dcx = DrawCx::new(window, cx, bounds, dark);
+            dcx.skip_beyond = surface.beyond.deferred.get();
             if surface.stats.borrow().is_some() {
                 dcx.measured = Some((0, 0.0));
             }
@@ -932,7 +941,7 @@ impl Element for SurfaceElement {
             }
             std::mem::take(&mut dcx.drawn)
         };
-        surface.items_placed(drawn);
+        crate::beyond::surface_drawn(&surface, drawn);
         crate::window::main_drawn(window);
         // Animations tick on the window's frames while they run (and stop
         // asking when idle); a change made while painting (a frame client

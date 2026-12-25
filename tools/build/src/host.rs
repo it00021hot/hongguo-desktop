@@ -106,6 +106,10 @@ pub fn build(args: &[String]) -> Result<()> {
     if target == "windows" {
         copy(prefix.join("bin/libde265.dll"), stable.join("libde265.dll"))?;
     }
+    if target == "macos" {
+        // NSH 0.11 ships declared app assets inside the signed bundle.
+        media::stage_macos_asset(&prefix, &triple)?;
+    }
     if mobile {
         relink::finish(&built, &triple, &relink)?;
         media::notices(

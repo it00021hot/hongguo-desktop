@@ -578,6 +578,11 @@ pub struct Environment {
     /// [`crate::audio`]); without it, sounds and players fail at once
     /// (`unavailable`) unless the core has a [`crate::audio::AudioBackend`].
     pub audio: bool,
+    /// The platform exposes system media controls
+    /// ([`crate::Command::MediaSession`], [`crate::media_session`]); without
+    /// it, `MediaSession` updates stay in the engine and never claim the
+    /// host's media session.
+    pub media_session: bool,
     /// The platform shows the system's tab bar on iOS and Android
     /// (`nsh/mobile`'s `TabBar`: it registers [`TAB_BAR_COMPONENT`]). On by
     /// default, as NSH's own iOS and Android backends do; a platform built
@@ -601,8 +606,8 @@ pub struct Environment {
     /// "Layout in a terminal").
     pub cell: Option<Size<Points>>,
     /// The platform gives web views trusted input
-    /// ([`crate::Command::SendInput`], macOS and Windows); without it, the
-    /// command does nothing.
+    /// ([`crate::Command::SendInput`], macOS, Windows and Android); without
+    /// it, the command does nothing.
     pub web_input: bool,
     /// The platform answers awaitable WebView evaluations
     /// ([`crate::Command::Evaluate`]); false rejects as unavailable.
@@ -616,9 +621,9 @@ pub struct Environment {
     pub web_views: bool,
     /// The platform carries out a web view's requests
     /// ([`crate::Command::WebViewRequest`]: a pending download's
-    /// destination or cancellation; the desktops); without it, they answer
-    /// at once with an error and no web view downloads behind the app's
-    /// back.
+    /// destination or cancellation; the desktops, iOS and Android); without
+    /// it, they answer at once with an error and no web view downloads
+    /// behind the app's back.
     pub webview_requests: bool,
     /// The platform draws shader views (`Shader`, `ShaderEffect`,
     /// `ShaderTransition`, the screen's; TS: `shadersAvailable()`). `true`
@@ -713,6 +718,7 @@ impl Default for Environment {
             file_requests: false,
             notifications: false,
             audio: false,
+            media_session: false,
             tab_bar: true,
             clipboard_images: None,
             cell: None,

@@ -240,6 +240,7 @@ build_desktop() {
             x86_64) triple=x86_64-apple-darwin ;;
         esac
         out="$output/$triple"
+        cargo build-tool macos-assets "$triple"
         "$nsh" package crates/hongguo-nsh --target macos --arch "$arch" --sign - --out "$out"
         cargo build-tool release-assets "$triple" "$out" "$output/assets"
     done

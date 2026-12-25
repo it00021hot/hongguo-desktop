@@ -46,10 +46,10 @@
 //! and Git dependencies on nsh patched to that checkout. Crates that ask for
 //! crates.io, built by a nightly or a checkout `nsh`, take that `nsh`'s own
 //! commit instead ([`Nsh::for_app`]): the runner runs the bundle this `nsh`
-//! compiles, so it is the runtime of the same commit. A direct Git pin Cargo resolves to a checkout must name
-//! this `nsh`'s own revision (or, when either revision is unknown, its
-//! version): a mismatch stops the command before it writes a workspace,
-//! instead of silently rewriting the app's manifests. A crates.io
+//! compiles, so it is the runtime of the same commit. A direct Git pin Cargo resolves to a checkout builds
+//! as it is, whatever its revision: one other than this `nsh`'s (or, when
+//! either revision is unknown, another version) is a warning that names
+//! both and `nsh update`, never a rewrite of the app's manifests. A crates.io
 //! requirement (an nshm's among them) that the version the workspace takes
 //! nsh at does not satisfy, this `nsh`'s or the checkout's, is rewritten to
 //! it ([`write_retargeted`]): a patch would not replace it, and Cargo would
@@ -78,7 +78,9 @@ mod build;
 mod crates;
 mod features;
 mod hack;
+mod patches;
 mod prebuild;
+mod vendor;
 mod workspace;
 
 pub(crate) use build::*;
@@ -86,6 +88,7 @@ pub(crate) use crates::*;
 pub(crate) use features::*;
 use hack::*;
 pub(crate) use prebuild::*;
+pub(crate) use vendor::{cargo_command, go_offline};
 pub(crate) use workspace::*;
 
 /// The function `#[native_module]` makes at the root of the app's crate
@@ -126,6 +129,58 @@ static RUNTIMES: std::sync::Mutex<Vec<(crate::runtime::Platform, bool, Option<St
 /// the app ships at ([`RustApp::host`]).
 static RELEASE_HOSTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The Rust nshm each app described by this command links through Cargo
+/// alone, by the app's directory ([`RustApp::dir`]), as describing it last
+/// found them ([`RustApp::describe`], [`nshm_linked_through_cargo`]).
+static CARGO_NSHM: std::sync::Mutex<Vec<(PathBuf, Vec<crate::nshm::LockedRust>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Records `linked` as the nshm the app in `dir` (canonical) links through
+/// Cargo alone, as describing it found them.
+pub(crate) fn set_cargo_nshm(dir: &Path, linked: Vec<crate::nshm::LockedRust>) {
+    let mut all = CARGO_NSHM.lock().unwrap_or_else(|e| e.into_inner());
+    match all.iter_mut().find(|(d, _)| d == dir) {
+        Some((_, found)) => *found = linked,
+        None => all.push((dir.to_owned(), linked)),
+    }
+}
+
+/// What [`set_cargo_nshm`] recorded for the app in `dir`, if it was described.
+fn described_cargo_nshm(dir: &Path) -> Option<Vec<crate::nshm::LockedRust>> {
+    let all = CARGO_NSHM.lock().unwrap_or_else(|e| e.into_inner());
+    all.iter()
+        .find(|(d, _)| d == dir)
+        .map(|(_, found)| found.clone())
+}
+
+/// The Rust nshm the crates of the app in `dir` (its `nsh.json`'s directory)
+/// link through their `Cargo.toml` alone (not `nsh.lock`), each at the
+/// version its set records, the one its hosts report. They come from the
+/// app's description: the one this command made (`nsh publish` describes
+/// the app it publishes, or an extension's host app), or one made now when
+/// it has not described that app. An app without crates of its own links
+/// none, and is not described for it.
+pub(crate) fn nshm_linked_through_cargo(
+    dir: &Path,
+) -> anyhow::Result<Vec<crate::nshm::LockedRust>> {
+    let config = dir.join("nsh.json");
+    if !config.is_file() {
+        return Ok(Vec::new());
+    }
+    let dir = dunce::canonicalize(dir).with_context(|| format!("read {}", dir.display()))?;
+    if let Some(found) = described_cargo_nshm(&dir) {
+        return Ok(found);
+    }
+    let Some(app) = of(&config, false, None)? else {
+        return Ok(Vec::new());
+    };
+    if !app.crates.iter().any(|c| matches!(c.link, Link::Cargo(_))) {
+        return Ok(Vec::new());
+    }
+    app.describe()?;
+    Ok(described_cargo_nshm(&dir).unwrap_or_default())
+}
+
 impl RustApp {
     /// The generated workspace (`<app>/.nsh/rust`).
     pub(crate) fn workspace(&self) -> &Path {
@@ -160,6 +215,8 @@ impl std::error::Error for Restart {}
 /// An app with Rust crates of its own.
 #[derive(Debug, Clone)]
 pub(crate) struct RustApp {
+    /// The app's directory (its `nsh.json`'s), canonical.
+    dir: PathBuf,
     /// The generated workspace (`<app>/.nsh/rust`).
     workspace: PathBuf,
     /// Where nsh's crates come from.
@@ -466,6 +523,12 @@ impl RustApp {
             }
         };
         let (sets, mut splits) = read_description(&text, &self.crates, &what)?;
+        let defined = nsh_core::element::description::crates_from_json(&text)
+            .map_err(|e| anyhow::anyhow!("the description of {what}: {e}"))?;
+        set_cargo_nshm(
+            &self.dir,
+            linked_through_cargo(&self.crates, &splits, &defined),
+        );
         for (split, krate) in splits.iter_mut().zip(&self.crates) {
             split.foreign = self.shared
                 || !krate.is_listed()

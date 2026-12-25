@@ -1978,6 +1978,13 @@ fn parent_corners_follow_the_parent_inside_its_border_and_padding() {
     // `rounded-3xl` is 24 points, `border` 1.
     assert_eq!(radii(&view_style_of(&batch, 3).unwrap()), [23.0; 4]);
     assert_eq!(radii(&view_style_of(&batch, 4).unwrap()), [23.0; 4]);
+    // The mounted radii track the used border even without a style edit.
+    at_ratio(&mut c, 1.25);
+    let batch = c.commit().unwrap();
+    for id in [3, 4] {
+        assert_eq!(radii(&view_style_of(&batch, id).unwrap()), [24.0 - 0.8; 4]);
+    }
+    at_ratio(&mut c, 1.0);
     // Padding moves the inner edge in further.
     c.apply(class_op(2, "rounded-3xl border p-2")).unwrap();
     let batch = c.commit().unwrap();
@@ -2128,6 +2135,189 @@ fn a_shared_element_starts_where_its_pair_showed_and_moves_to_its_frame() {
             (10, None),
             (10, Some(super::shared::DEFAULT_SHARED_TRANSITION))
         ]
+    );
+}
+
+/// The `FrameContent` items of `batch` for view `id`, each with whether
+/// the next frame of `id` after it animates.
+fn frame_contents(
+    batch: &MountBatch,
+    id: NodeId,
+) -> Vec<(crate::SharedResize, Size<Points>, bool)> {
+    let mut current = None;
+    let mut pending = None;
+    let mut out = Vec::new();
+    for item in &batch.items {
+        match item {
+            MountItem::LayoutAnimation(a) => current = a.update,
+            MountItem::FrameContent {
+                id: v,
+                resize,
+                size,
+            } if *v == id => {
+                pending = Some((*resize, *size));
+            }
+            MountItem::Frame { id: v, .. } if *v == id => {
+                if let Some((resize, size)) = pending.take() {
+                    out.push((resize, size, current.is_some()));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[test]
+fn a_shared_element_clips_its_content_to_its_moving_bounds() {
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 4,
+                child: 8,
+            },
+            Op::Release { id: 8 },
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            style_op(
+                10,
+                &[
+                    ("width", StyleValue::Number(40.0)),
+                    ("height", StyleValue::Number(40.0)),
+                ],
+            ),
+            prop_op(10, Prop::SharedResize(crate::SharedResize::Clip)),
+            prop_op(10, Prop::SharedElement(Some("photo".into()))),
+            Op::Insert {
+                parent: 6,
+                child: 10,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    // Its content, laid out at its own 40×40, is clipped while it moves,
+    // and the core sends nothing more for it.
+    assert_eq!(
+        frame_contents(&batch, 10),
+        vec![(
+            crate::SharedResize::Clip,
+            crate::geometry::size(px(40.0), px(40.0)),
+            true
+        )]
+    );
+}
+
+#[test]
+fn a_shared_element_scales_its_content_from_its_own_size() {
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 4,
+                child: 8,
+            },
+            Op::Release { id: 8 },
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            style_op(
+                10,
+                &[
+                    ("width", StyleValue::Number(40.0)),
+                    ("height", StyleValue::Number(30.0)),
+                ],
+            ),
+            Op::SetProp {
+                id: 10,
+                prop: Prop::SharedResize(crate::SharedResize::Scale),
+            },
+            Op::SetProp {
+                id: 10,
+                prop: Prop::SharedElement(Some("photo".into())),
+            },
+            Op::Insert {
+                parent: 6,
+                child: 10,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        frame_contents(&batch, 10),
+        vec![(
+            crate::SharedResize::Scale,
+            crate::geometry::size(px(40.0), px(30.0)),
+            true
+        )]
+    );
+}
+
+#[test]
+fn a_view_without_a_pair_follows_no_content() {
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    let batch = move_shared(&mut c, None);
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|m| matches!(m, MountItem::FrameContent { .. }))
+    );
+}
+
+#[test]
+fn a_shared_resize_alone_is_forgotten_when_reset() {
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    let key = c.key(8).unwrap();
+    apply(
+        &mut c,
+        vec![prop_op(8, Prop::SharedResize(crate::SharedResize::Scale))],
+    );
+    // Nothing to mount: it is kept beside the node.
+    let _ = c.commit();
+    assert_eq!(c.shared.views[&key].resize, crate::SharedResize::Scale);
+    apply(
+        &mut c,
+        vec![
+            prop_op(8, Prop::SharedElement(None)),
+            prop_op(8, Prop::SharedResize(crate::SharedResize::Layout)),
+        ],
+    );
+    let _ = c.commit();
+    assert!(c.shared.views.is_empty());
+}
+
+#[test]
+fn shared_scale_fills_the_width_and_centers() {
+    let content = crate::geometry::size(px(340.0), px(400.0));
+    let (k, at) =
+        crate::SharedResize::scale_to(content, crate::geometry::size(px(120.0), px(80.0))).unwrap();
+    assert_eq!(k, 120.0 / 340.0);
+    assert_eq!(at.x, px(0.0));
+    assert!((at.y.0 - (80.0 - 400.0 * k) / 2.0).abs() < 1e-4);
+    // At its own size it is drawn as it is.
+    assert_eq!(
+        crate::SharedResize::scale_to(content, content),
+        Some((1.0, crate::geometry::point(px(0.0), px(0.0))))
+    );
+    assert_eq!(
+        crate::SharedResize::scale_to(crate::geometry::size(px(0.0), px(10.0)), content),
+        None
     );
 }
 
@@ -2385,6 +2575,10 @@ fn shared_bounds_crossfade_and_take_their_pairs_corners() {
         batch.items[at + 1],
         MountItem::LayoutAnimation(crate::LayoutAnimation { delete: None, .. })
     ));
+    // Their content follows the bounds by its layout: nothing is clipped
+    // or scaled.
+    assert!(frame_contents(&batch, 10).is_empty());
+    assert!(frame_contents(&batch, 8).is_empty());
 }
 
 #[test]
@@ -3211,6 +3405,145 @@ fn retag_in_place_preserves_order_and_avoids_shifts() {
     let k3 = c.key(3).unwrap();
     assert!(c.nodes[k3 as usize].inline);
     assert!(c.nodes[k3 as usize].layout.is_none());
+}
+
+/// What the first commit mounts and reports for node 3 in a row, a `tag`:
+/// made one, or a view that becomes one in the same batch. `rare`: it has
+/// set one of the properties few nodes set before. `rtl`: the row lays out
+/// from right to left.
+fn mounted_as(tag: Tag, retagged: bool, rare: bool, rtl: bool) -> (Vec<String>, String) {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        web_views: false,
+        ..Default::default()
+    });
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(
+                2,
+                &[
+                    ("height", StyleValue::Number(50.0)),
+                    (
+                        "direction",
+                        StyleValue::Str(if rtl { "rtl" } else { "ltr" }),
+                    ),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: if retagged { Tag::View } else { tag },
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    if rare {
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 3,
+                prop: Prop::ParentCorners(true),
+            }],
+        );
+    }
+    let key = c.key(3).unwrap() as usize;
+    assert_eq!(retagged && !rare, retagged && c.nodes[key].rare.is_none());
+    if retagged {
+        assert!(c.retag(3, tag));
+        c.end_retags();
+    }
+    if shader_role(tag).is_some() {
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 3,
+                prop: Prop::ShaderSource(Some(
+                    "fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0.0, 1.0); }".into(),
+                )),
+            }],
+        );
+    }
+    let mut items: Vec<String> = c
+        .commit()
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|item| match item {
+            // Each source set has a revision of its own.
+            MountItem::Shader {
+                id,
+                layer: Some(layer),
+            } => {
+                let mut layer = (*layer).clone();
+                layer.source_revision = 0;
+                format!("Shader {id} {layer:?}")
+            }
+            item => format!("{item:?}"),
+        })
+        .collect();
+    items.sort();
+    (items, format!("{:?}", js_events(&mut c)))
+}
+
+/// A component's root makes its host's view a node of its kind: it has all
+/// that a node made of that kind starts with.
+#[test]
+fn a_retagged_view_mounts_what_a_node_made_of_its_kind_does() {
+    let mut differ = Vec::new();
+    for tag in [
+        Tag::View,
+        Tag::Text,
+        Tag::Image,
+        Tag::Scroll,
+        Tag::List,
+        Tag::Input,
+        Tag::Stack,
+        Tag::Screen,
+        Tag::Modal,
+        Tag::HeaderItem,
+        Tag::InputAccessory,
+        Tag::Canvas,
+        Tag::WebView,
+        Tag::Video,
+        Tag::Native,
+        Tag::Overlay,
+        Tag::Shader,
+        Tag::ShaderEffect,
+        Tag::ShaderTransition,
+        Tag::ScreenEffect,
+        Tag::ScreenTransition,
+        Tag::GpuView,
+    ] {
+        for (rare, rtl) in [(false, false), (true, false), (false, true), (true, true)] {
+            let made = mounted_as(tag, false, rare, rtl);
+            let retagged = mounted_as(tag, true, rare, rtl);
+            if made != retagged {
+                differ.push(format!(
+                    "{tag:?} (rare: {rare}, rtl: {rtl})\n  made:     {made:?}\n  retagged: {retagged:?}"
+                ));
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
 }
 
 #[test]

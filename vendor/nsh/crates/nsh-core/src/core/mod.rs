@@ -22,6 +22,7 @@ mod list;
 mod list_motion;
 mod lists;
 mod measure;
+use measure::PressTarget;
 mod mount;
 mod nodes;
 mod order;
@@ -37,6 +38,7 @@ mod scrollbars;
 mod selection_ends;
 mod services;
 mod shared;
+mod shared_layout;
 mod slots;
 mod sticky;
 mod style;
@@ -67,6 +69,8 @@ use std::{cmp::Reverse, collections::BinaryHeap, rc::Rc, sync::Arc};
 
 use taffy::{AvailableSpace, NodeId as LayoutId, Overflow, Position};
 
+#[doc(hidden)]
+pub use self::apply::{PropRuns, TakenOps};
 #[doc(hidden)]
 pub use self::components::set_part_requester;
 use self::{
@@ -108,6 +112,7 @@ type ZeroAdvanceKey = (
     bool,
     crate::style::FontVariant,
     crate::style::FontFeatureSettings,
+    crate::style::FontVariationSettings,
 );
 
 /// A font file registered while the WOFF decoder loads
@@ -202,6 +207,8 @@ mod dirty {
     /// Measure an input whose view is not made yet
     /// ([`super::Core::measure_input`]).
     pub(super) const INPUT_MEASURE: u32 = 1 << 21;
+    /// The screen's pending config changes its pop transition.
+    pub(super) const SCREEN_ANIMATION: u32 = 1 << 22;
 }
 
 /// A layout root other than the surface's: screens, modals and header
@@ -223,6 +230,10 @@ struct RootState {
     /// `ios={{ zoomTransition }}` (screens): the shared element key the
     /// page zooms from; [`ScreenConfig::zoom_source`] is resolved from it.
     zoom_transition: Option<std::sync::Arc<str>>,
+    /// The keys of the heroes on the page when its links were last looked
+    /// for (`animation="shared"` screens): a view of one of them changing
+    /// makes it look again ([`Core::hero_keys_changed`]).
+    hero_names: Vec<std::sync::Arc<str>>,
     /// Modal options (modals).
     modal: ModalConfig,
     /// `autoFocus={false}` (modals): opening it focuses no control in it
@@ -238,6 +249,9 @@ struct RootState {
     /// A leading, trailing or title header item laid out with no width: nothing
     /// of it shows, so the screen's options leave it out of the bar.
     empty: bool,
+    /// Whether an ancestor was `display: none` when the root was last laid out
+    /// (zeroing its frames in [`Core::emit_frames`]).
+    laid_out_hidden: bool,
     /// `nativeID` (input accessories).
     native_id: Option<Box<str>>,
     /// `statusBar` (screens and modals).
@@ -657,10 +671,20 @@ struct ShaderNode {
     overflow: Points,
     /// `renderScale` (`<Shader>`; `None`: 1).
     render_scale: Option<f32>,
+    /// `frameRate` for a fill's time-driven redraws, in Hz.
+    frame_rate: f32,
     /// `value` (transitions), and the one the transition last showed
     /// (`None` before the first: it starts no transition).
     value: Option<crate::shader::TransitionKey>,
     shown: Option<crate::shader::TransitionKey>,
+    /// The run the platform shows, if it may still go: the value it left,
+    /// when it started and for how long. A change back to that value turns
+    /// the run around (`MountItem::ShaderTransition::reverse`).
+    run: Option<(
+        crate::shader::TransitionKey,
+        crate::time::Instant,
+        std::time::Duration,
+    )>,
     /// `duration` in milliseconds (transitions).
     duration: Option<f32>,
     /// `fallback` (transitions).
@@ -1553,13 +1577,19 @@ struct TextContext<P> {
     /// In a scroll view's content far from its viewport, with no view yet
     /// (`cull.rs`): measured by an estimate, not typeset.
     deferred: bool,
-    /// Its size, minimum width, or baseline in the layout came from a
-    /// deferred estimate or omission (`cull.rs`): measured for real once
-    /// its view is made.
-    estimated: bool,
+    /// Earliest `commit_seq` (`> 0`) in which this text's size, minimum width,
+    /// or baseline in layout came from a deferred estimate or omission
+    /// (`cull.rs`); `0` when not estimated. Measured for real once its view is
+    /// made, and only anchors scroll views when estimated in an earlier commit.
+    estimated_at: u64,
     /// Last final layout sent to the platform and the content box it was
     /// made for (where in the view the text goes).
     laid_out: Option<LaidText>,
+    /// The content box of its view when [`Core::flush_text`] last placed it:
+    /// another one in the same frame (its padding or border changed) places
+    /// it again ([`Core::emit_frames_in`]). [`LaidText::content`] is where
+    /// its lines went, which can differ (`align-middle`, `text-nowrap`).
+    content_box: Bounds<Points>,
     /// The width of the content box its attachments are laid out in (that
     /// of its last final layout, [`Core::fit_attachments`]); `None` until
     /// it has one, when they take their max-content width.
@@ -1713,18 +1743,59 @@ impl<P> TextContext<P> {
             held: false,
             kept: false,
             deferred: false,
-            estimated: false,
+            estimated_at: 0,
             min_content: None,
             min_content_walk: None,
             field: None,
             cache: None,
             baseline: None,
             laid_out: None,
+            content_box: Bounds::default(),
             attachment_width: None,
             metadata_changed: false,
             pretty: None,
         }
     }
+    /// A context measuring as this one does, for a copy of its node laid
+    /// out at another size (`LayoutTree::copy_subtree`): what it measured
+    /// and how it is typeset, none of what was sent for its view.
+    fn copy_for_layout(&self) -> Self {
+        Self {
+            text: self.text.clone(),
+            alignments: self.alignments.clone(),
+            options: self.options,
+            spacers: self.spacers.clone(),
+            layout_hash: self.layout_hash,
+            prepared: self.prepared.clone(),
+            min_content: self.min_content,
+            min_content_walk: None,
+            field: self.field.as_deref().map(|f| Box::new(f.copy_for_layout())),
+            cache: self.cache,
+            baseline: self.baseline,
+            same_lines: self.same_lines,
+            no_ahead: self.no_ahead,
+            near_screen: self.near_screen,
+            held: false,
+            kept: false,
+            deferred: self.deferred,
+            estimated_at: self.estimated_at,
+            laid_out: None,
+            content_box: Bounds::default(),
+            attachment_width: self.attachment_width,
+            metadata_changed: false,
+            pretty: self.pretty.as_ref().map(|_| Box::new(Pretty::new())),
+        }
+    }
+
+    /// Records that this text used a deferred estimate in `commit_seq`,
+    /// preserving the earliest commit in which its layout was estimated.
+    #[inline]
+    pub(super) fn mark_estimated(&mut self, commit_seq: u64) {
+        if self.estimated_at == 0 {
+            self.estimated_at = commit_seq.max(1);
+        }
+    }
+
     /// Remount metadata in the same box, keeping any fitted font sizes.
     fn remount_metadata(
         &mut self,
@@ -1762,6 +1833,18 @@ enum LeafContext<P> {
     Image(Option<Size<Points>>),
     /// A registered native component's own size, once it reported one.
     Native(Option<Size<Points>>),
+}
+
+impl<P> LeafContext<P> {
+    /// A context measuring as this one does, for a copy of its node
+    /// ([`TextContext::copy_for_layout`]).
+    fn copy_for_layout(&self) -> Self {
+        match self {
+            LeafContext::Text(t) => LeafContext::Text(Box::new(t.copy_for_layout())),
+            LeafContext::Image(size) => LeafContext::Image(*size),
+            LeafContext::Native(size) => LeafContext::Native(*size),
+        }
+    }
 }
 
 /// A request for the JS runtime to render list items into cells.
@@ -2061,9 +2144,9 @@ pub struct Core<M: TextEngine> {
     /// its columns itself.
     cull_walking: bool,
     /// The long columns culling found in the scroll views' content, by
-    /// parent, as of [`Core::cull_epoch`] `columns_epoch` (`cull.rs`).
+    /// parent, invalidated locally when that parent or a direct child changes
+    /// (`cull.rs`).
     columns: rustc_hash::FxHashMap<Key, cull::Column>,
-    columns_epoch: u64,
     /// Raised when a property affecting [`Core::find_hit_child`] ordering or
     /// hit clipping (`zIndex`, `sticky`, `overflow_hidden`, `fixed_view`)
     /// changes without a [`Core::cull_epoch`] bump.
@@ -2083,6 +2166,9 @@ pub struct Core<M: TextEngine> {
     /// ids (a key may be another node's by now) and the size each had
     /// before it was last sized (`Core::size_placeholders`).
     placeholders: Vec<(Key, NodeId, Option<taffy::Size<taffy::Dimension>>)>,
+    /// Commit sequence in which each live `<Each>` placeholder was created,
+    /// for O(1) checks when sizing or replacing placeholders.
+    placeholder_born: rustc_hash::FxHashMap<NodeId, u64>,
     /// The placeholders whose rows JS is asked to render next
     /// ([`crate::element::JsEvent::Rows`]).
     asked_rows: Vec<NodeId>,
@@ -2223,8 +2309,11 @@ pub struct Core<M: TextEngine> {
     /// Lists whose laid-out content size changed and need an
     /// `onContentSizeChange` check at the end of the commit (reused buffer).
     list_content_changed: Vec<NodeId>,
-    /// Reused buffer of `(item index, cell)` for list updates.
-    cells_scratch: Vec<(u32, Key)>,
+    /// Inputs whose text or composition changed without triggering a relayout
+    /// and need an `onContentSizeChange` check in this commit (reused buffer).
+    input_content_changed: Vec<NodeId>,
+    /// Cell geometry by recycling slot, reused within one list update.
+    cells_scratch: Vec<Option<lists::CellGeometry>>,
     /// The list cells whose content waits for the app's render functions
     /// this round (sorted; [`Core::cells_awaiting_renders`]): not measured.
     awaiting_renders: Vec<Key>,
@@ -2339,6 +2428,9 @@ pub struct Core<M: TextEngine> {
     /// between them, is one change of `focus-within`, not a leave and a
     /// new enter.
     blur_held: bool,
+    /// The view the core blurred as it left the window, until it takes the
+    /// focus again (`classes::blur_detached_focus`).
+    blur_told: Option<NodeId>,
     /// The chain changed since the focus watches last looked
     /// (`ElementRef::on_focus_in`).
     focus_within_changed: bool,
@@ -2438,6 +2530,9 @@ pub struct Core<M: TextEngine> {
     /// between calls for its capacity.
     inheriting: Vec<(Key, Rc<Inherited>)>,
     queue: Vec<Key>,
+    /// Texts changed in this flush whose boxes may resize, with the width
+    /// each was last measured in (`Core::remeasure_changed_texts`).
+    remeasure: Vec<(LayoutId, Option<Option<f32>>)>,
     /// Parents whose children moved, each once: their children's positions
     /// are looked at before the next flush (`classes.rs` `flush_positions`),
     /// once however many joined or left.
@@ -2458,6 +2553,11 @@ pub struct Core<M: TextEngine> {
     /// `classes::ResolvedKey`).
     resolved_styles:
         rustc_hash::FxHashMap<classes::ResolvedKey, std::rc::Rc<classes::ResolvedClassStyle>>,
+    /// Set while a binding's new style is applied (`Patch::Style`): its
+    /// values change with every write (a position each frame), so they are
+    /// resolved without entering [`Self::resolved_styles`] or the lowered
+    /// style cache, which they would only churn.
+    restyling_bound: bool,
     /// Tests resolve every class style afresh, to compare with the cache.
     #[cfg(test)]
     resolve_uncached: bool,
@@ -2508,6 +2608,12 @@ pub struct Core<M: TextEngine> {
     /// The launch defaults were given to the first window that opened this
     /// run: a later window after every window closed is not the first.
     launch_defaults_applied: bool,
+    /// Content size override for the first `WindowKind::Normal` app window
+    /// opened this run ([`Core::__set_first_window_size`]): set by
+    /// `nsh test --target` when `open(entry, { width, height })` gave both
+    /// sides, overriding `<Window defaultSize>` and `nsh.json`'s
+    /// `window.defaultSize` unless the window restores kept bounds.
+    first_window_size: Option<Size<Points>>,
     /// The main window's placement is kept (nsh.json `window.restoreBounds`,
     /// [`Core::set_main_window`]).
     keep_main_placement: bool,

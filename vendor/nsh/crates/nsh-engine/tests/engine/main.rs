@@ -12,6 +12,7 @@ use nsh_core::MountBatch;
 use nsh_engine::MountSink;
 
 mod assets;
+mod base_writes;
 mod canvas;
 mod class_bench;
 mod clock;
@@ -45,6 +46,7 @@ mod list;
 mod list_bench;
 mod login_item;
 mod logs;
+mod media_session;
 mod menu_hold;
 mod native;
 mod net;
@@ -86,6 +88,7 @@ mod test_ui;
 mod theme;
 mod ui_scale;
 mod url_scheme;
+mod web_url_schemes;
 mod websocket;
 
 /// Hands the engine's batches to the test.

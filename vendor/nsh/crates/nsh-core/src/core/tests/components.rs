@@ -1,4 +1,3 @@
-
 use serde_json::json;
 
 use super::*;
@@ -2191,6 +2190,52 @@ fn nested_components_render_and_report_to_their_parent() {
     let mut shown = texts(&c.commit().unwrap());
     shown.sort();
     assert_eq!(shown, ["In 1", "outer 1"]);
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct ReactiveRootProps {
+    visible: crate::element::Prop<bool>,
+}
+
+#[component]
+fn ReactiveRoot(props: ReactiveRootProps) -> impl IntoElement {
+    view()
+        .h(px(80.0))
+        .inline_style(move || {
+            let display = if props.visible.get() {
+                taffy::Display::Flex
+            } else {
+                taffy::Display::None
+            };
+            crate::element::Style::default().with(
+                crate::StyleKey::Display,
+                crate::PropertyValue::Display(display),
+            )
+        })
+        .child(text("Body"))
+}
+
+#[test]
+fn app_style_update_preserves_reactive_root_inline_style() {
+    let mut c = mount_host::<ReactiveRoot>();
+    let padding = |left| style_op(2, &[("paddingLeft", StyleValue::Number(left))]);
+    assert_eq!(c.measure(2).unwrap().frame.size.height, px(0.0));
+
+    c.apply(padding(20.0)).unwrap();
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: rust_prop::<ReactiveRootProps>("visible", Some(json!(true))),
+    })
+    .unwrap();
+    c.commit().unwrap();
+    let body = child_ids(&c, 2)[0];
+    assert_eq!(c.measure(2).unwrap().frame.size.height, px(80.0));
+    assert_eq!(c.measure(body).unwrap().frame.origin.x, px(20.0));
+
+    c.apply(padding(48.0)).unwrap();
+    c.commit().unwrap();
+    assert_eq!(c.measure(2).unwrap().frame.size.height, px(80.0));
+    assert_eq!(c.measure(body).unwrap().frame.origin.x, px(48.0));
 }
 
 #[test]
@@ -6083,6 +6128,96 @@ fn virtual_lists_follow_their_end() {
     assert_eq!(scrolled(&c.commit().unwrap()), 0.0);
 }
 
+#[component]
+fn ToggleFollowEndChat() -> impl IntoElement {
+    let tall = signal(false);
+    let follow = signal(true);
+    view()
+        .flex_1()
+        .child(
+            view()
+                .h(px(20.0))
+                .on_press(move |_: &()| tall.update(|t| *t = !*t)),
+        )
+        .child(
+            view()
+                .h(px(20.0))
+                .on_press(move |_: &()| follow.update(|f| *f = !*f)),
+        )
+        .child(
+            list(20, move |at| {
+                view().h(move || {
+                    px(if tall.get() && at.is_last() {
+                        120.0
+                    } else {
+                        40.0
+                    })
+                })
+            })
+            .estimated_item_size(px(40.0))
+            .follow_end(move || follow.get().then_some(px(10.0)))
+            .flex_1(),
+        )
+}
+
+#[test]
+fn virtual_lists_toggle_follow_end_reactively() {
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<ToggleFollowEndChat>(|| ()));
+    let batch = c.commit().unwrap();
+    let list = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Create {
+                id,
+                kind: ViewKind::Scroll,
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("a list");
+    let buttons: Vec<NodeId> = batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let [grow_button, toggle_follow_button] = buttons[..] else {
+        panic!("expected two buttons, got {buttons:?}");
+    };
+    let scrolled = |batch: &MountBatch| -> f32 {
+        batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::ScrollBy { id, dy, .. } if *id == list => Some(dy.0),
+                _ => None,
+            })
+            .sum()
+    };
+
+    // Start at the end (20 rows of 40 in 440 points).
+    c.set_scroll_offset(list, point(px(0.0), px(800.0 - 440.0)), 0);
+    assert!(c.commit().is_none(), "every row is bound already");
+
+    // Disable follow_end reactively without remounting: growing the last row
+    // leaves the scroll offset alone.
+    assert!(c.component_event(toggle_follow_button, EventKind::Press, &EventPayload::None));
+    assert!(c.commit().is_some());
+    assert!(c.component_event(grow_button, EventKind::Press, &EventPayload::None));
+    assert_eq!(scrolled(&c.commit().unwrap()), 0.0);
+
+    // Shrink back, re-enable follow_end, and grow again: it follows the end.
+    assert!(c.component_event(grow_button, EventKind::Press, &EventPayload::None));
+    assert_eq!(scrolled(&c.commit().unwrap()), 0.0);
+    assert!(c.component_event(toggle_follow_button, EventKind::Press, &EventPayload::None));
+    assert!(c.commit().is_some());
+    assert!(c.component_event(grow_button, EventKind::Press, &EventPayload::None));
+    assert_eq!(scrolled(&c.commit().unwrap()), 80.0);
+}
+
 thread_local! {
     /// How many times `Opened` was made on this thread.
     static SETUPS: Cell<u32> = const { Cell::new(0) };
@@ -6204,6 +6339,121 @@ fn nested_lazy_children_close_together() {
     // And open again.
     assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
     assert_eq!(texts(&c.commit().unwrap()), ["deep"]);
+}
+
+/// A lazy component forwarding its children into a nested lazy component
+/// through an inner reactive region (`dynamic`).
+#[derive(Clone, Copy, PartialEq, Props)]
+struct WrappedDrawerProps {
+    #[prop(default)]
+    open: crate::element::Prop<bool>,
+    #[prop(lazy)]
+    children: crate::element::Prop<Children>,
+}
+
+#[component]
+fn WrappedDrawer(props: WrappedDrawerProps) -> impl IntoElement {
+    drawer()
+        .open(props.open)
+        .child(dynamic(move || props.children.get()))
+}
+
+#[test]
+fn nested_region_children_reset_on_close() {
+    let mut c = core();
+    let mut registry = Registry::new();
+    registry.register::<WrappedDrawer>();
+    c.set_components(registry);
+    let set_open = |v: bool| Op::SetProp {
+        id: 2,
+        prop: rust_prop::<WrappedDrawerProps>("open", Some(json!(v))),
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Component(std::any::type_name::<WrappedDrawer>().into()),
+            },
+            set_open(true),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let take_children_wanted = |c: &mut Core<_>| {
+        let mut events = Vec::new();
+        c.take_events(&mut events);
+        events.into_iter().find_map(|e| match e {
+            crate::element::JsEvent::Children { host: 2, wanted } => Some(wanted),
+            _ => None,
+        })
+    };
+    c.commit();
+    assert_eq!(
+        take_children_wanted(&mut c),
+        Some(true),
+        "opening places children and requests lazy JS children"
+    );
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 100,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 100,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+
+    // Closing collapses the outer lazy region and releases the inner dynamic region:
+    // `children_at` must reset to `Placement::None` so `wanted: false` fires and
+    // reopening does not log "a view places its children once".
+    apply(&mut c, vec![set_open(false)]);
+    c.commit();
+    assert_eq!(
+        c.components.instances[&2].children_at,
+        crate::core::components::Placement::None,
+        "children_at cleared when nested region holding Part::Children is released"
+    );
+    assert_eq!(
+        take_children_wanted(&mut c),
+        Some(false),
+        "closing notifies JS to drop lazy children"
+    );
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 2,
+            child: 100,
+        }],
+    );
+    c.commit();
+
+    // Reopening places children cleanly again.
+    apply(&mut c, vec![set_open(true)]);
+    c.commit();
+    assert_ne!(
+        c.components.instances[&2].children_at,
+        crate::core::components::Placement::None,
+        "reopening places children again"
+    );
+    assert_eq!(
+        take_children_wanted(&mut c),
+        Some(true),
+        "reopening requests lazy JS children again"
+    );
 }
 
 /// Pastes the clipboard's text when pressed, if it holds some.
@@ -7887,15 +8137,15 @@ fn UnavailableWeb() -> impl IntoElement {
     )
 }
 
-/// What [`UnavailableWeb`] shows once the core's events reached it,
+/// What `root` ([`UnavailableWeb`]) shows once the core's events reached it,
 /// on a platform that does (`platform`) or does not show web views.
-fn unavailable_web_with(platform: bool) -> Vec<String> {
+fn unavailable_web_with(root: &crate::element::Root, platform: bool) -> Vec<String> {
     let mut c = core();
     c.set_environment(crate::element::Environment {
         web_views: platform,
         ..Default::default()
     });
-    c.mount_root(&crate::element::Root::new::<UnavailableWeb>(|| ()));
+    c.mount_root(root);
     let mut shown = texts(&c.commit().unwrap());
     let mut events = Vec::new();
     c.take_events(&mut events);
@@ -7912,12 +8162,45 @@ fn unavailable_web_with(platform: bool) -> Vec<String> {
 
 #[test]
 fn a_web_view_where_the_platform_shows_none_fails_at_once() {
-    let shown = unavailable_web_with(false);
-    assert!(
-        shown.last().unwrap().starts_with("unavailable: "),
-        "{shown:?}"
-    );
-    assert_eq!(unavailable_web_with(true), ["waiting"]);
+    for root in [
+        crate::element::Root::new::<UnavailableWeb>(|| ()),
+        crate::element::Root::new::<UnavailableRootWeb>(|| ()),
+    ] {
+        let shown = unavailable_web_with(&root, false);
+        assert!(
+            shown.last().unwrap().starts_with("unavailable: "),
+            "{shown:?}"
+        );
+        assert_eq!(unavailable_web_with(&root, true), ["waiting"]);
+    }
+}
+
+thread_local! {
+    /// What [`UnavailableRootWeb`] shows.
+    static ROOT_WEB: Cell<Option<crate::element::Signal<String>>> = const { Cell::new(None) };
+}
+
+/// A web view as a component's root.
+#[component]
+fn RootWeb() -> impl IntoElement {
+    let heard = ROOT_WEB.get().unwrap();
+    web_view("https://example.com/")
+        .on_unavailable(move |message: &str| heard.set(format!("unavailable: {message}")))
+}
+
+/// [`RootWeb`] as the root of another component.
+#[component]
+fn NestedRootWeb() -> impl IntoElement {
+    root_web()
+}
+
+#[component]
+fn UnavailableRootWeb() -> impl IntoElement {
+    let heard = signal(String::from("waiting"));
+    ROOT_WEB.set(Some(heard));
+    view()
+        .child(text(move || heard.get()))
+        .child(nested_root_web())
 }
 
 /// A web view that says when its page's process ended.
@@ -8068,6 +8351,168 @@ fn a_shader_and_an_effect_report_their_first_frame_once_per_source() {
     assert_eq!(texts(&c.commit().unwrap()), ["ready 11"]);
 }
 
+thread_local! {
+    /// What the [`RootShader`]s made next draw as, and the value of the last
+    /// one made.
+    static ROOT_SHADER: Cell<fn() -> crate::element::ShaderView> = const { Cell::new(shader) };
+    static ROOT_VALUE: Cell<Option<crate::element::Signal<u64>>> = const { Cell::new(None) };
+}
+
+/// A component whose root is a shader element.
+#[component]
+fn RootShader() -> impl IntoElement {
+    let value = signal(0u64);
+    ROOT_VALUE.set(Some(value));
+    let program = crate::shader::Shader::compile(
+        "fn shade(uv: vec2f) -> vec4f { return vec4f(uv, nsh.progress, 1.); }",
+    )
+    .unwrap();
+    ROOT_SHADER.get()()
+        .source(program)
+        .value(move || crate::shader::TransitionKey::Number(value.get()))
+}
+
+/// [`RootShader`] in a view, and as the root of another component.
+#[component]
+fn RootShaderInView() -> impl IntoElement {
+    view().child(root_shader())
+}
+
+#[component]
+fn RootShaderAsRoot() -> impl IntoElement {
+    root_shader()
+}
+
+/// Every shader element, and the role its layer has.
+fn shader_elements() -> [(
+    fn() -> crate::element::ShaderView,
+    crate::shader::ShaderRole,
+); 5] {
+    use crate::shader::ShaderRole as R;
+    [
+        (shader, R::Fill),
+        (shader_effect, R::Effect),
+        (shader_transition, R::Transition),
+        (screen_effect, R::Screen),
+        (screen_transition, R::ScreenTransition),
+    ]
+}
+
+/// The layers `batch` mounts.
+fn layers(batch: &MountBatch) -> Vec<(NodeId, crate::shader::ShaderRole)> {
+    batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::Shader {
+                id,
+                layer: Some(layer),
+            } => Some((*id, layer.role)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_components_root_draws_as_any_shader_element() {
+    use crate::shader::ShaderRole as R;
+    let roots = [
+        crate::element::Root::new::<RootShader>(|| ()),
+        crate::element::Root::new::<RootShaderInView>(|| ()),
+        crate::element::Root::new::<RootShaderAsRoot>(|| ()),
+    ];
+    for (element, role) in shader_elements() {
+        for (at, root) in roots.iter().enumerate() {
+            ROOT_SHADER.set(element);
+            let mut c = core();
+            c.mount_root(root);
+            let batch = c.commit().unwrap();
+            let shown = layers(&batch);
+            let [(id, shown)] = shown[..] else {
+                panic!("{role:?} in root {at}: {shown:?}");
+            };
+            assert_eq!(shown, role, "root {at}");
+            // Only a transition runs when its value changes.
+            let value = ROOT_VALUE.get().unwrap();
+            {
+                let _entered = c.components.runtime.enter();
+                value.set(1);
+            }
+            let runs = c.commit().is_some_and(|batch| {
+                batch.items.iter().any(
+                    |item| matches!(item, MountItem::ShaderTransition { id: at, .. } if *at == id),
+                )
+            });
+            assert_eq!(
+                runs,
+                matches!(role, R::Transition | R::ScreenTransition),
+                "{role:?} in root {at}"
+            );
+        }
+    }
+}
+
+/// JS makes the host, and gives it a style: in the batch the component is
+/// made in, or in one sent before, where the host stays a view with the
+/// shader inside it.
+#[test]
+fn a_shader_root_draws_on_a_host_js_makes() {
+    for (element, role) in shader_elements() {
+        for sent in [false, true] {
+            ROOT_SHADER.set(element);
+            let mut c = core();
+            let mut registry = crate::element::Registry::new();
+            registry.register::<RootShader>();
+            c.set_components(registry);
+            apply(
+                &mut c,
+                vec![
+                    Op::Create {
+                        id: 2,
+                        tag: Tag::View,
+                    },
+                    Op::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                ],
+            );
+            if sent {
+                c.commit().unwrap();
+            }
+            apply(
+                &mut c,
+                vec![
+                    Op::SetProp {
+                        id: 2,
+                        prop: Prop::Component(std::any::type_name::<RootShader>().into()),
+                    },
+                    style_op(
+                        2,
+                        &[
+                            ("width", StyleValue::Number(40.0)),
+                            ("height", StyleValue::Number(30.0)),
+                        ],
+                    ),
+                ],
+            );
+            let batch = c.commit().unwrap();
+            let shown = layers(&batch);
+            let [(id, shown)] = shown[..] else {
+                panic!("{role:?}, sent {sent}: {shown:?}");
+            };
+            assert_eq!(shown, role);
+            assert_eq!(id != 2, sent, "{role:?}");
+            assert_eq!(
+                frame_of(&batch, 2).unwrap().size,
+                size_pt(40.0, 30.0),
+                "{role:?}, sent {sent}"
+            );
+        }
+    }
+}
+
 #[test]
 fn shaders_available_follows_what_the_platform_reports() {
     let mut c = core();
@@ -8090,17 +8535,12 @@ fn PathActions() -> impl IntoElement {
     view()
         .child(text(move || format!("paths {}", shown.get())))
         .child(view().h(px(10.0)).on_press(move |_: &()| {
-            let picked = pick_paths(
-                crate::file_dialog::OpenDialog::files()
-                    .multiple(true)
-                    .filter(crate::file_dialog::FileFilter::new(
-                        "Markdown",
-                        [".MD", "markdown"],
-                    )),
-            );
+            let picked = file_dialog()
+                .filter(FileFilter::new("Markdown", [".MD", "markdown"]))
+                .open_files();
             spawn(async move {
                 let picked = picked.await;
-                let paths = picked.as_ref().ok().cloned().flatten().unwrap_or_default();
+                let paths = picked.as_ref().ok().cloned().unwrap_or_default();
                 let trashed = match paths.first() {
                     Some(first) => Some(move_to_trash(first.clone()).await),
                     None => None,
@@ -8141,7 +8581,7 @@ fn file_requests(items: Vec<MountItem>) -> Vec<(u32, crate::file_dialog::FileReq
 
 #[test]
 fn the_platform_answers_file_requests() {
-    use crate::file_dialog::{FileFilter, FileRequest, OpenDialog};
+    use crate::file_dialog::{FileDialog, FileFilter, FileRequest, OpenDialogKind};
     let mut c = core();
     c.set_environment(crate::element::Environment {
         file_requests: true,
@@ -8149,9 +8589,9 @@ fn the_platform_answers_file_requests() {
     });
     let requests = file_requests(press_path_actions(&mut c));
     // The dialog gets the extensions as it takes them.
-    let expected = OpenDialog::files()
-        .multiple(true)
-        .filter(FileFilter::new("Markdown", ["md", "markdown"]));
+    let expected = FileDialog::new()
+        .filter(FileFilter::new("Markdown", ["md", "markdown"]))
+        .into_open_dialog(OpenDialogKind::Files, true);
     assert_eq!(requests.len(), 1);
     let (pick, request) = requests.into_iter().next().unwrap();
     assert_eq!(request, FileRequest::OpenDialog(expected));
@@ -8181,7 +8621,7 @@ fn the_platform_answers_file_requests() {
     assert_eq!(
         shown.last().unwrap(),
         &format!(
-            r#"paths Ok(Some({picked:?})) Some(Err("no trash on this volume")) Err("`notes.md` is not an absolute path")"#
+            r#"paths Ok({picked:?}) Some(Err("no trash on this volume")) Err("`notes.md` is not an absolute path")"#
         )
     );
 }
@@ -8212,7 +8652,7 @@ fn a_cancelled_dialog_is_no_error() {
     let shown = run_until(&mut c, |s| s.iter().any(|t| t.starts_with("paths O")));
     assert_eq!(
         shown.last().unwrap(),
-        r#"paths Ok(None) None Err("`notes.md` is not an absolute path")"#
+        r#"paths Ok([]) None Err("`notes.md` is not an absolute path")"#
     );
 }
 

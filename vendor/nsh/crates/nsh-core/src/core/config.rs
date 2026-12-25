@@ -57,6 +57,7 @@ impl<M: TextEngine> Core<M> {
             default_quit_mode: crate::desktop::QuitMode::Explicit,
             main_window_options: None,
             launch_defaults_applied: false,
+            first_window_size: None,
             keep_main_placement: false,
             main_shown: false,
             clipboard: None,
@@ -87,12 +88,12 @@ impl<M: TextEngine> Core<M> {
             cull_settled_holders: Vec::new(),
             cull_walking: false,
             columns: rustc_hash::FxHashMap::default(),
-            columns_epoch: 0,
             hit_epoch: 0,
             hit_columns: std::cell::RefCell::new(measure::HitColumns::default()),
             pace: pace::Pace::default(),
             list_motion: list_motion::ListMotion::default(),
             placeholders: Vec::new(),
+            placeholder_born: rustc_hash::FxHashMap::default(),
             asked_rows: Vec::new(),
             rust_rows: rustc_hash::FxHashMap::default(),
             rust_asked: Vec::new(),
@@ -143,6 +144,7 @@ impl<M: TextEngine> Core<M> {
             paced_scratch: Vec::new(),
             events: Vec::new(),
             list_content_changed: Vec::new(),
+            input_content_changed: Vec::new(),
             cells_scratch: Vec::new(),
             awaiting_renders: Vec::new(),
             root,
@@ -183,6 +185,7 @@ impl<M: TextEngine> Core<M> {
             focus_scratch: Vec::new(),
             focus_moved: false,
             blur_held: false,
+            blur_told: None,
             focus_within_changed: false,
             modality: None,
             focus_visible: false,
@@ -212,6 +215,7 @@ impl<M: TextEngine> Core<M> {
             shared_passes: None,
             inheriting: Vec::new(),
             queue: Vec::new(),
+            remeasure: Vec::new(),
             position_parents: Vec::new(),
             positional_parents: Default::default(),
             spacing_moved: Vec::new(),
@@ -219,6 +223,7 @@ impl<M: TextEngine> Core<M> {
             needs_layout: true,
             tailwind: Tailwind::new(),
             resolved_styles: rustc_hash::FxHashMap::default(),
+            restyling_bound: false,
             #[cfg(test)]
             resolve_uncached: false,
             class_env: ClassEnvironment::default(),
@@ -515,6 +520,20 @@ impl<M: TextEngine> Core<M> {
     #[doc(hidden)]
     pub fn __set_default_quit_mode(&mut self, mode: crate::desktop::QuitMode) {
         self.default_quit_mode = mode;
+    }
+
+    /// Overrides the content size of the first `WindowKind::Normal` app
+    /// window opened this run (unless it restores kept bounds), so
+    /// `nsh test --target` honors `open(entry, { width, height })` over
+    /// `<Window defaultSize>` and `nsh.json`'s `window.defaultSize`.
+    /// Test-harness plumbing, not app API.
+    #[doc(hidden)]
+    pub fn __set_first_window_size(&mut self, size: Size<Points>) {
+        self.first_window_size = (size.width.0.is_finite()
+            && size.height.0.is_finite()
+            && size.width.0 > 0.0
+            && size.height.0 > 0.0)
+            .then_some(size);
     }
 
     /// The main window's launch-time options (nsh.json `"window"`): its

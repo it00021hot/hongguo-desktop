@@ -3,12 +3,12 @@
 //! (`requires`) and the runtime parts it does not load without
 //! (`parts`), both worked out from what the bundle uses.
 //!
-//! - `requires`: each Rust nshm of the app's `nsh.lock` whose specifier, or
-//!   a submodule's under it, the bundle imports (every chunk), at the
-//!   locked version, the one the bundle was compiled against, or the
-//!   version the prebuilt runner links when it serves the nshm at a lower
-//!   one (`nsh-icon`, [`crate::runtime_nshm::runner_links`]), so the app's
-//!   build from that runner runs the package. TSX nshm are inside the
+//! - `requires`: each Rust nshm the app links ([`linked`]: those of its
+//!   `nsh.lock`, and those its crates link through their `Cargo.toml`
+//!   alone) whose specifier, or a submodule's under it, the bundle imports
+//!   (every chunk), at the locked version (for one linked through Cargo,
+//!   the version its set records, which its hosts report), the one the
+//!   bundle was compiled against. TSX nshm are inside the
 //!   bundle, and the app's own crate and the runtime's modules ship with
 //!   the host: none of them is listed. NSH's own nshm (`nsh-extra`,
 //!   [`crate::rust_app::OWN_NSHM`]) are not listed either: their version
@@ -17,8 +17,7 @@
 //!   the bundle imports it statically in any chunk, and optional when it
 //!   reaches it only with a literal `import()`: a static import fails the
 //!   load on a host without it, while `import()` rejects and the code goes
-//!   on. Only the nshm of `nsh.lock` are covered: one the app's crate links
-//!   through its `Cargo.toml` alone is not listed.
+//!   on.
 //! - `parts`: the parts a host reports (`nsh_engine::HOST_PARTS`)
 //!   whose modules the bundle imports
 //!   ([`native_features::imported_parts`]): those whose absence makes the
@@ -34,7 +33,10 @@
 //! to refuse the package when it loads it, with a clear error; listing
 //! more would refuse hosts that run it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use nsh_package::NshmRequirement;
 
@@ -65,9 +67,31 @@ impl Needs {
     }
 }
 
+/// The Rust nshm the app in `dir` links: its `nsh.lock`'s
+/// ([`crate::nshm::locked_rust`]), then those its crates link through
+/// Cargo alone ([`crate::rust_app::nshm_linked_through_cargo`], from the
+/// description of the app in `dir`). A host reports both kinds alike (each
+/// set records its crate), so a package lists both.
+pub(crate) fn linked(dir: &Path) -> anyhow::Result<Vec<LockedRust>> {
+    Ok(with_cargo(
+        crate::nshm::locked_rust(dir)?,
+        crate::rust_app::nshm_linked_through_cargo(dir)?,
+    ))
+}
+
+/// `locked` and those of `cargo` it does not name: an nshm both in the lock
+/// and a Cargo dependency is linked once.
+fn with_cargo(mut locked: Vec<LockedRust>, cargo: Vec<LockedRust>) -> Vec<LockedRust> {
+    for n in cargo {
+        if !locked.iter().any(|l| l.name == n.name) {
+            locked.push(n);
+        }
+    }
+    locked
+}
+
 /// What a package of a bundle that uses `uses` (`None`: not analyzed)
-/// needs, `linked` the Rust nshm the app's lock pins
-/// ([`crate::nshm::locked_rust`]).
+/// needs, `linked` the Rust nshm the app links ([`linked`]).
 pub(crate) fn needs(uses: Option<&nsh_bundler::NativeUse>, linked: &[LockedRust]) -> Needs {
     let Some(uses) = uses else {
         return Needs {
@@ -86,7 +110,7 @@ pub(crate) fn needs(uses: Option<&nsh_bundler::NativeUse>, linked: &[LockedRust]
         Some("the app loads modules by computed names, `import(name)`")
     } else if whole(nsh_base::SPECIFIER) {
         Some("the app takes nsh/base whole (`import * as`, `import(\"nsh/base\")`)")
-    } else if whole(crate::runtime_nshm::EXTRA_SPECIFIER) {
+    } else if whole(crate::native_features::EXTRA_SPECIFIER) {
         Some("the app takes nsh-extra whole (`import * as`, `import(\"nsh-extra\")`)")
     } else {
         None
@@ -120,19 +144,10 @@ fn requires(
         .filter(|n| !OWN_NSHM.contains(&n.name.as_str()))
         .filter_map(|n| {
             let statically = *found.get(n.name.as_str())?;
-            let requirement = NshmRequirement::new(version(n)).optional(!statically);
+            let requirement = NshmRequirement::new(n.version.clone()).optional(!statically);
             Some((n.name.clone(), requirement))
         })
         .collect()
-}
-
-/// The version a package requires of `n`: the locked one, or the prebuilt
-/// runner's when that runner serves `n` at a lower one.
-fn version(n: &LockedRust) -> String {
-    match crate::runtime_nshm::runner_links(&n.name, n.source.as_deref(), &n.version) {
-        Some(runner) if !nsh_package::version_at_least(runner, &n.version) => runner.to_owned(),
-        _ => n.version.clone(),
-    }
 }
 
 /// The native modules `uses` imports that are neither the runtime's nor
@@ -300,6 +315,111 @@ mod tests {
         assert!(names(&needs(Some(&other), &linked)).is_empty());
     }
 
+    /// An nshm the app's crates link through Cargo alone is required as a
+    /// locked one is, at the version its set records; one the lock pins too
+    /// keeps the lock's, and NSH's own stay out.
+    #[test]
+    fn nshm_linked_through_cargo_are_required_too() {
+        let cargo = |name: &str, version: &str, module: &str| LockedRust {
+            name: name.into(),
+            version: version.into(),
+            source: None,
+            module: module.into(),
+            dir: None,
+            commit: None,
+        };
+        let linked = with_cargo(
+            app(),
+            vec![
+                cargo("acme-charts", "2.0.1", "acme/charts"),
+                cargo("acme-ui", "0.3.9", "acme/ui"),
+                cargo("nsh-extra", "0.8.1", "nsh-extra"),
+            ],
+        );
+        assert_eq!(
+            linked.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+            [
+                "acme-gauge",
+                "acme-maps",
+                "acme-ui",
+                "nsh-extra",
+                "acme-charts"
+            ]
+        );
+        let uses = bundle(
+            "import { Chart } from 'acme/charts'; import { Grid } from 'acme/ui/grid'; \
+             import { speak } from 'nsh-extra'; Chart; Grid; speak;",
+        );
+        let n = needs(Some(&uses), &linked);
+        assert_eq!(names(&n), ["acme-charts", "acme-ui"]);
+        assert_eq!(n.requires["acme-charts"], NshmRequirement::new("2.0.1"));
+        assert_eq!(n.requires["acme-ui"], NshmRequirement::new("0.3.4"));
+        // An app whose crates link none through Cargo: the lock's alone.
+        assert_eq!(with_cargo(app(), Vec::new()), app());
+    }
+
+    /// `linked` takes the nshm an app's crates link through Cargo from the
+    /// description of the app in the directory it is given: an extension's
+    /// host (`nsh publish --extension --app <dir>`), not another app this
+    /// process described, which may have been described after it. An app
+    /// without crates of its own links none and is not described.
+    #[test]
+    fn nshm_linked_through_cargo_are_those_of_the_app_in_dir() {
+        let root = std::env::temp_dir().join(format!("nsh-requires-cargo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let app = |name: &str, config: serde_json::Value| {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("nsh.json"), config.to_string()).unwrap();
+            dir
+        };
+        let cargo = |name: &str, version: &str, module: &str| LockedRust {
+            name: name.into(),
+            version: version.into(),
+            source: None,
+            module: module.into(),
+            dir: None,
+            commit: None,
+        };
+        // The host's crate depends on `acme-charts` in its `Cargo.toml`
+        // alone (no `nsh.lock`); another app, described after it, on
+        // `acme-ui`. Each is recorded as describing it records it.
+        let host = app(
+            "host",
+            serde_json::json!({
+                "id": "com.example.host",
+                "rust": "native",
+                "extensions": { "api": "1.0", "roots": [] }
+            }),
+        );
+        let other = app("other", serde_json::json!({ "rust": "native" }));
+        crate::rust_app::set_cargo_nshm(
+            &dunce::canonicalize(&host).unwrap(),
+            vec![cargo("acme-charts", "2.0.1", "acme/charts")],
+        );
+        crate::rust_app::set_cargo_nshm(
+            &dunce::canonicalize(&other).unwrap(),
+            vec![cargo("acme-ui", "0.3.9", "acme/ui")],
+        );
+        let host_linked = linked(&host).unwrap();
+        assert_eq!(host_linked, [cargo("acme-charts", "2.0.1", "acme/charts")]);
+        assert_eq!(
+            linked(&other).unwrap(),
+            [cargo("acme-ui", "0.3.9", "acme/ui")]
+        );
+        // The extension's import of the host's Cargo-linked nshm is a
+        // requirement at the version its set records.
+        let uses = bundle("import { Chart } from 'acme/charts'; Chart;");
+        let n = needs(Some(&uses), &host_linked);
+        assert_eq!(names(&n), ["acme-charts"]);
+        assert_eq!(n.requires["acme-charts"], NshmRequirement::new("2.0.1"));
+        // No crates of its own, or no app: none, with nothing to describe.
+        let plain = app("plain", serde_json::json!({ "id": "com.example.plain" }));
+        assert!(linked(&plain).unwrap().is_empty());
+        assert!(linked(&root.join("missing")).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// NSH's own nshm go with the runtime's version: never required, and
     /// their modules are parts.
     #[test]
@@ -411,48 +531,6 @@ mod tests {
         // A lazy chunk that imports it statically makes it required.
         uses.merge(&bundle("import { Pay } from 'acme/pay'; Pay;"));
         assert!(!needs(Some(&uses), &linked).requires["acme-pay"].optional);
-    }
-
-    /// An nshm the prebuilt runner serves is required at most at the
-    /// version that runner links: the app's macOS build from it runs the
-    /// package even when the lock pins a newer patch.
-    #[test]
-    fn an_nshm_the_runner_serves_is_required_at_most_at_its_version() {
-        let lock = |version: &str, source: &str| {
-            locked(
-                "icon",
-                serde_json::json!({ "dependencies": { "nsh-icon": "^0.2" } }),
-                serde_json::json!({ "version": 2, "packages": [
-                    { "name": "nsh-icon", "version": version, "source": source,
-                      "module": "nsh-icon" }
-                ] }),
-            )
-        };
-        let uses = bundle("import { Icon } from 'nsh-icon'; Icon;");
-        let required =
-            |linked: &[LockedRust]| needs(Some(&uses), linked).requires["nsh-icon"].clone();
-        let runner =
-            crate::runtime_nshm::runner_links("nsh-icon", Some("crates.io"), "0.2.0").unwrap();
-        // Newer than the runner's: the runner's.
-        assert_eq!(
-            required(&lock("0.2.999", "crates.io")),
-            NshmRequirement::new(runner)
-        );
-        // Not newer: the locked one.
-        assert_eq!(
-            required(&lock("0.2.0", "crates.io")),
-            NshmRequirement::new("0.2.0")
-        );
-        // A version or a source the runner does not serve: the locked one.
-        assert_eq!(
-            required(&lock("0.3.1", "crates.io")),
-            NshmRequirement::new("0.3.1")
-        );
-        let git = "git+https://github.com/acme/nsh-icon?tag=v0.2.999";
-        assert_eq!(
-            required(&lock("0.2.999", git)),
-            NshmRequirement::new("0.2.999")
-        );
     }
 
     /// The native modules that are neither the runtime's nor NSH's own

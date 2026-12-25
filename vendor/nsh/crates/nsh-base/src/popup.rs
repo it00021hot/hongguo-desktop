@@ -13,7 +13,8 @@
 //! pointer, with cascading submenus, and a press outside closes a popup and
 //! goes on to what is under it; on phones and tablets a menu is a sheet at
 //! the bottom of the screen whose submenus replace its items (a tablet in a
-//! regular width shows the desktops' popup: `menu.rs`'s `as_sheet`), and a
+//! regular width and a foldable iPhone's inner screen show the desktops'
+//! popup: `menu.rs`'s `as_sheet`), and a
 //! press outside a popup only closes it (a transparent backdrop takes it).
 //! A menu and a dropdown take the app's `presentation`
 //! ([`crate::MenuPresentation`]) over that: a host's convention may want
@@ -330,6 +331,41 @@ pub(crate) fn note_focus_origin(open: impl Fn() -> bool + 'static, trigger: Elem
     });
 }
 
+/// Whether a popup or sheet closing gives the keyboard focus back to its
+/// trigger. Always on the desktops. On a touch screen only when a hardware
+/// keyboard gave the last input: its focus would otherwise be gone with the
+/// view it was on, and its next key would start over at the first stop on
+/// screen, while a finger's press asks for no focus on the trigger.
+pub(crate) fn gives_focus_back() -> bool {
+    is_desktop() || untracked(input_modality) == Some(nsh_core::platform::InputModality::Keyboard)
+}
+
+/// [`PopupPresence::focus_back_on_close`] for `surface`, a popup's or a
+/// sheet's part.
+pub(crate) fn focus_back_on_close(
+    surface: ElementRef,
+    open: impl Fn() -> bool + 'static,
+    back: impl Fn(bool) + 'static,
+) {
+    let inside = stored(false);
+    surface.on_focus_in(move || {
+        inside.replace(true);
+    });
+    surface.on_focus_out(move || {
+        inside.replace(false);
+    });
+    let was = stored(false);
+    effect(move || {
+        let now = open();
+        // Not cleared here: the focus watch says when the focus leaves,
+        // the part's removal on close included.
+        if was.replace(now) && !now {
+            let inside = inside.get();
+            untracked(|| back(inside));
+        }
+    });
+}
+
 /// A popup's presence (`Popover`'s, `HoverCard`'s, a desktop menu's and
 /// its submenus', `Tooltip`'s, a desktop dropdown's), as a toast's `transitionStatus` and Base UI's
 /// `data-starting-style` / `data-ending-style`: opened, it is mounted with
@@ -495,23 +531,7 @@ impl PopupPresence {
         open: impl Fn() -> bool + 'static,
         back: impl Fn(bool) + 'static,
     ) {
-        let inside = stored(false);
-        self.popup.on_focus_in(move || {
-            inside.replace(true);
-        });
-        self.popup.on_focus_out(move || {
-            inside.replace(false);
-        });
-        let was = stored(false);
-        effect(move || {
-            let now = open();
-            // Not cleared here: the focus watch says when the focus leaves,
-            // the popup part's removal on close included.
-            if was.replace(now) && !now {
-                let inside = inside.get();
-                untracked(|| back(inside));
-            }
-        });
+        focus_back_on_close(self.popup, open, back);
     }
 
     /// Makes `overlay` its popup part: the ref its exit waits for, its
@@ -903,7 +923,12 @@ pub(crate) struct Presence {
     /// component puts it (its trigger, unless what closed it took the
     /// focus elsewhere: [`ElementRef::focus_back`]).
     pub(crate) back: Rc<dyn Fn(ElementRef)>,
+    /// As a popup: the popup was placed (`Overlay::on_position`).
+    pub(crate) position: Option<OnPosition>,
 }
+
+/// What a popup is told when it is placed (`Overlay::on_position`).
+pub(crate) type OnPosition = Rc<dyn Fn(&OverlayPosition)>;
 
 /// Whether a dropdown is a sheet at the bottom of the screen for
 /// `presentation`: by default on every touch screen (phones and tablets
@@ -917,13 +942,12 @@ fn dropdown_is_sheet(presentation: MenuPresentation) -> bool {
     }
 }
 
-/// A dropdown while it is open (`Select`'s list, `DatePicker`'s calendar):
-/// a popup anchored to the trigger `anchor` names, `width` wide (the
-/// trigger's, once it is laid out: a list, as shadcn/ui's and
-/// `gpui-component`'s, unless the app's popup style sets a width) or at
-/// least that wide (`fit`: a calendar, as wide as it needs), never past the
-/// room on its side; or a sheet at the bottom over a backdrop, as the
-/// frame's `presentation` has it ([`dropdown_is_sheet`]). It holds what
+/// A dropdown while it is open (`Select`'s and `Combobox`'s list,
+/// `DatePicker`'s calendar): a popup anchored to the trigger `anchor`
+/// names, at least `width` wide (the trigger's, once it is laid out) and as
+/// wide as its content needs up to the room on its side, unless the app's
+/// popup style sets its width; or a sheet at the bottom over a backdrop, as
+/// the frame's `presentation` has it ([`dropdown_is_sheet`]). It holds what
 /// `content` makes (`true` in a sheet). The popup comes in and goes with
 /// the app's transitions between its look and its states' looks
 /// ([`PopupPresence`]), the sheet with its motion.
@@ -935,7 +959,6 @@ fn dropdown_is_sheet(presentation: MenuPresentation) -> bool {
 pub(crate) fn dropdown(
     anchor: ElementRef,
     width: Signal<Option<Points>>,
-    fit: bool,
     cover: Option<Cover>,
     frame: DropdownFrame,
     presence: Presence,
@@ -978,7 +1001,6 @@ pub(crate) fn dropdown(
                 sheet,
                 anchor,
                 width,
-                fit,
                 cover,
                 frame,
                 presence.clone(),
@@ -992,12 +1014,10 @@ pub(crate) fn dropdown(
 }
 
 /// [`dropdown`] as a sheet or as a popup.
-#[allow(clippy::too_many_arguments)]
 fn presented(
     sheet: bool,
     anchor: ElementRef,
     width: Signal<Option<Points>>,
-    fit: bool,
     cover: Option<Cover>,
     frame: DropdownFrame,
     presence: Presence,
@@ -1005,6 +1025,7 @@ fn presented(
 ) -> AnyElement {
     let open = presence.open.clone();
     let motion = SheetMotion::new(move || sheet && open(), || Placement::Bottom);
+    let is_open = presence.open.clone();
     // The popup waits for the trigger's first layout: open at first
     // (`defaultOpen`), it would be made before the trigger is (a slot is
     // filled after the first render) and placed against nothing.
@@ -1039,11 +1060,11 @@ fn presented(
     // The keyboard focus goes back as the popup closes, not once it is
     // gone: on its way out it takes no presses, nor keys. Only a popup
     // that was made: one closed before the trigger's first layout never
-    // took the focus, so it has none to give back. A sheet on the desktops
-    // (the app's `presentation`) gives it back too, for a keyboard user;
-    // on a touch screen a sheet leaves it, as it always did.
+    // took the focus, so it has none to give back. A sheet gives it back
+    // too, for a keyboard user; on a touch screen it leaves it after a
+    // finger's press ([`gives_focus_back`]).
     let panel = element_ref();
-    if !sheet || is_desktop() {
+    {
         let open = presence.open.clone();
         let back = presence.back.clone();
         let made = stored(false);
@@ -1053,7 +1074,7 @@ fn presented(
                 if (sheet && motion.shown.get()) || (!sheet && popup.mounted()) {
                     made.replace(true);
                 }
-            } else if made.replace(false) {
+            } else if made.replace(false) && (!sheet || gives_focus_back()) {
                 untracked(|| back(from));
             }
         });
@@ -1084,6 +1105,7 @@ fn presented(
         };
         if sheet {
             let dismiss = presence.dismiss.clone();
+            let is_open = is_open.clone();
             let backdrop = overlay()
                 .inset_0()
                 .bind_opacity(&motion.fade)
@@ -1106,36 +1128,47 @@ fn presented(
                 .bind_translate_y(&motion.y)
                 .on_layout(move |frame: &Bounds<Points>| motion.laid_out(frame.size))
                 .on_cancel(cancel)
+                // On its way out, Escape and back go to what is under it,
+                // as with a popup's (`PopupPresence::part`).
+                .closing(move || !is_open())
                 .children(content);
             return vec![backdrop.into_element(), panel.into_element()];
         }
-        let room = signal(None::<Points>);
+        let room = signal(None::<Size<Points>>);
         let dismiss = presence.dismiss.clone();
-        // A terminal's trigger is only as wide as its value: a list there
-        // is at least that wide, so its rows keep what is beside their
-        // titles (the chosen item's mark).
-        let terminal = crate::terminal::is_terminal();
-        let fit = fit || terminal;
+        let placed = presence.position.clone();
         // A terminal draws a popup's line a Cell outside its box on each
         // side (the core places it with that frame): the list there is two
         // Cells narrower than the trigger, so its frame, lines included,
         // runs from the trigger's first column to its last, whichever side
         // it is aligned on.
-        let ring = if terminal {
+        let ring = if crate::terminal::is_terminal() {
             crate::terminal::cell_width() * 2.0
         } else {
             Points::ZERO
         };
+        // The room it has; until the core says where it went, the window's
+        // size.
+        let room_w = move || room.get().map_or_else(|| window().width, |r| r.width);
+        let room_h = move || room.get().map_or_else(|| window().height, |r| r.height);
         let least = move || {
             let width = width.get().unwrap_or_default();
-            if width > ring {
+            let width = if width > ring {
                 width - ring
             } else {
                 Points::ZERO
-            }
+            };
+            // A minimum wins over a maximum.
+            width.min(room_w())
         };
+        // At least as wide as the trigger, and as wide as its content up to
+        // the room. Set before the part takes the app's style, which then
+        // wins (#7287).
+        let sized = overlay()
+            .min_w(move || Length::from(least()))
+            .max_w(move || Length::from(room_w()));
         let popup = popup
-            .part(overlay())
+            .part(sized)
             // The trigger itself: in a TSX app the app's element, whose
             // box is what shows (not the slot's view, which a column
             // stretches).
@@ -1144,13 +1177,6 @@ fn presented(
             .align(frame.align)
             .offset(frame.offset)
             .margin(frame.margin)
-            // A list as wide as the trigger, unless the app's popup style
-            // sets a width (`gpui-component`'s `menu_width`); a calendar
-            // at least that wide.
-            .when(fit, |p| p.min_w(move || Length::from(least())))
-            .when(!fit, |p| {
-                p.w(move || Length::from(width.get().unwrap_or_default()))
-            })
             // A view inside over the trigger (a select's selected item);
             // on a side of it while there is none.
             .when_some(cover, |p, cover| {
@@ -1161,8 +1187,19 @@ fn presented(
             // first layout already gives the rows a viewport to
             // virtualize against (unbounded, a list of thousands would
             // make every row).
-            .max_h(move || Length::from(room.get().unwrap_or_else(|| window().height)))
-            .on_position(move |p: &OverlayPosition| room.set(Some(p.available.height)))
+            .max_h(move || Length::from(room_h()))
+            .on_position(move |p: &OverlayPosition| {
+                // On the trigger's left or right it may go over the trigger
+                // rather than be narrower than it needs.
+                let width = match p.placement.is_horizontal() {
+                    true => window().width,
+                    false => p.available.width,
+                };
+                room.set(Some(size(width, p.available.height)));
+                if let Some(placed) = &placed {
+                    placed(p);
+                }
+            })
             .on_press_outside(move |_: &Point<Points>| dismiss(OpenChangeReason::PressOutside))
             .on_cancel(cancel)
             .children(content);

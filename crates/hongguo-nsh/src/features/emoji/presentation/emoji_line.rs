@@ -29,12 +29,12 @@ pub(crate) fn mount(
                 return;
             }
             let state = session.state();
-            let Some(caret) = session.coords_at_pos(state.selection().head()) else {
+            let Some(caret) = session.coords_at_pos(state.selection().head(), 1) else {
                 return;
             };
             let old = offset.get_untracked();
             let inset = session
-                .coords_at_pos(1)
+                .coords_at_pos(1, 1)
                 .map_or(px(0.0), |first| first.origin.x.max(px(0.0)));
             let left = (caret.origin.x - inset).max(px(0.0));
             let right = caret.origin.x + caret.size.width + inset;

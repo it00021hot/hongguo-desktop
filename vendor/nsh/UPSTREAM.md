@@ -2,9 +2,9 @@
 
 Source: https://github.com/longbridge/nsh
 
-Release: v0.10.1
+Release: v0.11.0
 
-Commit: b799cb02bf7b01ffec81b2d2df6b42fee56f9b74
+Commit: 02c8f4fbae450c705340178e1ce34e49a44961c8
 
 The source snapshot keeps all upstream crates, workspace metadata and licenses,
 compile-time fixtures, and workspace member examples. The website and unrelated
@@ -43,10 +43,10 @@ on scRGB output via `output::sdr_bitmap`. Their bitmap cache tracks the device,
 mode and SDR white level, and charges the larger GPU format when first used.
 Keep the image conversion when refreshing the Windows renderer.
 
-macOS packaging signs nested `*.dylib` files inside the app bundle before
-signing the bundle itself, because `nativeHost` stage injects unsigned media
-libraries into `Contents/Frameworks`. Remove this when upstream signs nested
-code before `codesign --verify --deep --strict`.
+The macOS native media library is generated into the app's `macos-assets`
+directory by `nativeHost` build and declared through NSH 0.11 `macos.assets`.
+Upstream copies it into the bundle's signed assets and signs it with the app
+identity; the former local recursive `*.dylib` signing patch is retired.
 Android additionally exposes a
 conservative `SurfaceComposition.supports(View)` admission check: separate HDR
 surfaces are excluded under Canvas shaders/transitions, masks, rounded ancestor clipping,
@@ -83,7 +83,7 @@ directory; staging runs before desktop archives or Apple signing. Android uses
 the supplied dex/library directory and its optional manifest/resources/assets, while
 NSH still assembles, aligns and signs APK/AAB output. `android.activity` selects
 the embedding activity. Missing outputs or ABIs are fatal. This project-specific
-extension is not part of upstream 0.10.1; users must build this CLI. It preserves
+extension is not part of upstream 0.11.0; users must build this CLI. It preserves
 custom JNI components and static-codec relinking without maintaining a second
 packager or production signing pipeline. `android.abis` supplies the default ABI
 list and `nativeHost.displayNames` holds localized product names; UI catalogs and
@@ -103,8 +103,7 @@ retaining the executable, install directory and AppId. Upgrades check each short
 target before replacing it or removing a legacy shortcut. Shortcuts use a content-addressed
 icon included in both Windows installers and update archives.
 
-Desktop pointer presses release a control's keyboard focus when they land on
-plain content outside it. macOS returns the responder to the current window's
-root, and Windows clears the focus recorded for that window. Text selection and
-hosted editors retain their pointer handling.
-
+Windows pointer presses release a control's keyboard focus when they land on
+plain content outside it and clear the focus recorded for that window. Text
+selection and hosted editors retain their pointer handling. The macOS focus
+patch is retired in favor of NSH 0.11's selection and focus handling.

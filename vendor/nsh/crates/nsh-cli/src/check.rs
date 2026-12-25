@@ -290,19 +290,17 @@ pub(crate) fn warn_locales(entry: &Path) {
     }
 }
 
-/// Warns of each unknown class in the static `class`, `classList` and
-/// `contentContainerClass` values of the app's TSX and JSX modules, with
-/// its position, as building the app does: the type check takes any
-/// string (#5123).
-pub(crate) fn warn_classes(entry: &Path) {
+/// Checks static Tailwind classes and WGSL sources in TSX and JSX.
+/// TypeScript accepts any string for both.
+pub(crate) fn warn_jsx(entry: &Path) {
     let app = nsh_bundler::app_dir::app_dir_of(entry);
     let root = match entry.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
-    match nsh_bundler::unknown_classes(&app, root) {
+    match nsh_bundler::internal::check_jsx(&app, root, Some(nsh_core::shader::Shader::compile)) {
         Ok(found) => {
-            for u in found {
+            for u in found.unknown_classes {
                 let text = format!(
                     "{}:{}:{}: unknown class `{}`",
                     u.file, u.line, u.column, u.class
@@ -314,9 +312,59 @@ pub(crate) fn warn_classes(entry: &Path) {
                     text,
                 );
             }
+            for shader in found.invalid_shaders {
+                let message = format!("invalid WGSL shader: {}", shader.error);
+                let text = format!(
+                    "{}:{}:{}: {message}",
+                    shader.file, shader.line, shader.column
+                );
+                warning(
+                    Diagnostic::warning("nsh-invalid-shader", "nsh")
+                        .at(&shader.file, Some((shader.line, shader.column)))
+                        .message(message),
+                    text,
+                );
+            }
         }
         Err(err) => crate::ui::warn(err),
     }
+}
+
+/// Warns when the app's `nsh.json` accepts versions of a Rust nshm older
+/// than the lowest that has what the app uses of it, by the API record the
+/// nshm ships, and of a Git nshm locked at a commit that is not its
+/// version's tag ([`crate::nshm_api::check_dependencies`]). The app is
+/// bundled for it only when an nshm ships a record.
+pub(crate) fn warn_nshm_api(entry: &Path) -> anyhow::Result<()> {
+    let app = nsh_bundler::app_dir::app_dir_of(entry);
+    let linked = crate::nshm::locked_rust(&app)?;
+    if linked.is_empty() {
+        return Ok(());
+    }
+    let found = crate::nshm_api::check_dependencies(&app, &linked, || {
+        // A Rust app has no bundle.
+        if crate::rust_app::is_root(entry) {
+            return None;
+        }
+        match crate::build::native_use(entry) {
+            Ok(uses) => Some(uses),
+            // The type check reports what fails to build.
+            Err(e) => {
+                crate::ui::debug(format!(
+                    "the nshm requirements are not checked: {:#}",
+                    e.into_error(entry)
+                ));
+                None
+            }
+        }
+    })?;
+    for w in found {
+        warning(
+            Diagnostic::warning(w.code, "nsh").at("nsh.json", None),
+            w.message,
+        );
+    }
+    Ok(())
 }
 
 /// Warns about each `capabilities.fs` root of the app's `nsh.json` that
@@ -409,6 +457,9 @@ pub(crate) struct Diagnostic {
     /// The file, relative to the app's directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) file: Option<String>,
+    /// The field the `nsh.json` parser ignored, such as `web.connect[1]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
     /// 1-based line and column in [`Self::file`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) line: Option<usize>,
@@ -424,6 +475,7 @@ impl Diagnostic {
             severity,
             source,
             file: None,
+            path: None,
             line: None,
             column: None,
             message: String::new(),
@@ -463,8 +515,7 @@ struct Report {
 static REPORT: Mutex<Option<Report>> = Mutex::new(None);
 
 /// Collects the check's findings from now on instead of printing them,
-/// the warnings any step gives through `ui::warn` too (the manifest's),
-/// for [`finish`].
+/// including warnings any step gives through `ui::warn`, for [`finish`].
 pub(crate) fn collect() {
     *REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Report {
         root: None,
@@ -490,6 +541,18 @@ fn set_root(dir: &Path) {
             .root
             .get_or_insert_with(|| dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_owned()));
     }
+}
+
+/// What `nsh.json` left out, with the field when the parser supplied it.
+pub(crate) fn warn_manifest(text: String, field: Option<(String, &'static str)>) {
+    let diagnostic = match field {
+        Some((path, code)) => Diagnostic {
+            path: Some(path),
+            ..Diagnostic::warning(code, "nsh").at("nsh.json", None)
+        },
+        None => Diagnostic::warning("nsh-warning", "nsh"),
+    };
+    warning(diagnostic, text);
 }
 
 /// A warning: `diagnostic` (saying `text` unless it has a message of its

@@ -59,6 +59,8 @@ struct HarnessProps {
     loading: bool,
     /// Start with no items (`f7` loads a remote result `Zig`).
     empty_items: bool,
+    /// Custom items; defaults to [`tags`].
+    items: Option<Vec<SelectItem>>,
 }
 
 fn props() -> HarnessProps {
@@ -79,6 +81,7 @@ fn props() -> HarnessProps {
         filterable: true,
         loading: false,
         empty_items: false,
+        items: None,
     }
 }
 
@@ -129,7 +132,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let items = signal(if props.empty_items {
         Vec::new()
     } else {
-        tags()
+        props.items.clone().unwrap_or_else(tags)
     });
     on_key("f7", move |_| {
         items.set(vec![SelectItem::new("zig", "Zig")]);
@@ -1639,4 +1642,432 @@ fn empty_shows_while_nothing_matches_but_not_while_loading() {
     app.key("f7");
     app.see("Zig");
     assert!(!app.shows("No results"));
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct ComboboxWidthProps {
+    items: Vec<SelectItem>,
+    field_width: f32,
+    popup_class: Option<String>,
+}
+
+#[component]
+fn ComboboxWidthHarness(props: ComboboxWidthProps) -> impl IntoElement {
+    let mut el = combobox()
+        .items(props.items.clone())
+        .default_open(true)
+        .accessibility_label("Model")
+        .w(px(props.field_width))
+        .h(px(30.0));
+    if let Some(class) = props.popup_class.clone() {
+        el = el.popup_class(SharedString::from(class));
+    }
+    view().pt(px(100.0)).pl(px(40.0)).child(el)
+}
+
+fn combobox_popup_width(
+    props: ComboboxWidthProps,
+    viewport: Size<Points>,
+    wait_for: &str,
+) -> Bounds<Points> {
+    let frames = Arc::new(Mutex::new(std::collections::HashMap::<
+        NodeId,
+        Bounds<Points>,
+    >::new()));
+    let parents = Arc::new(Mutex::new(
+        std::collections::HashMap::<NodeId, NodeId>::new(),
+    ));
+    let mut config = EngineConfig {
+        viewport,
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<ComboboxWidthHarness>(
+            move || props.clone(),
+        ))
+    };
+    config.environment.os = Os::Windows;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let (into_frames, into_parents) = (frames.clone(), parents.clone());
+    app.observe(move |_, batch| {
+        let mut f = into_frames.lock().unwrap();
+        let mut p = into_parents.lock().unwrap();
+        for item in &batch.items {
+            match *item {
+                MountItem::Frame { id, frame } => {
+                    f.insert(id, frame);
+                }
+                MountItem::Insert { parent, child, .. } => {
+                    p.insert(child, parent);
+                }
+                _ => {}
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait_for(wait_for).unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    let list = app.screen().id("role:listbox").unwrap();
+    let popup = parents.lock().unwrap()[&list];
+    frames.lock().unwrap()[&popup]
+}
+
+#[test]
+fn desktop_popup_is_at_least_field_width_and_expands_for_wider_items() {
+    let viewport = Size::new(px(800.0), px(600.0));
+
+    // Wide field with short items stays at the field's width.
+    let short_popup = combobox_popup_width(
+        ComboboxWidthProps {
+            items: vec![
+                SelectItem::new("rust", "Rust"),
+                SelectItem::new("zig", "Zig"),
+            ],
+            field_width: 200.0,
+            popup_class: None,
+        },
+        viewport,
+        "role:option[Zig]",
+    );
+    assert_eq!(
+        short_popup.size.width,
+        px(200.0),
+        "short items keep the field's width: {short_popup:?}"
+    );
+
+    // Narrow field with long model IDs expands to fit items.
+    let long_title = "anthropic/claude-sonnet-4-5-20250929";
+    let wide_popup = combobox_popup_width(
+        ComboboxWidthProps {
+            items: vec![
+                SelectItem::new("claude", long_title),
+                SelectItem::new("gpt", "openai/gpt-5.4"),
+            ],
+            field_width: 80.0,
+            popup_class: None,
+        },
+        viewport,
+        &format!("role:option[{long_title}]"),
+    );
+    assert!(
+        wide_popup.size.width > px(150.0),
+        "combobox popup expands beyond a narrow field to fit wider items: {wide_popup:?}"
+    );
+
+    // Explicit `popupClass` `max-w-*` bounds expansion.
+    let capped_popup = combobox_popup_width(
+        ComboboxWidthProps {
+            items: vec![
+                SelectItem::new("claude", long_title),
+                SelectItem::new("gpt", "openai/gpt-5.4"),
+            ],
+            field_width: 80.0,
+            popup_class: Some("max-w-[140px]".into()),
+        },
+        viewport,
+        &format!("role:option[{long_title}]"),
+    );
+    assert_eq!(
+        capped_popup.size.width,
+        px(140.0),
+        "explicit popupClass max-w-* caps combobox popup width: {capped_popup:?}"
+    );
+}
+
+#[component]
+fn DynamicComboboxWidthHarness() -> impl IntoElement {
+    let items = signal(vec![
+        SelectItem::new("claude", "anthropic/claude-sonnet-4-5-20250929"),
+        SelectItem::new("zig", "Zig"),
+    ]);
+    on_key("f5", move |_| {
+        items.set(vec![SelectItem::new("claude", "Hi")]);
+    });
+    view().pt(px(100.0)).pl(px(40.0)).child(
+        combobox()
+            .items(move || items.get())
+            .default_open(true)
+            .accessibility_label("Model")
+            .w(px(80.0))
+            .h(px(30.0))
+            .popup_class("p-1 border")
+            .empty(text(
+                "No model of this name was found in the whole catalog of models",
+            ))
+            .footer_class("mx-1")
+            .footer(text(
+                "A footer longer than the widest of the titles in the list above",
+            )),
+    )
+}
+
+#[test]
+fn filtering_keeps_the_popup_width_and_replacing_items_resizes_it() {
+    let frames = Arc::new(Mutex::new(std::collections::HashMap::<
+        NodeId,
+        Bounds<Points>,
+    >::new()));
+    let parents = Arc::new(Mutex::new(
+        std::collections::HashMap::<NodeId, NodeId>::new(),
+    ));
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(600.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DynamicComboboxWidthHarness>())
+    };
+    config.environment.os = Os::Windows;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let (into_frames, into_parents) = (frames.clone(), parents.clone());
+    app.observe(move |_, batch| {
+        let mut f = into_frames.lock().unwrap();
+        let mut p = into_parents.lock().unwrap();
+        for item in &batch.items {
+            match *item {
+                MountItem::Frame { id, frame } => {
+                    f.insert(id, frame);
+                }
+                MountItem::Insert { parent, child, .. } => {
+                    p.insert(child, parent);
+                }
+                _ => {}
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait_for("role:option[anthropic/claude-sonnet-4-5-20250929]")
+        .unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+
+    let list = app.screen().id("role:listbox").unwrap();
+    let popup_id = parents.lock().unwrap()[&list];
+    let popup_width = || frames.lock().unwrap()[&popup_id].size.width;
+
+    // Initial open expands to fit the wide model ID.
+    let wide = popup_width();
+    assert!(
+        wide > px(150.0),
+        "initial combobox popup expands for wide item: {wide:?}"
+    );
+    // The footer's text is longer than the title and wraps in the popup.
+    let footer = app
+        .screen()
+        .layout("text:A footer longer than the widest of the titles in the list above")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        footer.size.width > wide - px(30.0)
+            && footer.size.width < wide
+            && footer.size.height > px(30.0),
+        "the footer wraps in the popup's width: {footer:?} in {wide:?}"
+    );
+
+    // Filtering down to "Zig", then to nothing: the popup does not jump
+    // under the typing.
+    app.type_text("role:combobox", "zig").unwrap();
+    app.wait_for("role:option[Zig]").unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().count("role:option").unwrap(), 1);
+    assert_eq!(popup_width(), wide, "one match");
+    app.type_text("role:combobox", "zzz").unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().count("role:option").unwrap(), 0);
+    assert_eq!(popup_width(), wide, "no match");
+
+    // Clearing the filter brings the wide item back into the same popup.
+    for _ in 0..6 {
+        app.press_key("backspace").unwrap();
+    }
+    app.wait_for("role:option[anthropic/claude-sonnet-4-5-20250929]")
+        .unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert_eq!(popup_width(), wide, "the filter cleared");
+
+    // Replacing `items` with shorter titles (even with the same key) shrinks the popup.
+    app.press_key("f5").unwrap();
+    app.wait_for("role:option[Hi]").unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert_eq!(
+        popup_width(),
+        px(80.0),
+        "replacing items with a short title shrinks popup width"
+    );
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct PositionProps {
+    top: f32,
+    items: usize,
+    presentation: nsh_base::MenuPresentation,
+}
+
+#[component]
+fn PositionedCombobox(props: PositionProps) -> impl IntoElement {
+    let pos = signal(None::<(Placement, Bounds<Points>, Size<Points>)>);
+    let items: Vec<SelectItem> = (0..props.items)
+        .map(|i| SelectItem::new(format!("item{i}"), format!("Item {i}")))
+        .collect();
+    view()
+        .pt(px(props.top))
+        .pl(px(20.0))
+        .child(
+            combobox()
+                .items(items)
+                .presentation(props.presentation)
+                .accessibility_label("Tags")
+                .trigger_button(view().h(px(30.0)).child(text("Pick")))
+                .render_item(|e: &SelectEntry| view().h(px(30.0)).child(text(e.title.clone())))
+                .on_position(move |e: &ComboboxEvent| {
+                    if let ComboboxEvent::Position(placement, bounds, available) = e {
+                        pos.set(Some((*placement, *bounds, *available)));
+                    }
+                })
+                .w(px(200.0))
+                .h(px(30.0)),
+        )
+        .child(
+            view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .child(text(move || match pos.get() {
+                    None => "Pos: none".to_owned(),
+                    Some((placement, bounds, available)) => format!(
+                        "Pos: {:?} {},{} {}x{} avail={}x{} held={}",
+                        placement,
+                        bounds.origin.x.0.round() as i32,
+                        bounds.origin.y.0.round() as i32,
+                        bounds.size.width.0.round() as i32,
+                        bounds.size.height.0.round() as i32,
+                        available.width.0.round() as i32,
+                        available.height.0.round() as i32,
+                        bounds.size.height <= available.height + px(0.5),
+                    ),
+                })),
+        )
+}
+
+fn start_positioned_combobox(props: PositionProps, height: f32, os: Os, idiom: Idiom) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(height)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<PositionedCombobox>(
+            move || props.clone(),
+        ))
+    };
+    config.environment.os = os;
+    config.environment.idiom = idiom;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.wait_for("text:Pick").unwrap();
+    app
+}
+
+#[test]
+fn on_position_reports_placement_bounds_and_available_room() {
+    // Opens below the field (20, 40, 200 × 30) in a 390 × 300 window:
+    // 20 rows (600 pt) are clamped to the 230 pt room below.
+    let mut app = start_positioned_combobox(
+        PositionProps {
+            top: 40.0,
+            items: 20,
+            presentation: nsh_base::MenuPresentation::Auto,
+        },
+        300.0,
+        Os::Windows,
+        Idiom::Desktop,
+    );
+    assert!(app.shows("Pos: none"));
+    app.press("text:Pick").unwrap();
+    app.wait_for("text:Pos: Bottom 20,70 200x230 avail=390x230 held=true")
+        .unwrap();
+
+    // Near the bottom of a 390 × 400 window (field at y = 330..360):
+    // 6 rows (180 pt) fit only above, so it flips to Top.
+    let mut app = start_positioned_combobox(
+        PositionProps {
+            top: 330.0,
+            items: 6,
+            presentation: nsh_base::MenuPresentation::Auto,
+        },
+        400.0,
+        Os::Windows,
+        Idiom::Desktop,
+    );
+    app.press("text:Pick").unwrap();
+    app.wait_for("text:Pos: Top 20,150 200x180 avail=390x330 held=true")
+        .unwrap();
+}
+
+#[test]
+fn on_position_does_not_fire_in_sheet_presentation() {
+    let mut app = start_positioned_combobox(
+        PositionProps {
+            top: 40.0,
+            items: 3,
+            presentation: nsh_base::MenuPresentation::Sheet,
+        },
+        844.0,
+        Os::Ios,
+        Idiom::Phone,
+    );
+    app.press("text:Pick").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Pos: none"));
+
+    let mut app = start_positioned_combobox(
+        PositionProps {
+            top: 40.0,
+            items: 3,
+            presentation: nsh_base::MenuPresentation::Popover,
+        },
+        844.0,
+        Os::Ios,
+        Idiom::Phone,
+    );
+    app.press("text:Pick").unwrap();
+    app.wait_for("text:Pos: Bottom 20,70 200x90 avail=390x774 held=true")
+        .unwrap();
+}
+
+#[test]
+fn typing_filters_by_item_keywords() {
+    let items = vec![
+        SelectItem::new("rust", "Rust")
+            .group("Systems")
+            .keywords(["cargo", "borrow"]),
+        SelectItem::new("ruby", "Ruby")
+            .group("Scripting")
+            .keywords(["gems"]),
+        SelectItem::new("swift", "Swift")
+            .group("Systems")
+            .keywords(["apple"]),
+    ];
+    // Single-select: keyword opens, filters case-insensitively, drops empty
+    // sections, highlights the first match and chooses on Return.
+    let mut app = start(HarnessProps {
+        controlled: true,
+        items: Some(items.clone()),
+        ..props()
+    });
+    app.type_text("role:combobox", "CARGO").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.see_row(">Rust");
+    app.see("Systems");
+    assert!(!app.shows("Scripting"));
+    assert_eq!(app.screen().count("role:option").unwrap(), 1);
+    app.key("enter");
+    app.gone("role:listbox");
+    app.see("Value: rust");
+
+    // Multi-select: keyword filters and toggles while keeping the list open.
+    let mut app = start(HarnessProps {
+        items: Some(items),
+        ..multiple()
+    });
+    app.type_text("role:combobox", "gems").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.see_row(">Ruby");
+    assert_eq!(app.screen().count("role:option").unwrap(), 1);
+    app.key("enter");
+    app.log_ends("change:ruby");
+    assert_eq!(app.screen().count("role:listbox").unwrap(), 1);
 }

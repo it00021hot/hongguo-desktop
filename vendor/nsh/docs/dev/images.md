@@ -2,9 +2,18 @@
 
 - **Images**: background NSURLSession / file read → ImageIO downsampling decode at the view's pixel size → `NSCache` (purged under memory pressure);
   requests for the same key are coalesced and downloads nobody waits for are cancelled (Android: HttpURLConnection / APK assets →
-  `BitmapFactory` power-of-two sampling, same coalescing; downloads and file and asset reads run on threads of their own
+  `BitmapFactory` sampling, same coalescing; a cancelled download's connection is closed, as an interrupt does not wake a thread waiting on a socket;
+  `BitmapFactory` ignores a photo's EXIF orientation, so `Images.decode` turns the bitmap upright and `getSize` measures it so; downloads and file and asset reads run on threads of their own
   apart from decodes, so a stalled download never holds a decode, an in-memory `data:` icon's included). With `cover`, iOS and Android decode large enough to fill
-  both of the view's sides, so an image of another shape than the view decodes past the view's longer side. Android's reusable bitmaps are entries of the process
+  both of the view's sides (iOS with `fill` too, `image::fills`), so an image of another shape than the view decodes past the view's longer side. On Android `fill`
+  does too, and a bitmap goes from its power-of-two sample to the exact size its view needs (`CoverDecode.size`) when that
+  saves 256 KiB or more. An image that does not fill its view keeps its sample's size inside a scroll view that zooms in,
+  where the pixels past the view's show (`CoverDecode.SAMPLED`). An image whose
+  view is laid out larger than it was decoded for (a thumbnail that opens, a Markdown image whose box grows once its size
+  is known) decodes again (iOS `Mounter::queue_sharper_image`, Android `Mounter.sharpenImage`): the one shown stays until
+  then, and the app gets no load events for it. On Android an animated image is a new drawable and plays from its first
+  frame again, and one the decoder's budgets keep smaller than asked for (a long SVG) is not asked for again. Android's
+  reusable bitmaps are entries of the process
   image budget, charged at `Bitmap.getAllocationByteCount()`. A view, cross-fade, video poster or canvas holds
   its entry until it replaces or releases the image. Android memory pressure clears idle entries, prefetched bytes,
   baked shadows and menu icons (`Caches.java`). Run the ARM64 device regression with
@@ -75,7 +84,9 @@
   entry costs its pixels twice (the texture and its GSK upload); a frame that grows past the bucket shown loads the
   next one and swaps it in without load events; dropping the view drops its loads and leases. Windows
   (`nsh-platform-windows` `image.rs`; type-checked, not run): the same, posting back to the UI thread
-  that asked with `UiThread::invoke`; WIC decodes and its scaler (Fant) shrinks to the bucket, the `image` crate for animations and what
+  that asked with `UiThread::invoke`; WIC decodes and its scaler (Fant) shrinks to the bucket (known opaque formats scale
+  directly before 32bppPBGRA conversion so codecs such as JPEG can downscale natively; alpha and indexed formats convert
+  to premultiplied 32bppPBGRA first), the `image` crate for animations and what
   WIC cannot read; a `Frame` keeps its premultiplied BGRA pixels and makes its Direct2D bitmap when first drawn,
   which then adds its bytes to the entry (`add_cost`, once: one made again after a device loss or `gfx::trim` replaces it);
   `gfx::trim` drops cached bitmaps while every window on the thread is hidden and they are recreated lazily on redraw;
@@ -112,7 +123,7 @@
   the image and the `objectPosition` style (`ObjectPosition`, CSS's `object-position`, parsed by
   `css::object_position`; `object-top`, ... set it) places it, both computed by one function, `ResizeMode::fit`
   (`Center` keeps the natural size, CSS's `none`, and `ScaleDown` shrinks what is larger than the box, CSS's
-  `scale-down`, on every platform). The
+  `scale-down`, on every platform). iOS and Android decode a `Center` image at its own size, not its view's. The
   position is the image's, not the view's: it travels in `ImageOptions::position` with `MountItem::Image`, and a change
   sends that item again, not a `ViewStyle`. So does `imageRendering` (`ImageRendering`, `ImageOptions::rendering`:
   `pixelated` magnifies with nearest-neighbor sampling: Core Animation's `kCAFilterNearest`, Direct2D's
@@ -121,8 +132,6 @@
   layer, framed at the fitted rectangle (the tint and its mask inside it); Android translates its draw matrix by the
   position; Windows, Linux and GPUI draw at the fitted rectangle; the web sets CSS's `object-position` on the `<img>`
   (and the tint mask's position).
-- **Known follow-ups** (phase 1 of `image-loading-design.md`): Windows scales with WIC after the BGRA conversion, so
-  a JPEG decodes at full size before it shrinks.
 - **Disk cache** (`nsh_core::image::DiskCache`, `image/cache.rs`): the encoded bytes of every `http(s)://` image (views,
   canvases, `getSize` / `prefetch`) are kept on disk on every native backend, so an app reopened shows what it showed
   without a download, and offline. One implementation in the core; each loader keeps its own networking and routes a
@@ -252,15 +261,9 @@
   `<input type=file>` without a canvas. The bytes and the name stay as they are (`finish_files`: no `fill_in`, whose
   renames serve images); a file larger than the request reads (at most `MAX_PICKED_FILE_BYTES`, 512 MiB, since its
   bytes must all fit in memory) answers with its name and size only (`PickedStatus::TooLarge`).
-- **Picked folders** (`Picker.pickFolder`, `FilePickRequest::folder`): the same `Command::PickFiles`, `folder` set. The
-  desktops show `OpenDialog::folders()` (`FilePickRequest::dialog`) and `read_picked_files` walks the folder
-  (`folder_files`: depth first, each folder's entries in name order, links to folders not followed, at most the limit
-  plus one to tell a cut) and sets each file's `relative_path` from the folder's own name, `/`-separated as the web's
-  `webkitRelativePath`; GPUI asks `prompt_for_paths` for directories. Web: the input with `webkitdirectory`, each
-  file's `webkitRelativePath` sent after it (`nsh_picked_relative_path`). iOS and Android pick no folder here: the
-  core answers a folder pick with no files there (no command sent), and `pickFolder` rejects with
-  `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` in the call, before the core. Both platforms' open dialogs can pick folders as
-  app-owned copies (`pick_paths`); reading those copies for `pickFolder` is not wired.
+- **Folders** are not picked here: `Picker` and `FilePickRequest` never read a folder's contents. Apps ask for a
+  folder's path with `FileDialog.openFolder` (`nsh/desktop`; Rust `FileDialog::open_folder`) and list it with
+  `fs/promises` under the run-scoped grant (`file_dialog.rs`, `runtime/fs.rs`). The web has no folder pick.
 - **Pixel-density variants**: an `ImageSource` carries `scales` (`ImageScales`, a `Copy` bitmask over `IMAGE_SCALES`,
   `[1, 1.5, 2, 3, 4]`) when a bundled asset ships `@Nx` siblings (of a JS `scales` list, the first `SCALES_READ`
   entries). The core picks the variant when it emits `MountItem::Image` (`ImageSource::uri_for`, for the source and the
@@ -282,9 +285,10 @@
   (`logo@3x.png` probes nothing and ships alone; an SVG, drawn for the screen at any ratio, ships no variants). The ones
   found join `Bundle::assets`, so the dev server, `out/assets`, every package, `.nshpkg` and the web package's asset map
   carry them, and the module gains `scales` (1 first) only when there is one: an app without variants bundles byte for
-  byte as before. Width and height still come from the imported file; a variant that cannot be read fails the build as
-  the imported file does, and one whose pixels are off that size times its scale by a pixel or more is warned about on
-  `nsh::build`.
+  byte as before. Width and height still come from the imported file (with EXIF orientation applied for JPEG, PNG and
+  WebP, and `irot` for HEIC, so rotated bitmaps lay out upright and match their variants); a variant that cannot be read
+  fails the build as the imported file does, and one whose pixels are off that size times its scale by a pixel or more
+  is warned about on `nsh::build`.
   Rust's `asset!` does the same for a crate image (`nsh-macros` `assets.rs`): `ImageAsset::scales` lists the siblings it
   finds (`assets!()` already ships the whole directory) and `include_bytes!`s them, so a changed variant rebuilds the
   crate. It reads each variant's size: one that cannot be read, or whose pixels are off, fails the build (a proc macro

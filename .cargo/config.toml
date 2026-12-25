@@ -25,6 +25,7 @@ rustflags = [
 rustflags = [
     "-C", "target-cpu=apple-m1",
     "-C", "link-arg=-Wl,-rpath,@executable_path/../Frameworks",
+    "-C", "link-arg=-Wl,-rpath,@executable_path/../Resources/nsh/assets/macos-assets",
     "-C", "link-arg=-Wl,-rpath,@executable_path/../native-media/aarch64-apple-darwin/libde265-1.1.3/lib",
     "-C", "link-arg=-Wl,-rpath,@executable_path/../../native-media/aarch64-apple-darwin/libde265-1.1.3/lib",
 ]
@@ -34,6 +35,7 @@ rustflags = [
 rustflags = [
     "-C", "target-cpu=x86-64-v2",
     "-C", "link-arg=-Wl,-rpath,@executable_path/../Frameworks",
+    "-C", "link-arg=-Wl,-rpath,@executable_path/../Resources/nsh/assets/macos-assets",
     "-C", "link-arg=-Wl,-rpath,@executable_path/../native-media/x86_64-apple-darwin/libde265-1.1.3/lib",
     "-C", "link-arg=-Wl,-rpath,@executable_path/../../native-media/x86_64-apple-darwin/libde265-1.1.3/lib",
 ]

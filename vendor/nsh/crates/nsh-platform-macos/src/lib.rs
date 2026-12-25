@@ -20,6 +20,8 @@
 //! [`AppView`] is one surface as a view (for embedding); [`run_app`]
 //! opens one in a window. Off macOS this crate is empty.
 
+// `define_class!` recurses once per method of `view.rs`'s class.
+#![recursion_limit = "256"]
 #![cfg(target_os = "macos")]
 
 mod access;
@@ -61,7 +63,7 @@ mod selectable_view;
 mod shader;
 mod sight;
 // Shared with iOS.
-use nsh_platform_apple::{audio, notifications};
+use nsh_platform_apple::{audio, media_session, notifications};
 mod surface;
 #[cfg(feature = "dev")]
 mod synth;

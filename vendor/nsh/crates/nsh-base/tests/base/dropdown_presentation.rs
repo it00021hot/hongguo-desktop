@@ -13,7 +13,7 @@ use std::{
 
 use nsh_base::{
     CalendarEntry, CalendarItemKind, MenuPresentation, SelectEntry, SelectEvent, SelectItem,
-    combobox, date_picker, select,
+    combobox, date_picker, menu, menu_item, popover, select,
 };
 use nsh_core::{
     Bounds, Color, MountItem, NodeId, Size,
@@ -359,6 +359,27 @@ fn presentation_is_declared_for_the_dropdowns() {
 }
 
 #[test]
+fn on_position_is_declared_for_select_and_combobox_like_menu_and_popover() {
+    let declarations = nsh_core::element::declarations(&nsh_base::registry(), &[]);
+    let on_position_line = |component: &str| {
+        let start = declarations
+            .find(&format!("interface {component} "))
+            .unwrap_or_else(|| panic!("{component} declared"));
+        let body = &declarations[start..];
+        let body = &body[..body.find("\n}").expect("its end")];
+        body.lines()
+            .find(|line| line.trim_start().starts_with("onPosition?:"))
+            .unwrap_or_else(|| panic!("{component} missing onPosition:\n{body}"))
+            .trim()
+            .to_owned()
+    };
+    let menu = on_position_line("MenuProps");
+    assert_eq!(menu, on_position_line("PopoverProps"));
+    assert_eq!(on_position_line("SelectProps"), menu);
+    assert_eq!(on_position_line("ComboboxProps"), menu);
+}
+
+#[test]
 fn a_combobox_popup_closes_from_its_trigger_button_on_a_phone_too() {
     for (os, idiom, presentation) in [
         (Os::MacOs, Idiom::Desktop, MenuPresentation::Auto),
@@ -451,4 +472,200 @@ fn a_sheet_on_the_desktop_gives_the_focus_back_as_it_closes() {
         focus_count(&app, "role:combobox") > before,
         "the combobox's input has the focus again"
     );
+}
+
+/// A menu and a select shown as sheets, the app counting the backs it hears
+/// itself.
+#[component]
+fn BackScreen() -> impl IntoElement {
+    let backs = signal(0u32);
+    on_back_press(move || {
+        backs.update(|n| *n += 1);
+        true
+    });
+    view()
+        .pt(px(40.0))
+        .child(
+            menu()
+                .presentation(MenuPresentation::Sheet)
+                .trigger(
+                    view()
+                        .test_id("menu")
+                        .w(px(160.0))
+                        .h(px(30.0))
+                        .child(text("File")),
+                )
+                .child(menu_item().accessibility_label("Item").child(text("Item"))),
+        )
+        .child(
+            select()
+                .presentation(MenuPresentation::Sheet)
+                .items(vec![SelectItem::new("item", "Item")])
+                .accessibility_label("Fruit")
+                .render_item(|e: &SelectEntry| text(e.title.clone()))
+                .trigger(
+                    view()
+                        .test_id("select")
+                        .w(px(160.0))
+                        .h(px(30.0))
+                        .child(text("Pick")),
+                )
+                .w(px(160.0)),
+        )
+        .child(text(move || format!("backs:{}", backs.get())))
+}
+
+#[test]
+fn a_sheet_on_its_way_out_leaves_back_to_what_is_under_it() {
+    for id in ["id:menu", "id:select"] {
+        let mut app = start(
+            nsh_testing::windowed_root::<BackScreen>(),
+            Os::Android,
+            Idiom::Phone,
+        )
+        .app;
+        app.press(id).unwrap();
+        app.run_for(Duration::from_millis(600)).unwrap();
+        assert!(app.shows("Item"), "{id}: open");
+        app.pause_clock().unwrap();
+        app.back().unwrap();
+        app.run_for(Duration::from_millis(50)).unwrap();
+        assert!(app.shows("Item"), "{id}: kept while it goes");
+        assert!(app.shows("backs:0"), "{id}: the open sheet's back");
+        app.back().unwrap();
+        app.run_for(Duration::from_millis(16)).unwrap();
+        assert!(app.shows("backs:1"), "{id}: the app's back");
+        app.run_for(Duration::from_millis(600)).unwrap();
+        assert!(!app.shows("Item"), "{id}: gone");
+    }
+}
+
+/// A menu, a select, a popover and a date picker as a phone shows them by
+/// default, after a stop of their own.
+#[component]
+fn PhonePopups() -> impl IntoElement {
+    let trigger = |id: &'static str| {
+        view()
+            .test_id(id)
+            .focusable(true)
+            .w(px(160.0))
+            .h(px(30.0))
+            .child(text(id))
+    };
+    view()
+        .child(view().test_id("first").focusable(true).h(px(30.0)))
+        .child(
+            menu()
+                .trigger(trigger("menu"))
+                .child(menu_item().test_id("choice").child(text("Item"))),
+        )
+        .child(
+            select()
+                .items(vec![SelectItem::new("item", "Item")])
+                .accessibility_label("Fruit")
+                .render_item(|e: &SelectEntry| text(e.title.clone()))
+                .trigger(view().w(px(160.0)).h(px(30.0)).child(text("select")))
+                .w(px(160.0)),
+        )
+        .child(
+            popover().trigger(trigger("popover")).child(
+                view()
+                    .test_id("choice")
+                    .focusable(true)
+                    .h(px(30.0))
+                    .child(text("Item")),
+            ),
+        )
+        .child(
+            date_picker()
+                .accessibility_label("Day")
+                .trigger(view().w(px(160.0)).h(px(30.0)).child(text("date"))),
+        )
+}
+
+/// Whether the trigger `id` of [`PhonePopups`] on a phone was given the
+/// focus as `close` closed its popup, which shows `shown`.
+fn focus_given(
+    os: Os,
+    id: &str,
+    shown: &str,
+    open: impl Fn(&mut Headless),
+    close: impl Fn(&mut Headless),
+) -> bool {
+    let mut app = start(
+        nsh_testing::windowed_root::<PhonePopups>(),
+        os,
+        Idiom::Phone,
+    );
+    let settle = Duration::from_millis(600);
+    open(&mut app.app);
+    app.app
+        .wait_for(shown)
+        .unwrap_or_else(|e| panic!("{os:?} {id}: {e}"));
+    app.app.run_for(settle).unwrap();
+    let before = focus_count(&app, id);
+    close(&mut app.app);
+    app.app.run_for(settle).unwrap();
+    assert!(!app.app.shows(shown), "{os:?} {id}: closed");
+    focus_count(&app, id) > before
+}
+
+/// Each trigger of [`PhonePopups`], its place in the Tab order and what
+/// shows while its popup is open.
+const PHONE_POPUPS: [(&str, usize, &str); 4] = [
+    ("id:menu", 2, "Item"),
+    ("text:select", 3, "Item"),
+    ("id:popover", 4, "Item"),
+    ("text:date", 5, "›"),
+];
+
+/// On a phone or tablet with a hardware keyboard, what the keys opened and
+/// closed gives its trigger the focus again, so the next key goes on from
+/// there. In a phone's browser, where the headless Tab reaches views.
+#[test]
+fn a_popup_on_a_touch_screen_gives_the_focus_back_to_the_keyboard() {
+    for (id, tabs, shown) in PHONE_POPUPS {
+        let given = focus_given(
+            Os::Web,
+            id,
+            shown,
+            |app| {
+                for _ in 0..tabs {
+                    app.press_key("tab").unwrap();
+                }
+                app.press_key("enter").unwrap();
+            },
+            |app| {
+                if matches!(id, "id:popover" | "text:date") {
+                    app.press_key("tab").unwrap();
+                }
+                app.press_key("escape").unwrap();
+            },
+        );
+        assert!(given, "{id}");
+    }
+}
+
+/// A finger's press asks for no focus on the trigger, nor does going back
+/// after it.
+#[test]
+fn a_popup_on_a_touch_screen_leaves_the_focus_after_a_finger() {
+    for os in [Os::Android, Os::Ios, Os::Web] {
+        for (id, _, shown) in PHONE_POPUPS {
+            let given = focus_given(
+                os,
+                id,
+                shown,
+                |app| app.press(id).unwrap(),
+                |app| {
+                    if matches!(id, "id:popover" | "text:date") {
+                        app.back().unwrap();
+                    } else {
+                        app.press("text:Item").unwrap();
+                    }
+                },
+            );
+            assert!(!given, "{os:?} {id}");
+        }
+    }
 }

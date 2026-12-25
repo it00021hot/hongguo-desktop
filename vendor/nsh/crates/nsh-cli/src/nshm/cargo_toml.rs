@@ -2,7 +2,7 @@
 //! line `nsh add` writes (from crates.io at the resolved version, from Git
 //! at the locked commit, or from a directory), and the crate's features.
 
-use std::{path::Path, process::Command};
+use std::path::Path;
 
 use anyhow::{Context as _, bail};
 
@@ -195,7 +195,7 @@ fn toml_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 /// `dep:<name>`, in whichever form its manifest writes them.
 pub(crate) fn crate_features(dir: &Path) -> anyhow::Result<Vec<String>> {
     let manifest = dir.join("Cargo.toml");
-    let output = Command::new(rust_app::cargo())
+    let output = rust_app::cargo_command()
         .args([
             "metadata",
             "--no-deps",
@@ -492,8 +492,236 @@ pub(crate) fn with_nsh_raised(
     Some((new, raised))
 }
 
+/// The manifest `text` with its Git dependencies on `crates` (nsh's own
+/// crates) pointed at `built`, the revision this `nsh` was built from, when
+/// they pin another one: a `rev` that is not `built` (or a prefix of it), or
+/// a release tag (`tag = "v0.10.0"`) that is not this `nsh`'s `version`,
+/// becomes `rev = "<built>"`; with what changed as `name old -> new`.
+/// `None` when nothing needs changing. A Git dependency on a branch or a
+/// moving tag (`tag = "nightly"`) is left as it is: its lock is moved
+/// instead.
+pub(crate) fn with_nsh_rev(
+    text: &str,
+    crates: &[&str],
+    built: &str,
+    version: &str,
+) -> Option<(String, Vec<String>)> {
+    let short = built.get(..7).unwrap_or(built);
+    let mut table = String::new();
+    let mut out = Vec::new();
+    let mut changed = Vec::new();
+    for (t, lines) in entries(text) {
+        if let Some(name) = table_name(&t) {
+            table = name.to_owned();
+        }
+        let key = t.split(['=', ' ']).next().unwrap_or("");
+        let value = t
+            .split_once('=')
+            .map(|(_, v)| v.trim().trim_start_matches('{'));
+        let stale = value
+            .filter(|_| table.ends_with("dependencies") && crates.contains(&key))
+            .filter(|v| toml_value(v, "git").is_some())
+            .and_then(|v| {
+                let field = |name: &'static str| {
+                    toml_value(v, name)
+                        .and_then(unquote_string)
+                        .map(|(q, s)| (name, q, s.to_owned()))
+                };
+                match (field("rev"), field("tag")) {
+                    (Some(rev), _) if rev.2.is_empty() || !built.starts_with(&rev.2) => Some(rev),
+                    (None, Some(tag))
+                        if tag
+                            .2
+                            .strip_prefix('v')
+                            .is_some_and(|v| semver::Version::parse(v).is_ok() && v != version) =>
+                    {
+                        Some(tag)
+                    }
+                    _ => None,
+                }
+            });
+        let Some((name, quote, old)) = stale else {
+            out.extend(lines.iter().map(|l| (*l).to_owned()));
+            continue;
+        };
+        let mut done = false;
+        for l in lines {
+            let code = strip_comment(l);
+            let at = (!done)
+                .then(|| {
+                    [" = ", "="].iter().find_map(|eq| {
+                        let pin = format!("{name}{eq}{quote}{old}{quote}");
+                        code.find(&pin).map(|i| (i, pin.len()))
+                    })
+                })
+                .flatten();
+            match at {
+                Some((i, len)) => {
+                    let comment = &l[code.len()..];
+                    out.push(format!(
+                        "{}rev = {quote}{built}{quote}{}{comment}",
+                        &code[..i],
+                        &code[i + len..]
+                    ));
+                    done = true;
+                }
+                None => out.push(l.to_owned()),
+            }
+        }
+        if done {
+            changed.push(format!("{key} {name} {old} -> rev {short}"));
+        }
+    }
+    if changed.is_empty() {
+        return None;
+    }
+    let mut new = out.join("\n");
+    if text.ends_with('\n') {
+        new.push('\n');
+    }
+    Some((new, changed))
+}
+
+/// The first Git dependency on one of `crates` in manifest `text` that still
+/// pins a `rev` other than `built` (or a prefix of it), whether written as an
+/// inline table or as a subtable such as `[dependencies.nsh-core]`.
+pub(crate) fn stale_nsh_rev(text: &str, crates: &[&str], built: &str) -> Option<String> {
+    let mut table = String::new();
+    let mut subtable_crate: Option<&str> = None;
+    let mut subtable_git = false;
+    let mut subtable_stale = false;
+    let flush = |crate_name: Option<&str>, git: bool, stale: bool| -> Option<String> {
+        (git && stale)
+            .then(|| crate_name.map(str::to_owned))
+            .flatten()
+    };
+    for (t, _) in entries(text) {
+        if let Some(name) = table_name(&t) {
+            if let Some(found) = flush(subtable_crate, subtable_git, subtable_stale) {
+                return Some(found);
+            }
+            table = name.to_owned();
+            subtable_crate = table.rsplit_once('.').and_then(|(parent, leaf)| {
+                let leaf = unquote_string(leaf).map_or(leaf, |(_, s)| s);
+                (parent.ends_with("dependencies") && crates.contains(&leaf))
+                    .then(|| crates.iter().copied().find(|&c| c == leaf))
+                    .flatten()
+            });
+            subtable_git = false;
+            subtable_stale = false;
+            continue;
+        }
+        if subtable_crate.is_some() {
+            if toml_value(&t, "git").is_some() {
+                subtable_git = true;
+            }
+            if let Some((_, rev)) = toml_value(&t, "rev").and_then(unquote_string)
+                && (rev.is_empty() || !built.starts_with(rev))
+            {
+                subtable_stale = true;
+            }
+            continue;
+        }
+        let key = t.split(['=', ' ']).next().unwrap_or("");
+        let value = t
+            .split_once('=')
+            .map(|(_, v)| v.trim().trim_start_matches('{'));
+        if let Some(v) = value
+            .filter(|_| table.ends_with("dependencies") && crates.contains(&key))
+            .filter(|v| toml_value(v, "git").is_some())
+            && let Some((_, rev)) = toml_value(v, "rev").and_then(unquote_string)
+            && (rev.is_empty() || !built.starts_with(rev))
+        {
+            return Some(key.to_owned());
+        }
+    }
+    flush(subtable_crate, subtable_git, subtable_stale)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nsh_git_pins_move_to_this_nsh() {
+        let built = "b799cb02bf7b01ffec81b2d2df6b42fee56f9b74";
+        let text = "[dependencies]\nnsh-core = { git = \"https://github.com/longbridge/nsh\", rev = \"f930f60\" } # pinned\nnsh-base = { git = \"https://github.com/longbridge/nsh\", tag = \"v0.10.0\", features = [\"a\"] }\nnsh-js = { git = \"https://github.com/longbridge/nsh\", tag = \"nightly\" }\nnsh-macros = { git = \"https://github.com/longbridge/nsh\", rev = \"b799cb0\" }\nnsh-icon = { git = \"https://x/icon\", rev = \"1234567\" }\n";
+        let (new, changed) = with_nsh_rev(
+            text,
+            &["nsh-core", "nsh-base", "nsh-js", "nsh-macros"],
+            built,
+            "0.10.1",
+        )
+        .unwrap();
+        assert!(
+            new.contains(&format!("nsh-core = {{ git = \"https://github.com/longbridge/nsh\", rev = \"{built}\" }} # pinned\n")),
+            "{new}"
+        );
+        assert!(
+            new.contains(&format!("nsh-base = {{ git = \"https://github.com/longbridge/nsh\", rev = \"{built}\", features = [\"a\"] }}")),
+            "{new}"
+        );
+        assert!(new.contains("tag = \"nightly\""), "{new}");
+        assert!(new.contains("rev = \"b799cb0\""), "{new}");
+        assert!(new.contains("rev = \"1234567\""), "{new}");
+        assert_eq!(
+            changed,
+            [
+                "nsh-core rev f930f60 -> rev b799cb0",
+                "nsh-base tag v0.10.0 -> rev b799cb0"
+            ]
+        );
+        assert!(with_nsh_rev(&new, &["nsh-core", "nsh-base"], built, "0.10.1").is_none());
+        // This nsh's own release tag stays.
+        let tagged = "[dependencies]\nnsh-core = { git = \"https://github.com/longbridge/nsh\", tag = \"v0.10.1\" }\n";
+        assert!(with_nsh_rev(tagged, &["nsh-core"], built, "0.10.1").is_none());
+    }
+
+    #[test]
+    fn stale_nsh_rev_detects_inline_and_subtable_pins() {
+        let built = "b799cb02bf7b01ffec81b2d2df6b42fee56f9b74";
+        let crates = &["nsh-core", "nsh-base"];
+        assert_eq!(
+            stale_nsh_rev(
+                "[dependencies]\nnsh-core = { git = \"https://example/nsh\", rev = \"f930f60\" }\n",
+                crates,
+                built
+            ),
+            Some("nsh-core".to_owned())
+        );
+        assert_eq!(
+            stale_nsh_rev(
+                "[dependencies.nsh-core]\ngit = \"https://example/nsh\"\nrev = \"f930f60\"\n",
+                crates,
+                built
+            ),
+            Some("nsh-core".to_owned())
+        );
+        assert_eq!(
+            stale_nsh_rev(
+                "[workspace.dependencies.\"nsh-base\"]\ngit = \"https://example/nsh\"\nrev = \"f930f60\"\n",
+                crates,
+                built
+            ),
+            Some("nsh-base".to_owned())
+        );
+        // Matching full SHA, prefix SHA, or branch (no rev) are not stale.
+        assert_eq!(
+            stale_nsh_rev(
+                "[dependencies.nsh-core]\ngit = \"https://example/nsh\"\nrev = \"b799cb0\"\n",
+                crates,
+                built
+            ),
+            None
+        );
+        assert_eq!(
+            stale_nsh_rev(
+                "[dependencies]\nnsh-core = { git = \"https://example/nsh\", branch = \"main\" }\n",
+                crates,
+                built
+            ),
+            None
+        );
+    }
+
     use super::*;
 
     #[test]

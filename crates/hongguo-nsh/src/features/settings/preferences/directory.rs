@@ -1,6 +1,6 @@
 use super::model::Draft;
 use crate::i18n::tr;
-use nsh_core::{file_dialog::OpenDialog, prelude::*};
+use nsh_core::prelude::*;
 
 pub(super) fn field(
     label: &'static str,
@@ -43,17 +43,13 @@ pub(super) fn field(
             .disabled(busy)
             .on_press(move || {
                 busy.set(true);
-                let dialog = OpenDialog::folders()
+                let dialog = file_dialog()
                     .title(tr(label).to_string())
                     .button_label(tr("settings.choose").to_string());
                 spawn(async move {
-                    match nsh_core::element::pick_paths(dialog).await {
-                        Ok(Some(paths)) => {
-                            if let Some(path) = paths.into_iter().next() {
-                                draft.update(|draft| {
-                                    write(draft, path.to_string_lossy().into_owned())
-                                });
-                            }
+                    match dialog.open_folder().await {
+                        Ok(Some(path)) => {
+                            draft.update(|draft| write(draft, path.to_string_lossy().into_owned()))
                         }
                         Ok(None) => {}
                         Err(error) => message.set(error.into()),

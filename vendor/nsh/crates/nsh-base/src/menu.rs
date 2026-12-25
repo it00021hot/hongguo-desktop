@@ -7,16 +7,18 @@
 //! iOS backend answers without JS, its children the menu elsewhere.
 //!
 //! One structure for every device, presented as it suits (`popup.rs`): on
-//! the desktops, and on a tablet (an iPad, an Android tablet, a touch
-//! tablet's browser) whose window is regular in width, a popup
+//! the desktops, on a tablet (an iPad, an Android tablet, a touch tablet's
+//! browser) whose window is regular in width, and on an iPhone whose window
+//! is regular in both width and height (a foldable's inner screen), a popup
 //! at the trigger (or the pointer) whose submenus cascade beside the item
 //! that opens them, on hover or press; on phones, and on a tablet in a
 //! compact width, a sheet at the bottom of the screen,
 //! over a backdrop, whose submenus replace its items (a submenu's `back`
 //! row, and Escape or the back button, return to the items above). The
 //! iPad follows UIKit's horizontal size class, as UIKit's own menus and
-//! popovers adapt to it, the other tablets their window's width: a window
-//! resized across it presents the menu the other way ([`as_sheet`]). The
+//! popovers adapt to it, and the iPhone both of its classes, the other
+//! tablets their window's width: a window resized, or a phone turned or
+//! folded, across it presents the menu the other way ([`as_sheet`]). The
 //! items reach their menu through context, so the app arranges them freely (groups, labels,
 //! conditions). An item with `checked` is checkable (a setting, or one
 //! choice of a group by its `role`): the value is the app's, its indicator
@@ -43,7 +45,7 @@ use std::{
 
 use nsh_core::{
     AccessibilityState, Checked, ContextMenuEvent, JsonValue, PointerType, TouchEvent, TouchPhase,
-    element::{OrderWatch, Style, watch_order},
+    element::{OrderWatch, Style, watch_placement},
     geometry::Axis,
     keymap::When,
     overlay::OverlayAnchor,
@@ -493,6 +495,9 @@ struct Entry {
     label: Prop<Option<SharedString>>,
     /// A list's rows: the entry stands for all of them, made or not.
     rows: Option<Rc<Rows>>,
+    /// Whether its node is out of the tree (JS keeps the `ref` of one it
+    /// removed): no item of the menu until it is back.
+    away: bool,
 }
 
 /// The rows of a [`MenuList`], which the menu's keys walk by index: the
@@ -803,7 +808,7 @@ impl Walk {
     }
 }
 
-/// A menu's items, kept in tree order (`watch_order`): items render in
+/// A menu's items, kept in tree order (`watch_placement`): items render in
 /// the order the core makes them, which conditions and groups change.
 #[derive(Clone)]
 struct Items {
@@ -897,18 +902,27 @@ impl Items {
         // the watch.
         let made = Rc::new(RefCell::new(None::<Items>));
         let me = made.clone();
-        let order = watch_order(
+        let order = watch_placement(
             move || listed.borrow().iter().map(|e| e.node).collect(),
-            move |order| {
+            move |order, away| {
                 let Some(items) = me.borrow().clone() else {
-                    return;
+                    return false;
                 };
                 {
                     let mut list = items.list.borrow_mut();
+                    let same = order.iter().enumerate().all(|(at, &i)| at == i)
+                        && list.iter().zip(away).all(|(e, &away)| e.away == away);
+                    if same {
+                        return false;
+                    }
+                    for (entry, &away) in list.iter_mut().zip(away) {
+                        entry.away = away;
+                    }
                     let mut taken: Vec<Option<Entry>> = list.drain(..).map(Some).collect();
                     list.extend(order.iter().filter_map(|&i| taken[i].take()));
                 }
                 items.focus_pending();
+                true
             },
         );
         let items = Self {
@@ -995,7 +1009,7 @@ impl Items {
             .list
             .borrow()
             .iter()
-            .filter(|e| e.level == level)
+            .filter(|e| e.level == level && !e.away)
             .cloned()
             .collect();
         let len = parts
@@ -1231,6 +1245,7 @@ impl Items {
             disabled,
             label,
             rows: None,
+            away: false,
         });
         key
     }
@@ -1255,6 +1270,7 @@ impl Items {
             disabled: Prop::from(false),
             label: Prop::new(None),
             rows: Some(rows),
+            away: false,
         });
     }
 
@@ -1360,14 +1376,17 @@ impl Items {
     /// focus, as the desktops' menus highlight one item for the pointer
     /// and the keys alike, so the keys go on from it. A move, not the
     /// pointer coming over it: a list scrolled under a still pointer
-    /// leaves the focus where the keys put it.
+    /// leaves the focus where the keys put it. The item stays where it is
+    /// (`focus_in_place`): one the viewport cuts off, scrolled into view
+    /// under the still pointer, would put the next item under it, and so
+    /// on to the end of the list.
     fn point(&self, key: u64, node: ElementRef) {
         self.pending.replace(None);
         self.cursor.set(None);
         self.keyed.replace(None);
         self.pointed.set(Some(key));
         if self.focused.get_untracked() != Some(key) {
-            node.focus();
+            node.focus_in_place();
         }
     }
 
@@ -1522,7 +1541,7 @@ impl Items {
                         Err(answer) => answer.await,
                     };
                     order.push((place as u32, i as u32));
-                    folded.push(text.trim_start().to_lowercase().into_boxed_str());
+                    folded.push(crate::fold::fold(text.trim_start()).into_boxed_str());
                 }
                 let at = at.map(|at| at as u32);
                 if let Some(i) = listbox::find_typed_among(&order, at, &folded, &typed) {
@@ -1581,11 +1600,11 @@ impl Items {
             if focused.get() {
                 // The focus the keys moved here has come.
                 if cursor.get() == Some(key) {
-                    cursor.set(None);
+                    untracked(|| cursor.set(None));
                 }
-                current.set(Some(key));
+                untracked(|| current.set(Some(key)));
             } else if current.get_untracked() == Some(key) {
-                current.set(None);
+                untracked(|| current.set(None));
             }
         });
         // The menu's own state may go before the item.
@@ -1663,7 +1682,9 @@ fn items_scroll(items: &Items, level: u32, children: Prop<Children>) -> AnyEleme
 pub enum MenuPresentation {
     /// Follows the device (the default): a popup on the desktops, a bottom
     /// sheet on phones and tablets. A menu also follows a tablet's size
-    /// class: a popup in a regular width, a sheet in a compact one.
+    /// class: a popup in a regular width, a sheet in a compact one; and an
+    /// iPhone's, a popup only while it is regular in both width and height
+    /// (a foldable's inner screen).
     #[default]
     Auto,
     /// Always a popup anchored at the trigger or pointer.
@@ -1747,22 +1768,30 @@ struct Asked {
 /// while its window is compact in width. An iPad goes by UIKit's horizontal
 /// size class (Slide Over, a narrow Split View or Stage Manager window), as
 /// UIKit's own menus and popovers are anchored in a regular width and adapt
-/// to a sheet in a compact one; an Android tablet (split screen, a freeform
+/// to a sheet in a compact one; an iPhone by both of its classes, so that a
+/// foldable's inner screen, regular in both as an iPad's window is, gets the
+/// popup while a large iPhone in landscape (regular in width, compact in
+/// height) keeps the sheet. An Android tablet (split screen, a freeform
 /// window) and a touch tablet's browser follow it by the window's width.
 /// Mac Catalyst keeps the sheet. Read in a binding, it follows the size
-/// class as the window is resized.
+/// classes as the window is resized or the phone turned or folded.
 fn as_sheet() -> bool {
     if is_desktop() {
         return false;
     }
-    // An Android tablet follows the iPad by its window's width (Material's
-    // menus stay at their anchor), and so does a touch tablet's browser:
-    // the page cannot reliably tell an iPad from another tablet. Android's
-    // idiom follows the window's smallest width and may change after its
-    // size: both are read reactively, so either one rebuilds the menu.
-    let pad = idiom() == Idiom::Pad
-        && ((os() == Os::Ios && !is_catalyst()) || os() == Os::Android || os() == Os::Web);
-    !(pad && horizontal_size_class() == SizeClass::Regular)
+    // A foldable iPhone's inner screen keeps the phone idiom, but UIKit
+    // reports it regular in both classes, as an iPad's window: a menu there
+    // has an iPad's room. An Android tablet follows the iPad by its window's
+    // width (Material's menus stay at their anchor), and so does a touch
+    // tablet's browser: the page cannot reliably tell an iPad from another
+    // tablet. Android's idiom follows the window's smallest width and may
+    // change after its size: both are read reactively, so either one
+    // rebuilds the menu.
+    let ios = os() == Os::Ios
+        && !is_catalyst()
+        && (idiom() == Idiom::Pad || vertical_size_class() == SizeClass::Regular);
+    let tablet = idiom() == Idiom::Pad && (os() == Os::Android || os() == Os::Web);
+    !((ios || tablet) && horizontal_size_class() == SizeClass::Regular)
 }
 
 /// Whether a menu is presented as a bottom sheet for `presentation`.
@@ -1776,7 +1805,7 @@ fn presents_as_sheet(presentation: MenuPresentation) -> bool {
 
 /// The menu's popup or sheet, as [`presents_as_sheet`] has it: made again
 /// the other way when that changes (a tablet's window resized across its
-/// size class, or `presentation` updated), an open menu staying open in its
+/// size class, an iPhone folded or opened out, or `presentation` updated), an open menu staying open in its
 /// new presentation.
 fn presented(
     open: OpenState,
@@ -1787,6 +1816,7 @@ fn presented(
     asked: Asked,
     children: Prop<Children>,
 ) -> AnyElement {
+    let (At::Trigger(trigger) | At::Pointer(_, trigger)) = at;
     let make = move |at: Option<At>| {
         let (change, emit) = (change.clone(), emit.clone());
         move || {
@@ -1795,6 +1825,7 @@ fn presented(
                 change.clone(),
                 emit.clone(),
                 at.clone(),
+                trigger,
                 parts,
                 asked,
                 children,
@@ -1817,12 +1848,15 @@ fn sheet_swiped_away(cancelled: bool, distance: f32, velocity: f32, height: f32)
 }
 
 /// The menu while it is open: its popup at `at`, or its sheet without one,
-/// with the context its items read. `change` asks to open or close it.
+/// with the context its items read. `change` asks to open or close it;
+/// closing gives the keyboard focus back to `trigger`.
+#[allow(clippy::too_many_arguments)]
 fn surface(
     open: OpenState,
     change: Rc<dyn Fn(bool, OpenChangeReason)>,
     emit: Rc<dyn Fn(MenuEvent)>,
     at: Option<At>,
+    trigger: ElementRef,
     parts: Surface,
     asked: Asked,
     children: Prop<Children>,
@@ -1842,18 +1876,20 @@ fn surface(
     let motion = SheetMotion::new(move || sheet && open.get(), || Placement::Bottom);
     // The sheet's panel, as `presence.popup()` is the popup.
     let panel_ref = element_ref();
+    // Whether the keyboard focus is in the popup or sheet: a field of the
+    // menu's own (a filter) keeps its arrows and letters; one outside it
+    // (the field the pointer left editing) does not.
+    let inside = signal(false);
+    let surface_ref = if sheet { panel_ref } else { presence.popup() };
+    {
+        surface_ref.on_focus_in(move || inside.set(true));
+        surface_ref.on_focus_out(move || inside.set(false));
+    }
     // A menu opened with no item focused (by the pointer, a tap) takes the
     // arrows, Home and End as well: a popup's, and a sheet's with a
     // hardware keyboard (an iPhone's, an Android tablet's), whose keys
     // act on the level it shows, as a select's sheet takes them.
     {
-        // Whether the keyboard focus is in the popup or sheet: a field of
-        // the menu's own (a filter) keeps its arrows; one outside it (the
-        // field the pointer left editing) does not.
-        let surface_ref = if sheet { panel_ref } else { presence.popup() };
-        let inside = signal(false);
-        surface_ref.on_focus_in(move || inside.set(true));
-        surface_ref.on_focus_out(move || inside.set(false));
         items.bind_entry_keys(
             move || {
                 open.get()
@@ -1869,8 +1905,9 @@ fn surface(
     }
     if !sheet {
         // Letters and digits move the focus by typeahead in the level the
-        // keys are in, as the desktops' menus do; a text field in the menu
-        // keeps them. Each opening starts again.
+        // keys are in, as the desktops' menus do, even while a field
+        // outside the menu keeps editing (as the arrows enter it); a text
+        // field in the menu keeps them. Each opening starts again.
         let typeahead = items.typeahead.clone();
         effect(move || {
             if open.get() {
@@ -1878,8 +1915,15 @@ fn surface(
             }
         });
         let typing = items.clone();
-        listbox::bind_typeahead(
+        listbox::bind_typeahead_when(
             move || presence.mounted() && open.get(),
+            move || {
+                if inside.get() {
+                    When::NotEditing
+                } else {
+                    When::Always
+                }
+            },
             Rc::new(move |c| typing.type_ahead(c)),
         );
     }
@@ -1965,24 +2009,22 @@ fn surface(
             None => dismiss(OpenChangeReason::Cancel),
         }
     };
-    // The keyboard focus in a trigger's popup as it closes (Escape, an
+    // The keyboard focus in the popup or sheet as it closes (Escape, an
     // item chosen) goes back to the trigger as the popup starts to go, as
     // a select's does: a key pressed during its exit is the trigger's, not
     // the item's it was on. Not after a press outside, which put the focus
     // where it pressed, nor over a focus the choice moved elsewhere in the
-    // same turn (an item that starts editing a field).
-    let trigger = match &at {
-        Some(At::Trigger(anchor) | At::Pointer(_, anchor)) => Some(*anchor),
-        None => None,
-    };
+    // same turn (an item that starts editing a field), nor from a sheet
+    // after a finger's press (`gives_focus_back`).
     // The way a Tab that closed the menu went: forward, or back on
     // Shift+Tab.
     let tabbed = Rc::new(Cell::new(None::<bool>));
-    if let Some(anchor) = trigger {
+    {
         // Opened by a pointer, the focus goes back where it was instead.
-        crate::popup::note_focus_origin(move || open.get(), anchor);
+        crate::popup::note_focus_origin(move || open.get(), trigger);
         let tabbed = tabbed.clone();
-        presence.focus_back_on_close(
+        crate::popup::focus_back_on_close(
+            surface_ref,
             move || open.get(),
             move |inside| {
                 // A Tab moves the focus on from the trigger wherever the
@@ -1992,12 +2034,15 @@ fn surface(
                 if tab.is_none() && !inside {
                     return;
                 }
+                if sheet && !crate::popup::gives_focus_back() {
+                    return;
+                }
                 if open.take_closed_by() == Some(OpenChangeReason::PressOutside) {
                     return;
                 }
                 match tab {
-                    Some(forward) => anchor.focus_past(presence.popup(), forward),
-                    None => anchor.focus_back(presence.popup()),
+                    Some(forward) => trigger.focus_past(surface_ref, forward),
+                    None => trigger.focus_back(surface_ref),
                 }
             },
         );
@@ -2010,7 +2055,7 @@ fn surface(
     // of its own, whose Tab the platform would take before the focus came
     // back, from the popup's own items; the core moves the focus from the
     // trigger instead (`ElementRef::focus_past`).
-    if trigger.is_some() {
+    if !sheet {
         let change = change.clone();
         let tabbed = tabbed.clone();
         effect(move || {
@@ -2157,6 +2202,9 @@ fn surface(
                         }
                     })
                     .on_cancel(cancel.clone())
+                    // On its way out, Escape and back go to what is under
+                    // it, as with a popup's (`PopupPresence::part`).
+                    .closing(move || !open.get())
                     .child(when(
                         move || parts.grabber.get(),
                         move || parts.grabber_view(),
@@ -2251,9 +2299,10 @@ pub struct MenuProps {
     #[prop(default)]
     pub default_open: Prop<bool>,
     /// How the menu presents itself: `"auto"` (default, a popup on desktops
-    /// and tablets in a regular width, a bottom sheet on phones and tablets
-    /// in a compact width), `"popover"` (always anchored), or `"sheet"`
-    /// (always a bottom sheet over a backdrop).
+    /// and tablets in a regular width and on a foldable iPhone's inner
+    /// screen, a bottom sheet on phones and tablets in a compact width),
+    /// `"popover"` (always anchored), or `"sheet"` (always a bottom sheet
+    /// over a backdrop).
     #[prop(default)]
     pub presentation: Prop<MenuPresentation>,
     /// As a popup: the side of the trigger it goes on (default
@@ -2420,10 +2469,11 @@ impl From<MenuEvent> for ContextMenuEvents {
     }
 }
 
-/// A menu its trigger opens: a popup at the trigger on the desktops and on
-/// a tablet whose window is regular in width (an iPad's by UIKit's
-/// horizontal size class), a sheet at the bottom of the screen (over a
-/// backdrop) on phones and on a tablet in a compact width, whose items
+/// A menu its trigger opens: a popup at the trigger on the desktops, on a
+/// tablet whose window is regular in width (an iPad's by UIKit's
+/// horizontal size class) and on a foldable iPhone's inner screen, a sheet
+/// at the bottom of the screen (over a backdrop) on phones and on a tablet
+/// in a compact width, whose items
 /// are `MenuItem`s, `MenuSeparator`s and `Submenu`s (cascading popups
 /// beside a popup's items, the sheet's next items in a sheet). Choosing an
 /// item, a press outside, Escape and the Android back button close it.
@@ -2598,8 +2648,9 @@ pub struct ContextMenuProps {
     #[prop(default)]
     pub disabled: Prop<bool>,
     /// How the drawn menu presents itself: `"auto"` (default, a popup on
-    /// desktops and tablets in a regular width, a bottom sheet on phones
-    /// and tablets in a compact width), `"popover"` (always anchored), or
+    /// desktops and tablets in a regular width and on a foldable iPhone's
+    /// inner screen, a bottom sheet on phones and tablets in a compact
+    /// width), `"popover"` (always anchored), or
     /// `"sheet"` (always a bottom sheet over a backdrop). Ignored when iOS
     /// or Android shows the system menu (`items`).
     #[prop(default)]
@@ -2680,7 +2731,7 @@ pub struct ContextMenuProps {
     pub grabber_accessibility_label: Prop<Option<SharedString>>,
     /// What it is about: the secondary button on it (desktops), a finger
     /// held on it (touch screens), Shift+F10 or the Menu key while it has
-    /// the focus (the web, Linux) or a screen reader's "show menu" action (macOS,
+    /// the focus (the web, Linux, Windows, Android) or a screen reader's "show menu" action (macOS,
     /// Windows) opens the menu.
     pub trigger: Prop<Option<Slot>>,
     /// iOS and Android: the menu as data, for the system's own context
@@ -2717,13 +2768,13 @@ pub struct ContextMenuProps {
 /// A menu about its trigger: the secondary button (a right click, a
 /// two-finger click) opens it where the pointer is on the desktops; a
 /// finger held on the trigger opens it on touch screens, as a popup where
-/// the finger is on a tablet in a regular width, as a sheet at the bottom
-/// of the screen on phones and on a tablet in a compact width (`Menu`'s
-/// presentations). While it is open, a secondary click outside it, on the trigger or elsewhere, only closes it: it opens no
+/// the finger is on a tablet in a regular width or a foldable iPhone's inner
+/// screen, as a sheet at the bottom of the screen on phones and on a tablet
+/// in a compact width (`Menu`'s presentations). While it is open, a secondary click outside it, on the trigger or elsewhere, only closes it: it opens no
 /// other menu, the app's or the platform's (with `closeOnPressOutside`
 /// false it opens that menu, and another `ContextMenu`'s or this one's
 /// again at the pointer in place of this one). Shift+F10 or the Menu key on the focused
-/// trigger (the web, Linux) and a screen reader's "show menu" action (VoiceOver's
+/// trigger (the web, Linux, Windows, Android) and a screen reader's "show menu" action (VoiceOver's
 /// VO-Shift-M on macOS, UI Automation's `ShowContextMenu` on Windows) open
 /// it below the trigger with the keyboard focus on its first enabled item,
 /// as WAI-ARIA has it, and closing it gives the focus back to the trigger.
@@ -2824,7 +2875,7 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
         let now = open.get();
         let before = shown.replace(now);
         if now && !before && untracked(|| open.opened_by_app()) {
-            point.set(None);
+            untracked(|| point.set(None));
             keyed.replace(Some(Keyed::First));
         }
     });

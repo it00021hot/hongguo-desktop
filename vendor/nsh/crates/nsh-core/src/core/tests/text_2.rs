@@ -555,6 +555,187 @@ fn text_a_scroll_makes_as_it_was_estimated_lays_nothing_out_again() {
     assert_eq!(c.layout.computed, 0);
 }
 
+/// Culled `items-baseline` rows whose single-style texts match their cached
+/// sample baseline lay nothing out again as scrolling materializes them.
+#[test]
+fn baseline_rows_a_scroll_makes_as_estimated_lay_nothing_out_again() {
+    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(100.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    for i in 0..200u32 {
+        let row = 10 + 5 * i;
+        let label = row + 1;
+        let label_run = row + 2;
+        let value = row + 3;
+        let value_run = row + 4;
+        ops.extend([
+            Op::Create {
+                id: row,
+                tag: Tag::View,
+            },
+            class_op(row, "flex-row items-baseline"),
+            Op::Create {
+                id: label,
+                tag: Tag::Text,
+            },
+            class_op(label, "w-[80px] text-[12px]"),
+            Op::CreateText {
+                id: label_run,
+                text: format!("L{i}"),
+            },
+            Op::Insert {
+                parent: label,
+                child: label_run,
+                before: None,
+            },
+            Op::Create {
+                id: value,
+                tag: Tag::Text,
+            },
+            class_op(value, "flex-1 text-[19px]"),
+            Op::CreateText {
+                id: value_run,
+                text: format!("V{i}"),
+            },
+            Op::Insert {
+                parent: value,
+                child: value_run,
+                before: None,
+            },
+            Op::Insert {
+                parent: row,
+                child: label,
+                before: None,
+            },
+            Op::Insert {
+                parent: row,
+                child: value,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: row,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+
+    c.layout.computed = 0;
+    for step in 1..=20 {
+        c.set_scroll_offset(2, point(Points::ZERO, Points(50.0 * step as f32)), 0);
+        let batch = c.commit().unwrap();
+        assert!(
+            !batch
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::ScrollBy { id: 2, .. })),
+            "step {step} should not emit ScrollBy when baseline matched estimate"
+        );
+    }
+    assert_eq!(c.layout.computed, 0);
+    // Spot-check a scrolled-in row's baseline alignment (19 * 0.95 - 12 * 0.95 = 6.65).
+    let label_y = c.measure(10 + 5 * 40 + 1).unwrap().frame.origin.y.0;
+    let value_y = c.measure(10 + 5 * 40 + 3).unwrap().frame.origin.y.0;
+    assert!(
+        (label_y - value_y - 6.65).abs() < 0.5,
+        "label={label_y}, value={value_y}"
+    );
+}
+
+/// Once `MeasureCache::lines` reaches capacity, deferred baseline estimation
+/// skips preparing one-character samples for uncached overflow styles instead
+/// of re-preparing on every call, while still computing their real baseline
+/// once materialized.
+#[test]
+fn deferred_baseline_does_not_reprepare_samples_past_line_cache_cap() {
+    let mut c = Core::new(BaselineEngine, size_pt(320.0, 200.0));
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(100.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+        Op::Create {
+            id: 3,
+            tag: Tag::View,
+        },
+        style_op(3, &[("height", StyleValue::Number(600.0))]),
+        Op::Insert {
+            parent: 2,
+            child: 3,
+            before: None,
+        },
+    ];
+    // 32 distinct styles fill `MeasureCache::lines` (LINES = 32); add 6 more
+    // rows in a 33rd style (`44px`) that cannot fit in `lines`.
+    for i in 0..38u32 {
+        let row = 10 + 3 * i;
+        let text = row + 1;
+        let run = row + 2;
+        let font = if i < 32 { 10.0 + i as f32 } else { 44.0 };
+        ops.extend([
+            Op::Create {
+                id: row,
+                tag: Tag::View,
+            },
+            class_op(row, "flex-row items-baseline"),
+            Op::Create {
+                id: text,
+                tag: Tag::Text,
+            },
+            style_op(
+                text,
+                &[
+                    ("width", StyleValue::Number(100.0)),
+                    ("fontSize", StyleValue::Number(font)),
+                ],
+            ),
+            Op::CreateText {
+                id: run,
+                text: format!("Row {i}"),
+            },
+            Op::Insert {
+                parent: text,
+                child: run,
+                before: None,
+            },
+            Op::Insert {
+                parent: row,
+                child: text,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: row,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    // 32 cached styles (1 prepare for `line_height` + 1 lazy prepare for
+    // `estimated_baseline` = 64) plus 6 `line_height` prepares for the
+    // overflow rows = 70; `estimated_baseline` must add 0 prepares past cap.
+    assert_eq!(c.work_counts().text_prepares, 70);
+}
+
 #[test]
 fn span_test_ids_reuse_fitted_and_hidden_layouts() {
     for (fit, hidden) in [(true, false), (false, true)] {
@@ -3377,6 +3558,129 @@ fn equal_texts_in_a_commit_share_one_typesetting() {
     let rows = c.nodes.iter().filter(|(_, n)| n.kind == Kind::Text).count();
     assert!(rows > 16, "a screen of rows: {rows}");
     assert_eq!(engine.prepares(), rows);
+}
+
+/// The cells of a page shown again, each of a width its style gives it,
+/// take the sizes and layouts kept from the time it was shown before: none
+/// is prepared, in a batch or alone. In another width all are, in a batch.
+#[test]
+fn cells_shown_again_prepare_nothing() {
+    let mut c = Core::new(
+        FakeEngine {
+            batches: true,
+            colors_at_draw: true,
+            ..FakeEngine::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    let page = |c: &mut Core<FakeEngine>, first: u32, class: &str| {
+        let labels: Vec<String> = (0..12).map(|i| format!("label {i}")).collect();
+        rows_of(c, first, &labels);
+        let cells = (0..12).map(|i| class_op(first + 1 + 2 * i, class));
+        apply(c, cells.collect());
+        let sizes: Vec<_> = text_sizes(c.commit().unwrap())
+            .into_iter()
+            .map(|(_, size)| size)
+            .collect();
+        let remove = Op::Remove {
+            parent: ROOT_ID,
+            child: first,
+        };
+        apply(c, vec![remove]);
+        c.commit();
+        sizes
+    };
+    let first = page(&mut c, 100, "w-20 px-2");
+    assert_eq!(first.len(), 12);
+    assert_eq!(*c.text_engine.batched.borrow(), [12]);
+    let prepares = c.text_engine.prepares.get();
+    assert_eq!(page(&mut c, 200, "w-20 px-2"), first);
+    assert_eq!(*c.text_engine.batched.borrow(), [12]);
+    assert_eq!(c.text_engine.prepares.get(), prepares);
+    page(&mut c, 300, "w-40 px-2");
+    assert_eq!(*c.text_engine.batched.borrow(), [12, 12]);
+}
+
+/// Texts changed together (a list's rows taking other items) are prepared
+/// in one batch before their new sizes are looked at, and are laid out as
+/// an engine preparing each on its own lays them out. A text whose size is
+/// known (rows moved by one) is not in a batch.
+#[test]
+fn changed_texts_prepared_in_one_batch() {
+    let run = |batches: bool| {
+        let mut c = Core::new(
+            FakeEngine {
+                batches,
+                ..FakeEngine::default()
+            },
+            size_pt(320.0, 480.0),
+        );
+        let mut ops = Vec::new();
+        // Of one width, so a text of more lines resizes its box.
+        for i in 0..10u32 {
+            let (text, chars) = (200 + i, 300 + i);
+            ops.extend([
+                Op::Create {
+                    id: text,
+                    tag: Tag::Text,
+                },
+                class_op(text, "w-20"),
+                Op::CreateText {
+                    id: chars,
+                    text: "a".repeat(1 + i as usize),
+                },
+                Op::Insert {
+                    parent: text,
+                    child: chars,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: text,
+                    before: None,
+                },
+            ]);
+        }
+        apply(&mut c, ops);
+        let sizes = |c: &mut Core<FakeEngine>| {
+            let batch = c.commit().unwrap();
+            batch
+                .items
+                .into_iter()
+                .filter_map(|i| match i {
+                    MountItem::Text {
+                        id, text, content, ..
+                    } => Some((id, text.text.to_string(), content.size)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut seen = vec![sizes(&mut c)];
+        let mut prepares = vec![c.text_engine.prepares.get()];
+        // Other texts, then those moved by one row.
+        for shift in [0, 1] {
+            let ops = (0..10u32)
+                .map(|i| Op::SetText {
+                    id: 300 + i,
+                    text: "b".repeat(20 - ((i + shift) % 10) as usize),
+                })
+                .collect();
+            apply(&mut c, ops);
+            seen.push(sizes(&mut c));
+            prepares.push(c.text_engine.prepares.get());
+        }
+        let batched = c.text_engine.batched.borrow().clone();
+        (seen, prepares, batched)
+    };
+    let (expected, one_by_one, none) = run(false);
+    let (seen, prepares, batched) = run(true);
+    assert_eq!(expected[1].len(), 10);
+    assert_eq!(expected[2].len(), 10);
+    assert_eq!(seen, expected);
+    assert_eq!(prepares, one_by_one, "each text prepared once");
+    assert_eq!(none, [0usize; 0]);
+    // None for the texts that moved: their sizes are known.
+    assert_eq!(batched, [10, 10]);
 }
 
 /// An engine that prepares in batches gets a page's new texts in one batch

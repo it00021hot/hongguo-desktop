@@ -1,6 +1,6 @@
 # NSH 壳开发与验证
 
-当前使用 NSH 0.10.1 固定源码 `vendor/nsh`，上游发布提交为 `b799cb02bf7b01ffec81b2d2df6b42fee56f9b74`。启动、检查、打包统一使用仓库构建的 NSH CLI。旧 Tauri、GPUI 和 WebView 流程仅保存在备份分支，不能恢复。
+当前使用 NSH 0.11.0 固定源码 `vendor/nsh`，上游发布提交为 `02c8f4fbae450c705340178e1ce34e49a44961c8`。启动、检查、打包统一使用仓库构建的 NSH CLI。旧 Tauri、GPUI 和 WebView 流程仅保存在备份分支，不能恢复。
 
 ## 工具与入口
 
@@ -10,6 +10,7 @@
 cargo build --locked --manifest-path vendor/nsh/Cargo.toml -p nsh-cli --target-dir target/nsh-cli
 nsh run crates/hongguo-nsh
 nsh check crates/hongguo-nsh
+cargo build-tool macos-assets aarch64-apple-darwin   # 或 x86_64-apple-darwin；macOS 打包前生成声明资产
 nsh package crates/hongguo-nsh --target windows
 nsh package crates/hongguo-nsh --target macos --arch arm64 --sign -
 nsh package crates/hongguo-nsh --target android --abi arm64-v8a
@@ -18,6 +19,7 @@ nsh package crates/hongguo-nsh --target ios --sign '<identity>' --profile '<prof
 ```
 
 Makefile 直接调用 `target/nsh-cli/debug/nsh`，可通过 `NSH` 指定本机另一个固定 CLI 路径。macOS 的 Makefile 设置 VVdeC 的阻塞等待策略，本机开发使用 `make dev`。全局官方 CLI 0.9 起用 `nsh upgrade stable` 更新自身。
+macOS 打包由 `macos-assets` 生成对应架构的 libde265 到忽略目录 `crates/hongguo-nsh/macos-assets/`，再经 `nsh.json` 的 `macos.assets` 交给 NSH 0.11 复制并随应用签名；切换打包架构前重新生成。
 直接运行 CLI 时使用 `VVDEC_BUSY_WAIT_TIME_MIN=0 VVDEC_BUSY_WAIT_TIME_MAX=0 nsh run crates/hongguo-nsh`。
 正式 macOS 包通过 `macos.infoPlist.LSEnvironment` 在进程初始化前设置相同策略。
 名称、ID、版本、图标、平台 plist、窗口参数与 `nativeHost` 接入配置统一位于 `crates/hongguo-nsh/nsh.json`。客户端开发、检查、构建、运行、打包及资源维护均无需 Node.js/npm。
@@ -59,7 +61,7 @@ Windows 安装与卸载提示通过 `windows.installerLanguage=ChineseSimplified
 
 Android 需要 `ANDROID_HOME`、`ANDROID_NDK_HOME`（兼容 `NDK_HOME`）、JDK 和 SDK 37。NDK 必须匹配认证媒体 SDK 的 `30.0.16248370`。应用最低 API 28，`android.abis` 默认 arm64-v8a；未配置的 ABI 明确失败。NSH 负责 AAPT2、zipalign、APK/AAB 和签名，不依赖 Gradle。默认用调试签名；正式签名使用 `--keystore`、`--key-alias` 和环境变量 `NSH_KEYSTORE_PASSWORD`，不将密码放入命令历史或日志。
 
-`NSH_DISTRIBUTION` 必须指向校验后的 embedding SDK 安装目录，其中包含 `embed/android/nsh.aar`。从与 vendor 固定版本一致的 [官方发布页](https://github.com/longbridge/nsh/releases/tag/v0.10.1) 下载 `nsh-embed-android.zip` 及 `.sha256`，验证 SHA-256 后将归档内的 `nsh-embed-android/nsh.aar` 提取到上述位置。Java 层从 vendor 源码构建，原生库取本项目宿主的 `libnsh.so`，链接器压缩动态重定位条目。最终链接拒绝未解析符号，ELF 审计拒绝静态 C++ 运行库残留的动态导入。HTTP 明文只允许回环媒体供数。
+`NSH_DISTRIBUTION` 必须指向校验后的 embedding SDK 安装目录，其中包含 `embed/android/nsh.aar`。从与 vendor 固定版本一致的 [官方发布页](https://github.com/longbridge/nsh/releases/tag/v0.11.0) 下载 `nsh-embed-android.zip` 及 `.sha256`，验证 SHA-256 后将归档内的 `nsh-embed-android/nsh.aar` 提取到上述位置。Java 层从 vendor 源码构建，原生库取本项目宿主的 `libnsh.so`，链接器压缩动态重定位条目。最终链接拒绝未解析符号，ELF 审计拒绝静态 C++ 运行库残留的动态导入。HTTP 明文只允许回环媒体供数。
 
 iOS 需要完整 Xcode，最低 16.0。设备签名通过 NSH `--sign` 与 `--profile`，profile 必须授权 `com.guava.app`；缺少参数时 NSH 保留未签名 `.app` 并警告，不能报告为可安装包。模拟器由 NSH ad hoc 签名。凭证通过安全文件、环境或 CI secrets 注入，不入库。
 

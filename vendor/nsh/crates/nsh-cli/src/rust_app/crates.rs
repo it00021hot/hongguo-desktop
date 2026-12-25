@@ -98,15 +98,10 @@ impl AppCrate {
         &self.dir
     }
 
-    /// The Cargo features the app turns on.
-    pub(crate) fn features(&self) -> &[String] {
-        &self.features
-    }
-
     /// `cargo <subcommand>` for this crate, run in its directory: its own
     /// workspace and target directory, as `cargo` there would use.
     pub(crate) fn cargo(&self, subcommand: &str) -> Command {
-        let mut cmd = Command::new(cargo());
+        let mut cmd = cargo_command();
         cmd.arg(subcommand)
             .arg("--manifest-path")
             .arg(self.dir.join("Cargo.toml"))
@@ -284,9 +279,9 @@ impl Nsh {
     /// Where the app's `crates` take nsh's crates from, as their
     /// dependencies say (`cargo metadata --no-deps`): from crates.io, or by
     /// path from one checkout, whatever its version. A direct Git dependency
-    /// Cargo resolves to a checkout uses that checkout, and its locked
-    /// revision must be this `nsh`'s: a different one stops the command,
-    /// naming both, instead of being retargeted ([`Nsh::resolve`] is the
+    /// Cargo resolves to a checkout uses that checkout, and a locked
+    /// revision other than this `nsh`'s is warned about, naming both, and
+    /// built as it is, never retargeted ([`Nsh::resolve`] is the
     /// resolution alone, for tests that use fixture checkouts). Mixed
     /// sources stop the command before a build fails on two `nsh-core`s.
     pub(super) fn of(crates: &[AppCrate]) -> anyhow::Result<Nsh> {
@@ -296,8 +291,16 @@ impl Nsh {
     /// [`Nsh::of`] with the revision this `nsh` was built from, for tests.
     pub(super) fn of_with(crates: &[AppCrate], built: &str) -> anyhow::Result<Nsh> {
         let nsh = Self::resolve(crates)?;
-        if let Nsh::Git { checkout, rev, .. } = &nsh {
-            check_checkout(checkout, rev.as_deref(), built)?;
+        if let Nsh::Git { checkout, rev, .. } = &nsh
+            && let Some(warning) = check_checkout(checkout, rev.as_deref(), built)
+        {
+            // Once a command: it finds the app's nsh more than once.
+            static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+            if !warned.contains(&warning) {
+                crate::ui::warn(&warning);
+                warned.push(warning);
+            }
         }
         Ok(nsh)
     }
@@ -493,14 +496,14 @@ pub(super) fn checkout_of(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Stops a Git pin this `nsh` cannot honor: the checkout's locked revision
-/// must be `built`'s when both are known, and its workspace version must be
-/// [`VERSION`] when they are not.
-pub(super) fn check_checkout(
-    checkout: &Path,
-    rev: Option<&str>,
-    built: &str,
-) -> anyhow::Result<()> {
+/// What tells a Git pin of another nsh from this `nsh`, when it is one: the
+/// checkout's locked revision against `built` when both are known, else its
+/// workspace version against [`VERSION`]. It is only a warning (owner,
+/// T-16006): nsh's crates keep working across nearby versions, so the app
+/// builds with the nsh it pins. A pin that truly cannot work fails in its
+/// build or, when this `nsh`'s bundle needs a runtime the pin lacks, when
+/// the app starts; the warning before names both sides and the way out.
+pub(super) fn check_checkout(checkout: &Path, rev: Option<&str>, built: &str) -> Option<String> {
     check_checkout_on(checkout, rev, built, env!("NSH_CHANNEL") == "nightly")
 }
 
@@ -511,39 +514,32 @@ pub(super) fn check_checkout_on(
     rev: Option<&str>,
     built: &str,
     nightly: bool,
-) -> anyhow::Result<()> {
+) -> Option<String> {
     let rev = rev.map(str::to_owned).or_else(|| checkout_rev(checkout));
     match (rev.as_deref(), built) {
-        (Some(rev), built) if built != "unknown" => {
-            if rev != built {
-                let pinned = checkout_version(checkout).ok();
-                bail!(
-                    "{}",
-                    pin_mismatch(pinned.as_deref(), Some(rev), Some(built), nightly)
-                );
-            }
-        }
+        (Some(rev), built) if built != "unknown" => (rev != built).then(|| {
+            let pinned = checkout_version(checkout).ok();
+            pin_mismatch(pinned.as_deref(), Some(rev), Some(built), nightly)
+        }),
         _ => {
-            let version = checkout_version(checkout)?;
-            if version != VERSION {
+            // No version to compare either: nothing tells the two apart.
+            let version = checkout_version(checkout).ok()?;
+            (version != VERSION).then(|| {
                 let built = (built != "unknown").then_some(built);
-                bail!(
-                    "{}",
-                    pin_mismatch(Some(&version), rev.as_deref(), built, nightly)
-                );
-            }
+                pin_mismatch(Some(&version), rev.as_deref(), built, nightly)
+            })
         }
     }
-    Ok(())
 }
 
-/// What stops a Git pin this `nsh` cannot honor (#6516): each side's
-/// version, the pinned checkout's (`pinned`, its `[workspace.package]`) and
+/// The warning for a Git pin of another nsh (#6516): each side's version,
+/// the pinned checkout's (`pinned`, its `[workspace.package]`) and
 /// [`VERSION`], with the short revision that tells two builds of one version
 /// apart, or the pinned revision alone when the checkout has no version;
-/// and the `Cargo.toml` change that points the app at this `nsh`: its
-/// revision when known (a build of a stable version need not be its tag's
-/// commit), else its version's release tag, which the version check takes.
+/// that the app builds with its pin; and `nsh update`, which moves the pin
+/// to this `nsh`, or the `Cargo.toml` change that does the same by hand:
+/// its revision when known (a build of a stable version need not be its
+/// tag's commit), else its version's release tag.
 fn pin_mismatch(
     pinned: Option<&str>,
     rev: Option<&str>,
@@ -567,8 +563,9 @@ fn pin_mismatch(
         None => format!("tag = \"v{VERSION}\""),
     };
     format!(
-        "this app pins {app}, but this nsh is {this}; to build it with this nsh, \
-         set its nsh Git dependencies in Cargo.toml to `{pin}`, or run it with {app}"
+        "this app pins {app} and this nsh is {this}; building it with {app}. \
+         If it fails to build or run, `nsh update` moves the app to this nsh \
+         (or set its nsh Git dependencies in Cargo.toml to `{pin}`)"
     )
 }
 
@@ -687,6 +684,7 @@ pub(crate) fn runner_only(entry: &Path) -> anyhow::Result<RustApp> {
     };
     let ios_simulator = IosSimulatorConfig::of(&entry, manifest.as_ref());
     let app = RustApp {
+        dir: dir.to_owned(),
         workspace: dir.join(".nsh/rust"),
         nsh,
         crates: Vec::new(),
@@ -699,6 +697,40 @@ pub(crate) fn runner_only(entry: &Path) -> anyhow::Result<RustApp> {
         modules: Vec::new(),
         minimums,
         ios_simulator,
+        shared: false,
+    };
+    app.write_workspace()?;
+    Ok(app)
+}
+
+/// A workspace that describes the crate `package` in `dir` alone, with
+/// `features` on (`nsh compat record`): an nshm's own repository, with no
+/// app around it. It is written in the crate's `.nsh/rust-describe` and
+/// builds in the crate's `target`.
+pub(crate) fn for_crate(
+    dir: &Path,
+    package: String,
+    features: Vec<String>,
+) -> anyhow::Result<RustApp> {
+    let krate = AppCrate::new(package, dir.to_owned()).with_features(features);
+    check_crates(&[(dir.display().to_string(), krate.clone())])?;
+    let crates = vec![krate];
+    let nsh = Nsh::for_app(&crates)?;
+    let watched = watched(&crates, nsh.source());
+    let retargeted = retargeted(&crates, &nsh)?;
+    let app = RustApp {
+        dir: dir.to_owned(),
+        workspace: dir.join(".nsh/rust-describe"),
+        nsh,
+        crates,
+        watched,
+        watch_ignored: Vec::new(),
+        root: None,
+        retargeted,
+        unify: false,
+        modules: Vec::new(),
+        minimums: AppleMinimums::default(),
+        ios_simulator: IosSimulatorConfig::of(dir, None),
         shared: false,
     };
     app.write_workspace()?;
@@ -825,6 +857,7 @@ pub(crate) fn of(
         None
     };
     let app = RustApp {
+        dir: dir.to_owned(),
         workspace,
         nsh,
         crates,
@@ -1099,7 +1132,7 @@ pub(super) fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<CargoModules> {
     let mut found: Vec<(String, String, AppCrate)> = Vec::new();
     for (i, c) in crates.iter().enumerate() {
         let manifest = c.dir.join("Cargo.toml");
-        let output = Command::new(cargo())
+        let output = cargo_command()
             .args(["metadata", "--format-version", "1", "--manifest-path"])
             .arg(&manifest)
             .output()
@@ -1194,7 +1227,7 @@ pub(super) fn workspace_stale_nsh_core(workspace: &Path, triple: Option<&str>) -
         Some(triple) => triple.to_owned(),
         None => host_triple()?,
     };
-    let output = Command::new(cargo())
+    let output = cargo_command()
         .args([
             "metadata",
             "--format-version",
@@ -1772,7 +1805,7 @@ pub(crate) const NSH_CRATES: &[&str] = &[
 /// metadata --no-deps` gives them (`name`, `req`, `path` for one by path).
 pub(super) fn nsh_dependencies(c: &AppCrate) -> anyhow::Result<Vec<serde_json::Value>> {
     let manifest = c.dir.join("Cargo.toml");
-    let output = Command::new(cargo())
+    let output = cargo_command()
         .args([
             "metadata",
             "--no-deps",
@@ -1834,7 +1867,7 @@ pub(super) fn nsh_dependencies(c: &AppCrate) -> anyhow::Result<Vec<serde_json::V
     if git || patched {
         // --no-deps reports declarations, not the locked Git checkout or
         // registry dependencies redirected by the app's [patch] tables.
-        let output = Command::new(cargo())
+        let output = cargo_command()
             .args(["metadata", "--format-version", "1", "--manifest-path"])
             .arg(&manifest)
             .output()
@@ -1977,7 +2010,7 @@ pub(super) fn resolve_git_dependencies(
 /// it, with its inherited values resolved.
 pub(super) fn package_metadata(dir: &Path) -> anyhow::Result<serde_json::Value> {
     let manifest = dir.join("Cargo.toml");
-    let output = Command::new(cargo())
+    let output = cargo_command()
         .args([
             "metadata",
             "--no-deps",

@@ -101,6 +101,9 @@ jobs:
       - name: Build the repository NSH CLI
         if: inputs.package
         run: cargo build --locked --manifest-path vendor/nsh/Cargo.toml -p nsh-cli --target-dir target/nsh-cli
+      - name: Prepare macOS packaged asset
+        if: ${{ inputs.package && matrix.target == 'macos' }}
+        run: cargo build-tool macos-assets '${{ matrix.triple }}'
       - name: Package through NSH
         if: inputs.package
         run: ./target/nsh-cli/debug/nsh${{ matrix.target == 'windows' && '.exe' || '' }} package crates/hongguo-nsh --target '${{ matrix.target }}' --out 'target/packages/${{ matrix.triple }}' ${{ matrix.args }}

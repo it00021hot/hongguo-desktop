@@ -9,10 +9,7 @@ use crate::{
     ui,
 };
 use hongguo_common::{AppError, AppResult};
-use nsh_core::{
-    file_dialog::{FileFilter, OpenDialog},
-    prelude::*,
-};
+use nsh_core::{file_dialog::FileFilter, prelude::*};
 use std::path::PathBuf;
 
 enum Selected {
@@ -73,11 +70,11 @@ fn choose(
     notice: Signal<SharedString>,
 ) {
     let filter = FileFilter::new(tr("localVideo.files").to_string(), local_video::EXTENSIONS);
-    let dialog = OpenDialog::files()
+    let dialog = file_dialog()
         .title(tr("localVideo.open").to_string())
         .filter(filter.clone());
     picking.set(true);
-    let answer = nsh_core::element::pick_paths(dialog);
+    let answer = dialog.open_files();
     spawn(async move {
         let result = select(session, answer.await, filter).await;
         if !picking.try_set(false) {
@@ -102,13 +99,10 @@ fn choose(
 
 async fn select(
     session: SessionHandle,
-    answer: Result<Option<Vec<PathBuf>>, String>,
+    answer: Result<Vec<PathBuf>, String>,
     filter: FileFilter,
 ) -> AppResult<Option<Selected>> {
-    let Some(path) = answer
-        .map_err(AppError::Internal)?
-        .and_then(|paths| paths.into_iter().next())
-    else {
+    let Some(path) = answer.map_err(AppError::Internal)?.into_iter().next() else {
         return Ok(None);
     };
     if !filter.matches(&path) {

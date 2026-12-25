@@ -13,7 +13,7 @@ use taffy::{
 use crate::{
     css,
     effects::{
-        BackdropMaterial, BlendMode, BoxShadow, ClipInset, Cursor, Effects, Filter, GlassEffect,
+        BackdropMaterial, BlendMode, BoxShadow, ClipPath, Cursor, Effects, Filter, GlassEffect,
         Gradient, KeyframeAnimation, Keyframes, MacOsBackdrop, Outline, Transition,
         TransitionProps,
     },
@@ -205,6 +205,31 @@ pub enum FamilyName<'a> {
     Named(&'a str),
 }
 
+/// A family of a `fontFamily` list: a bare generic name is a keyword in any
+/// case (`Monospace`), as CSS keywords are and as [`css_font_families`]
+/// writes it; a quoted one always names a family.
+fn family_name(name: &str, quoted: bool) -> FamilyName<'_> {
+    const GENERIC: [(&str, FamilyName<'static>); 10] = [
+        ("system-ui", FamilyName::System),
+        ("sans-serif", FamilyName::System),
+        ("ui-sans-serif", FamilyName::System),
+        ("-apple-system", FamilyName::System),
+        ("BlinkMacSystemFont", FamilyName::System),
+        ("serif", FamilyName::Serif),
+        ("ui-serif", FamilyName::Serif),
+        ("monospace", FamilyName::Monospace),
+        ("ui-monospace", FamilyName::Monospace),
+        ("ui-rounded", FamilyName::Rounded),
+    ];
+    if quoted {
+        return FamilyName::Named(name);
+    }
+    GENERIC
+        .iter()
+        .find(|(keyword, _)| keyword.eq_ignore_ascii_case(name))
+        .map_or(FamilyName::Named(name), |(_, family)| *family)
+}
+
 /// Scans a quoted `fontFamily` item after its opening `quote`: returns the
 /// unescaped, trimmed family name (borrowing when no `\` escape appears) and
 /// the slice after the closing quote (or `""` if unclosed).
@@ -288,15 +313,7 @@ pub fn font_families(value: &str) -> impl Iterator<Item = FamilyName<'_>> {
                 if family.is_empty() {
                     continue;
                 }
-                return Some(match family {
-                    name if quoted => FamilyName::Named(name),
-                    "system-ui" | "sans-serif" | "ui-sans-serif" | "-apple-system"
-                    | "BlinkMacSystemFont" => FamilyName::System,
-                    "serif" | "ui-serif" => FamilyName::Serif,
-                    "monospace" | "ui-monospace" => FamilyName::Monospace,
-                    "ui-rounded" => FamilyName::Rounded,
-                    name => FamilyName::Named(name),
-                });
+                return Some(family_name(family, quoted));
             }
         },
     )
@@ -333,15 +350,7 @@ pub fn for_each_font_family(value: &str, mut resolve: impl FnMut(FamilyName<'_>)
             (name, false)
         };
         if !family.is_empty() {
-            resolve(match family {
-                name if quoted => FamilyName::Named(name),
-                "system-ui" | "sans-serif" | "ui-sans-serif" | "-apple-system"
-                | "BlinkMacSystemFont" => FamilyName::System,
-                "serif" | "ui-serif" => FamilyName::Serif,
-                "monospace" | "ui-monospace" => FamilyName::Monospace,
-                "ui-rounded" => FamilyName::Rounded,
-                name => FamilyName::Named(name),
-            });
+            resolve(family_name(family, quoted));
         }
     }
 }
@@ -1134,7 +1143,7 @@ impl TransformOrigin {
             if let Some(pct) = p.strip_suffix('%') {
                 return pct.trim().parse::<f32>().ok().map(|v| fraction(v / 100.0));
             }
-            p.strip_suffix("px")
+            css::strip_unit(p, "px")
                 .unwrap_or(p)
                 .parse::<f32>()
                 .ok()
@@ -1164,7 +1173,7 @@ impl TransformOrigin {
             }
         }
         let z = match parts.get(2) {
-            Some(p) => px(p.strip_suffix("px").unwrap_or(p).parse::<f32>().ok()?),
+            Some(p) => px(css::strip_unit(p, "px").unwrap_or(p).parse::<f32>().ok()?),
             None => Points::ZERO,
         };
         Some(Self {
@@ -1333,6 +1342,160 @@ struct FeatureTable {
 static FEATURES: LazyLock<Mutex<FeatureTable>> =
     LazyLock::new(|| Mutex::new(FeatureTable::default()));
 
+/// Splits CSS's quoted four-byte tags with their values: the grammar of
+/// `font-feature-settings` and `font-variation-settings`. `value` reads what
+/// follows a tag (`""` when nothing does).
+fn tagged_settings(input: &str, value: impl Fn(&str) -> Option<u32>) -> Option<Vec<Feature>> {
+    let whitespace = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c');
+    let mut rest = input.trim_matches(whitespace);
+    let mut features = Vec::new();
+    loop {
+        let quote = *rest.as_bytes().first()?;
+        if !matches!(quote, b'\'' | b'"') {
+            return None;
+        }
+        let mut bytes = rest.bytes().skip(1).peekable();
+        let mut tag = [0; 4];
+        let mut len = 0;
+        loop {
+            let mut b = bytes.next()?;
+            if b == quote {
+                break;
+            }
+            if b == b'\\' {
+                b = bytes.next()?;
+                // Escaped CSS newlines contribute no character to the tag.
+                if matches!(b, b'\n' | b'\r' | 12) {
+                    if b == b'\r' && bytes.peek() == Some(&b'\n') {
+                        bytes.next();
+                    }
+                    continue;
+                }
+                if b.is_ascii_hexdigit() {
+                    let mut code = (b as char).to_digit(16)?;
+                    for _ in 1..6 {
+                        if !bytes.peek().is_some_and(u8::is_ascii_hexdigit) {
+                            break;
+                        }
+                        code = code * 16 + (bytes.next()? as char).to_digit(16)?;
+                    }
+                    if bytes
+                        .peek()
+                        .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 12))
+                        && bytes.next() == Some(b'\r')
+                        && bytes.peek() == Some(&b'\n')
+                    {
+                        bytes.next();
+                    }
+                    b = u8::try_from(code).ok()?;
+                }
+            }
+            if !b.is_ascii_alphanumeric() && b != b'_' {
+                return None;
+            }
+            *tag.get_mut(len)? = b;
+            len += 1;
+        }
+        if len != tag.len() {
+            return None;
+        }
+        rest = rest[rest.len() - bytes.count()..].trim_start_matches(whitespace);
+        let end = rest.find(',').unwrap_or(rest.len());
+        let value = value(rest[..end].trim_matches(whitespace))?;
+        features.push((tag, value));
+        if end == rest.len() {
+            break;
+        }
+        rest = rest[end + 1..].trim_start_matches(whitespace);
+    }
+    Some(features)
+}
+
+/// CSS's `font-variation-settings`: a variable font's axes and their values,
+/// interned as [`FontFeatureSettings`] are. The empty list (`normal`) resets
+/// inherited settings.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct FontVariationSettings(u32);
+
+#[derive(Default)]
+struct VariationTable {
+    /// By the axes and their values' bits.
+    ids: HashMap<&'static [Feature], FontVariationSettings>,
+    values: Vec<InternedVariations>,
+}
+
+struct InternedVariations {
+    axes: &'static [([u8; 4], f32)],
+    css: &'static str,
+}
+
+static VARIATIONS: LazyLock<Mutex<VariationTable>> =
+    LazyLock::new(|| Mutex::new(VariationTable::default()));
+
+impl FontVariationSettings {
+    /// Parses CSS: quoted axis tags (four ASCII letters, digits or
+    /// underscores), each followed by a number, separated by commas; or
+    /// `normal`. A repeated axis takes its last value.
+    pub fn parse(input: &str) -> Option<Self> {
+        if input.len() > FontFeatureSettings::MAX_INPUT_BYTES {
+            return None;
+        }
+        if input.trim().eq_ignore_ascii_case("normal") {
+            return Some(Self::default());
+        }
+        let axes = tagged_settings(input, |value| {
+            // `-0` is `0`; no `inf`, `nan` or missing number.
+            let value: f32 = value.parse().ok()?;
+            value.is_finite().then_some((value + 0.0).to_bits())
+        })?;
+        let axes: BTreeMap<_, _> = axes.into_iter().collect();
+        let entries: Vec<Feature> = axes.into_iter().collect();
+        let mut table = VARIATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = table.ids.get(entries.as_slice()) {
+            return Some(id);
+        }
+        let id = Self(u32::try_from(table.values.len()).ok()?.checked_add(1)?);
+        let axes: Vec<_> = entries
+            .iter()
+            .map(|&(tag, value)| (tag, f32::from_bits(value)))
+            .collect();
+        let css: Vec<_> = axes
+            .iter()
+            .map(|(tag, value)| format!("\"{}\" {value}", tag.escape_ascii()))
+            .collect();
+        // For the process's lifetime, as `FontFeatureSettings::intern`.
+        table.values.push(InternedVariations {
+            axes: Box::leak(axes.into_boxed_slice()),
+            css: Box::leak(css.join(", ").into_boxed_str()),
+        });
+        table.ids.insert(Box::leak(entries.into_boxed_slice()), id);
+        Some(id)
+    }
+
+    /// The axes and their values, by tag.
+    pub fn axes(self) -> &'static [([u8; 4], f32)] {
+        if self.0 == 0 {
+            return &[];
+        }
+        VARIATIONS.lock().unwrap_or_else(|e| e.into_inner()).values[self.0 as usize - 1].axes
+    }
+
+    /// The canonical CSS.
+    pub fn css(self) -> &'static str {
+        if self.0 == 0 {
+            return "normal";
+        }
+        VARIATIONS.lock().unwrap_or_else(|e| e.into_inner()).values[self.0 as usize - 1].css
+    }
+}
+
+impl std::fmt::Debug for FontVariationSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FontVariationSettings({:?})", self.css())
+    }
+}
+
 impl FontFeatureSettings {
     const MAX_INPUT_BYTES: usize = 1024;
     // Each canonical entry takes at least 10 bytes including the separator,
@@ -1410,73 +1573,12 @@ impl FontFeatureSettings {
         {
             return Some(Self::default());
         }
-        let mut rest = input.trim_matches(whitespace);
-        let mut features = Vec::new();
-        loop {
-            let quote = *rest.as_bytes().first()?;
-            if !matches!(quote, b'\'' | b'"') {
-                return None;
-            }
-            let mut bytes = rest.bytes().skip(1).peekable();
-            let mut tag = [0; 4];
-            let mut len = 0;
-            loop {
-                let mut b = bytes.next()?;
-                if b == quote {
-                    break;
-                }
-                if b == b'\\' {
-                    b = bytes.next()?;
-                    // Escaped CSS newlines contribute no character to the tag.
-                    if matches!(b, b'\n' | b'\r' | 12) {
-                        if b == b'\r' && bytes.peek() == Some(&b'\n') {
-                            bytes.next();
-                        }
-                        continue;
-                    }
-                    if b.is_ascii_hexdigit() {
-                        let mut code = (b as char).to_digit(16)?;
-                        for _ in 1..6 {
-                            if !bytes.peek().is_some_and(u8::is_ascii_hexdigit) {
-                                break;
-                            }
-                            code = code * 16 + (bytes.next()? as char).to_digit(16)?;
-                        }
-                        if bytes
-                            .peek()
-                            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 12))
-                            && bytes.next() == Some(b'\r')
-                            && bytes.peek() == Some(&b'\n')
-                        {
-                            bytes.next();
-                        }
-                        b = u8::try_from(code).ok()?;
-                    }
-                }
-                if !b.is_ascii_alphanumeric() && b != b'_' {
-                    return None;
-                }
-                *tag.get_mut(len)? = b;
-                len += 1;
-            }
-            if len != tag.len() {
-                return None;
-            }
-            rest = rest[rest.len() - bytes.count()..].trim_start_matches(whitespace);
-            let end = rest.find(',').unwrap_or(rest.len());
-            let value = match rest[..end].trim_matches(whitespace) {
-                "" => 1,
-                n if n.eq_ignore_ascii_case("on") => 1,
-                n if n.eq_ignore_ascii_case("off") => 0,
-                n => u32::try_from(n.parse::<i32>().ok()?).ok()?,
-            };
-            features.push((tag, value));
-            if end == rest.len() {
-                break;
-            }
-            rest = rest[end + 1..].trim_start_matches(whitespace);
-        }
-        Self::new(&features)
+        Self::new(&tagged_settings(input, |value| match value {
+            "" => Some(1),
+            n if n.eq_ignore_ascii_case("on") => Some(1),
+            n if n.eq_ignore_ascii_case("off") => Some(0),
+            n => u32::try_from(n.parse::<i32>().ok()?).ok(),
+        })?)
     }
 
     fn entries(self) -> &'static [Feature] {
@@ -1599,7 +1701,7 @@ impl ViewStyle {
 
     /// `clipPath`: the shape everything the view draws is clipped to.
     #[inline]
-    pub fn clip_path(&self) -> Option<&ClipInset> {
+    pub fn clip_path(&self) -> Option<&ClipPath> {
         self.effects.as_deref().and_then(|e| e.clip_path.as_ref())
     }
 
@@ -1742,6 +1844,8 @@ pub struct TextStyle {
     pub font_variant: Option<FontVariant>,
     /// Explicit OpenType feature settings; None inherits.
     pub font_feature_settings: Option<FontFeatureSettings>,
+    /// `fontVariationSettings`; None inherits.
+    pub font_variation_settings: Option<FontVariationSettings>,
     /// `fontSmoothing`.
     pub font_smoothing: Option<FontSmoothing>,
     /// `writingDirection`: right to left (`Some(true)`), left to right, or
@@ -1788,6 +1892,7 @@ impl TextStyle {
         shadow_radius: None,
         font_variant: None,
         font_feature_settings: None,
+        font_variation_settings: None,
         font_smoothing: None,
         writing_direction: None,
         align_vertical: None,
@@ -2510,10 +2615,11 @@ style_keys! {
     ZIndex = "zIndex": Layout "number" "Order among siblings (stable); also the native stacking order.",
     BoxShadow = "boxShadow": View "string | BoxShadowLayer[]" "CSS `box-shadow`: offsets, blur, spread and color, several separated by commas, `inset` for inner shadows; or its layers (`[{ x: 0, y: 6, blur: 18, color: \"#0000004d\" }]`), which take numbers, not strings. A layer without a color is the text color (CSS's `currentColor`).",
     BackgroundImage = "backgroundImage": View "string" "CSS gradients drawn over the background color: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`, several separated by commas.",
+    BackgroundClip = "backgroundClip": View "\"border-box\" | \"text\"" "Where `backgroundImage` and `backgroundColor` are drawn: `\"border-box\"` (the default) fills the view, `\"text\"` fills only the glyphs of its text, so with `color: \"transparent\"` a gradient becomes the text's color.",
     Filter = "filter": View "string" "CSS filters of the view and its content: `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `saturate()`, `sepia()`, `opacity()`, `blur()`, `drop-shadow()`. With `transitionProperty: \"filter\"` (or `all`), the native transition engine animates a lone `blur()` radius, including to or from `none`, and applies other filter lists at once; Web forwards CSS `transition-property: filter` to the browser.",
     BackdropFilter = "backdropFilter": View "string" "CSS filters of what is behind the view (`blur(10px)`).",
     MaskImage = "maskImage": View "string" "A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. It transitions (`transitionProperty: \"mask-image\"`, or `all`) between gradients of the same kind and number of stops, each stop's color and position on its own, so a fade can grow in from an edge; any other change, and to or from `none`, applies at once, as in CSS. Not drawn on GPUI.",
-    ClipPath = "clipPath": View "string" "CSS's `clip-path` with an `inset()` shape: `\"inset(8px 0 0 50% round 12px)\"` moves each edge in (one to four lengths or percentages of the width or height, as `margin`) and rounds the corners (`round`, one to four radii in points), or `\"none\"`. Everything the view draws, the views in it included, shows only inside the shape, and only there does a press reach the view or the views in it. It transitions (`transitionProperty: \"clip-path\"`, or `all`), each edge and radius on its own, so a panel can open out of a corner; to or from `none` it changes at once, as in CSS.",
+    ClipPath = "clipPath": View "string" "CSS's `clip-path`: everything the view draws, the views in it included, shows only inside the shape, and only there does a press reach the view or the views in it. `\"inset(8px 0 0 50% round 12px)\"` moves each edge in (one to four values, as `margin`) and rounds the corners (`round`, one to four radii in points). `\"polygon(0 0, calc(100% - 16px) 0, 100% 16px, 100% 100%, 0 100%)\"` joins points, each a horizontal and a vertical value, after an optional `nonzero,` or `evenodd,` fill rule. A value is a length, a percentage of the width or height, or a `calc()` of the two. `\"none\"` clips nothing. It transitions (`transitionProperty: \"clip-path\"`, or `all`) between two `inset()`s, or between two polygons with the same fill rule and number of points; any other change applies at once, as in CSS.",
     GlassEffect = "glassEffect": View "\"none\" | \"regular\" | \"clear\" | \"regular interactive\" | \"clear interactive\"" "A glass material behind the view's content (Apple's Liquid Glass). Drawn on iOS 26 and macOS 26 and later, and as a matching glass material on Android 13 and later; elsewhere the view's `backdropFilter` is drawn as before, so give a glass view a blur to fall back to. `interactive` after the material lets the glass react to presses on iOS 26, macOS 27 and Android 13 and later (it swells and highlights under the finger or pointer, and clips its content to the glass shape regardless of `overflow`); elsewhere it is the plain material.",
     GlassTintColor = "glassTintColor": View "ColorValue" "A tint of the glass material (`glassEffect`; iOS 26, macOS 26 and Android 13 and later): the color the glass takes on, or `null` for the system default. A transparent color is an explicit tint, not a reset. Has no effect without glass; the blur fallback on earlier systems stays unchanged.",
     MixBlendMode = "mixBlendMode": View "\"normal\" | \"multiply\" | \"screen\" | \"overlay\" | \"darken\" | \"lighten\" | \"color-dodge\" | \"color-burn\" | \"hard-light\" | \"soft-light\" | \"difference\" | \"exclusion\" | \"hue\" | \"saturation\" | \"color\" | \"luminosity\" | \"plus-darker\" | \"plus-lighter\"" "How the view blends with what is behind it.",
@@ -2603,6 +2709,7 @@ style_keys! {
     WritingDirection = "writingDirection": Text "\"auto\" | \"ltr\" | \"rtl\"" "Base direction of the text; `auto` takes it from the content.",
     TextAlignVertical = "textAlignVertical": Text "\"auto\" | \"top\" | \"center\" | \"bottom\"" "Where text shorter than its box sits (`<Text>` with a height).",
     FontFeatureSettings = "fontFeatureSettings": Text "string" "CSS OpenType feature settings, or normal to reset.",
+    FontVariationSettings = "fontVariationSettings": Text "string" "The values of a variable font's axes, as CSS writes them (`\"'GRAD' 150, 'wdth' 75\"`), or `normal` to reset.",
     FontVariant = "fontVariant": Text "FontVariantName[] | (string & {})" "OpenType number and letter forms: a list (`[\"tabular-nums\"]`), or CSS's names separated by spaces (`\"tabular-nums small-caps\"`).",
     TextShadow = "textShadow": Text "string | TextShadowLayer[]" "CSS's `text-shadow`: offsets, blur and color (`\"0 1px 2px rgb(0 0 0 / 0.3)\"`), several separated by commas, drawn as the widest one; or its layers (`[{ x: 0, y: 1, blur: 2, color: \"#0000004d\" }]`); a layer without a color is the text color; `\"none\"`.",
     TextTransform = "textTransform": Text "\"none\" | \"uppercase\" | \"lowercase\" | \"capitalize\"",
@@ -2756,6 +2863,8 @@ pub enum PropertyValue {
     FontVariant(Option<FontVariant>),
     /// Explicit OpenType feature settings.
     FontFeatureSettings(Option<FontFeatureSettings>),
+    /// `fontVariationSettings`.
+    FontVariationSettings(Option<FontVariationSettings>),
     /// `textShadow`: the widest layer and whether it names its color.
     TextShadow(Option<(TextShadow, bool)>),
     /// `textTransform`.
@@ -2767,7 +2876,7 @@ pub enum PropertyValue {
     /// `backgroundImage`, `maskImage`.
     Gradients(Rc<[Gradient]>),
     /// `clipPath` (`None`: `none`).
-    ClipPath(Option<ClipInset>),
+    ClipPath(Option<ClipPath>),
     /// `filter`, `backdropFilter`, each with whether a `drop-shadow()`
     /// names its color.
     Filters(Rc<[(Filter, bool)]>),
@@ -2894,6 +3003,7 @@ impl std::hash::Hash for PropertyValue {
             V::TextDecoration(d) => d.hash(state),
             V::FontVariant(v) => v.hash(state),
             V::FontFeatureSettings(v) => v.hash(state),
+            V::FontVariationSettings(v) => v.hash(state),
             V::TextShadow(s) => s
                 .map(|(s, b)| (s.color, s.offset_x, s.offset_y, s.radius, b))
                 .hash(state),
@@ -2901,7 +3011,13 @@ impl std::hash::Hash for PropertyValue {
             V::TextAlign(a, b) => (a.as_ref().map(discriminant), b).hash(state),
             V::Shadows(l) => l.len().hash(state),
             V::Gradients(l) => l.len().hash(state),
-            V::ClipPath(c) => c.map(|c| (c.offsets, c.fractions, c.radii)).hash(state),
+            V::ClipPath(c) => match c {
+                None => {}
+                Some(ClipPath::Inset(c)) => (c.offsets, c.fractions, c.radii).hash(state),
+                Some(ClipPath::Polygon { fill_rule, points }) => {
+                    (discriminant(fill_rule), points).hash(state)
+                }
+            },
             V::Filters(l) => l.len().hash(state),
             V::GlassEffect(g) => (discriminant(&g.effect), g.interactive).hash(state),
             V::BlendMode(m) => discriminant(m).hash(state),
@@ -3611,9 +3727,9 @@ fn duration(v: StyleValue<'_>) -> Result<f32, StyleError> {
         StyleValue::Null => Ok(0.0),
         StyleValue::Str(s) => {
             let s = s.trim();
-            let ms = if let Some(n) = s.strip_suffix("ms") {
+            let ms = if let Some(n) = css::strip_unit(s, "ms") {
                 css::number(n)
-            } else if let Some(n) = s.strip_suffix('s') {
+            } else if let Some(n) = css::strip_unit(s, "s") {
                 css::number(n).map(|n| n * 1000.0)
             } else {
                 css::number(s)
@@ -3634,22 +3750,26 @@ fn timing_function(v: StyleValue<'_>) -> Result<[f32; 4], StyleError> {
         "ease-in" => [0.42, 0.0, 1.0, 1.0],
         "ease-out" => [0.0, 0.0, 0.58, 1.0],
         "ease-in-out" => [0.42, 0.0, 0.58, 1.0],
-        s => {
-            let args = s
-                .strip_prefix("cubic-bezier(")
-                .and_then(|a| a.strip_suffix(')'))
-                .ok_or(StyleError::InvalidValue)?;
-            let n: Vec<f32> = args
-                .split(',')
-                .map(css::number)
-                .collect::<Option<_>>()
-                .ok_or(StyleError::InvalidValue)?;
-            let [a, b, c, d] = n.as_slice() else {
-                return Err(StyleError::InvalidValue);
-            };
-            [*a, *b, *c, *d]
-        }
+        s => cubic_bezier_function(s).ok_or(StyleError::InvalidValue)?,
     })
+}
+
+/// A CSS `cubic-bezier(x1, y1, x2, y2)` timing function. Per CSS Easing
+/// Functions Level 1, `x1` and `x2` must be in `0..=1`; `y1` and `y2` may
+/// overshoot outside `0..=1`.
+pub(crate) fn cubic_bezier_function(s: &str) -> Option<[f32; 4]> {
+    let args = s.strip_prefix("cubic-bezier(")?.strip_suffix(')')?;
+    let mut parts = args.split(',').map(css::number);
+    let [x1, y1, x2, y2] = [
+        parts.next()??,
+        parts.next()??,
+        parts.next()??,
+        parts.next()??,
+    ];
+    if parts.next().is_some() {
+        return None;
+    }
+    ((0.0..=1.0).contains(&x1) && (0.0..=1.0).contains(&x2)).then_some([x1, y1, x2, y2])
 }
 
 /// `spring(stiffness, damping)` or `spring(stiffness, damping, mass)`, NSH's
@@ -4080,6 +4200,11 @@ impl StyleKey {
                 Some("hidden") => true,
                 Some(_) => return Err(StyleError::InvalidValue),
             }),
+            K::BackgroundClip => PropertyValue::Bool(match keyword(value)? {
+                None | Some("border-box") => false,
+                Some("text") => true,
+                Some(_) => return Err(StyleError::InvalidValue),
+            }),
             K::Visibility => PropertyValue::Bool(match keyword(value)? {
                 None | Some("visible") => false,
                 Some("hidden") | Some("collapse") => true,
@@ -4200,6 +4325,14 @@ impl StyleKey {
                 None => None,
                 Some(s) => Some(FontFeatureSettings::parse(s).ok_or(StyleError::InvalidValue)?),
             }),
+            K::FontVariationSettings => {
+                PropertyValue::FontVariationSettings(match keyword(value)? {
+                    None => None,
+                    Some(s) => {
+                        Some(FontVariationSettings::parse(s).ok_or(StyleError::InvalidValue)?)
+                    }
+                })
+            }
             K::FontVariant => PropertyValue::FontVariant(match keyword(value)? {
                 None => None,
                 Some(s) => Some(FontVariant::parse(s).ok_or(StyleError::InvalidValue)?),
@@ -4296,7 +4429,7 @@ impl StyleKey {
             }),
             K::ClipPath => PropertyValue::ClipPath(match keyword(value)? {
                 None | Some("none") => None,
-                Some(s) => Some(css::clip_inset(s).ok_or(StyleError::InvalidValue)?),
+                Some(s) => Some(css::clip_path(s).ok_or(StyleError::InvalidValue)?),
             }),
             K::Filter => PropertyValue::Filters(match keyword(value)? {
                 None => Rc::from([]),
@@ -4445,14 +4578,18 @@ fn line_height(value: StyleValue<'_>) -> Result<LineHeight, StyleError> {
     Ok(match value {
         StyleValue::Null | StyleValue::Str("normal") => LineHeight::Normal,
         StyleValue::Number(n) => LineHeight::Points(px(n)),
-        StyleValue::Str(s) if s.ends_with("px") || s.ends_with("pt") || s.ends_with("rem") => {
+        StyleValue::Str(s)
+            if ["px", "pt", "rem"]
+                .iter()
+                .any(|unit| css::strip_unit(s, unit).is_some()) =>
+        {
             LineHeight::Points(px(css::length(s).ok_or(StyleError::InvalidValue)?))
         }
-        StyleValue::Str(s) if s.ends_with('%') || s.ends_with("em") => {
+        StyleValue::Str(s) if s.ends_with('%') || css::strip_unit(s, "em").is_some() => {
             let n = if let Some(n) = s.strip_suffix('%') {
                 css::number(n).map(|n| n / 100.0)
             } else {
-                css::number(s.strip_suffix("em").unwrap_or(s))
+                css::number(css::strip_unit(s, "em").unwrap_or(s))
             }
             .filter(|n| *n >= 0.0)
             .ok_or(StyleError::InvalidValue)?;
@@ -5083,6 +5220,9 @@ impl Style {
             (K::FontFeatureSettings, V::FontFeatureSettings(v)) => {
                 self.text.font_feature_settings = *v
             }
+            (K::FontVariationSettings, V::FontVariationSettings(v)) => {
+                self.text.font_variation_settings = *v
+            }
             (K::TextShadow, V::TextShadow(v)) => {
                 self.pending.current_text_shadow = v.is_some_and(|(_, colored)| !colored);
                 let widest = v.map(|(s, _)| s);
@@ -5114,12 +5254,16 @@ impl Style {
                 let list = list.to_vec();
                 self.edit_effects(|e| e.background_images = list);
             }
+            (K::BackgroundClip, V::Bool(v)) => {
+                let v = *v;
+                self.edit_effects(|e| e.background_clip_text = v);
+            }
             (K::MaskImage, V::Gradients(list)) => {
                 let list = list.to_vec();
                 self.edit_effects(|e| e.mask_images = list);
             }
             (K::ClipPath, V::ClipPath(clip)) => {
-                let clip = *clip;
+                let clip = clip.clone();
                 self.edit_effects(|e| e.clip_path = clip);
             }
             (K::Filter, V::Filters(list)) => {
@@ -5478,6 +5622,14 @@ mod tests {
     }
 
     #[test]
+    fn durations_read_their_unit_in_any_case() {
+        use super::{StyleValue, duration};
+        assert_eq!(duration(StyleValue::Str("150ms")), Ok(150.0));
+        assert_eq!(duration(StyleValue::Str("150MS")), Ok(150.0));
+        assert_eq!(duration(StyleValue::Str("0.2S")), Ok(200.0));
+    }
+
+    #[test]
     fn font_family_lists_name_their_families_in_order() {
         use super::{FamilyName, font_families};
         let list: Vec<_> =
@@ -5502,6 +5654,33 @@ mod tests {
             [FamilyName::Rounded]
         );
         assert_eq!(font_families(" , ").count(), 0);
+    }
+
+    #[test]
+    fn generic_families_are_keywords_in_any_case() {
+        use super::{FamilyName, css_font_families, font_families, for_each_font_family};
+        let value = "Monospace, SANS-SERIF, Serif, UI-Rounded, 'Monospace'";
+        let expected = [
+            FamilyName::Monospace,
+            FamilyName::System,
+            FamilyName::Serif,
+            FamilyName::Rounded,
+            FamilyName::Named("Monospace"),
+        ];
+        assert_eq!(font_families(value).collect::<Vec<_>>(), expected);
+        let mut resolved = Vec::new();
+        for_each_font_family(value, |family| {
+            resolved.push(match family {
+                FamilyName::Named(name) => format!("named {name}"),
+                generic => format!("{generic:?}"),
+            })
+        });
+        assert_eq!(
+            resolved,
+            ["Monospace", "System", "Serif", "Rounded", "named Monospace"]
+        );
+        // The web runtime already writes them as keywords.
+        assert_eq!(css_font_families("Monospace"), "Monospace");
     }
 
     #[test]
@@ -5728,6 +5907,11 @@ mod tests {
         assert_eq!(s.text.line_height_em, Some(1.5));
         s.set("lineHeight", StyleValue::Str("20px")).unwrap();
         assert_eq!(s.text.line_height, Some(px(20.0)));
+        // Units are ASCII case-insensitive.
+        s.set("lineHeight", StyleValue::Str("24PX")).unwrap();
+        assert_eq!(s.text.line_height, Some(px(24.0)));
+        s.set("lineHeight", StyleValue::Str("1.25EM")).unwrap();
+        assert_eq!(s.text.line_height_em, Some(1.25));
         s.set("lineHeight", StyleValue::Null).unwrap();
         assert_eq!(
             (
@@ -6045,7 +6229,32 @@ mod tests {
             p("0 0").offset(size(px(100.0), px(50.0))),
             (point(px(-50.0), px(-25.0)), Points::ZERO)
         );
+        assert_eq!(p("10PX 0").x, DefiniteLength::from(px(10.0)));
+        assert_eq!(p("right 5 3Px").z, px(3.0));
         assert!(TransformOrigin::parse("sideways").is_none());
+    }
+
+    #[test]
+    fn font_variation_settings_parse_css() {
+        let parse = FontVariationSettings::parse;
+        let settings = parse("'wdth' 75, \"GRAD\" -12.5, 'wdth' 60").unwrap();
+        assert_eq!(settings.axes(), [(*b"GRAD", -12.5), (*b"wdth", 60.0)]);
+        assert_eq!(settings.css(), "\"GRAD\" -12.5, \"wdth\" 60");
+        assert_eq!(parse(settings.css()), Some(settings));
+        assert_eq!(parse("'GRAD' -0"), parse("'GRAD' 0"));
+        assert_eq!(parse(" NORMAL "), Some(Default::default()));
+        for invalid in [
+            "",
+            "GRAD 1",
+            "'GRAD'",
+            "'GRAD' on",
+            "'GRA' 1",
+            "'GRAD' inf",
+            "'GRAD' nan",
+            "'GRAD' 1,",
+        ] {
+            assert!(parse(invalid).is_none(), "{invalid}");
+        }
     }
 
     #[test]
@@ -6574,6 +6783,45 @@ mod tests {
     }
 
     #[test]
+    fn cubic_bezier_validates_x_control_points_in_unit_range() {
+        use StyleValue::Str;
+        let mut s = Style::default();
+        s.set("animationName", Str("spin")).unwrap();
+        // Boundary x1/x2 values (0 and 1) and overshooting y1/y2 values are valid.
+        for (input, expected) in [
+            ("cubic-bezier(0, 0, 1, 1)", [0.0, 0.0, 1.0, 1.0]),
+            ("cubic-bezier(0, -0.5, 1, 1.5)", [0.0, -0.5, 1.0, 1.5]),
+            (
+                "cubic-bezier(0.3, 1.25, 0.6, -0.25)",
+                [0.3, 1.25, 0.6, -0.25],
+            ),
+            ("cubic-bezier(1, 0, 0, 1)", [1.0, 0.0, 0.0, 1.0]),
+        ] {
+            s.set("transitionTimingFunction", Str(input)).unwrap();
+            assert_eq!(s.view.transition.unwrap().easing, expected, "{input}");
+            s.set("animationTimingFunction", Str(input)).unwrap();
+            assert_eq!(s.view.animation.unwrap().easing, expected, "{input}");
+        }
+        // Per CSS Easing Functions Level 1 §2.2.1, x1 and x2 must lie in [0, 1],
+        // and all control points must be finite numbers.
+        for bad in [
+            "cubic-bezier(-0.1, 0, 0.5, 1)",
+            "cubic-bezier(1.5, 0, 0.5, 1)",
+            "cubic-bezier(0.5, 0, -0.1, 1)",
+            "cubic-bezier(0.5, 0, 1.5, 1)",
+            "cubic-bezier(-0.5, 0, 1.5, 1)",
+            "cubic-bezier(NaN, 0, 0.5, 1)",
+            "cubic-bezier(0.5, 0, inf, 1)",
+            "cubic-bezier(0.5, NaN, 0.5, 1)",
+            "cubic-bezier(0.5, 0, 0.5, -inf)",
+        ] {
+            for key in ["transitionTimingFunction", "animationTimingFunction"] {
+                assert!(s.set(key, Str(bad)).is_err(), "{key}: {bad}");
+            }
+        }
+    }
+
+    #[test]
     fn corner_radii_override_the_shorthand_in_any_order() {
         let mut s = Style::default();
         s.set("borderTopLeftRadius", StyleValue::Number(4.0))
@@ -6883,6 +7131,30 @@ mod tests {
     }
 
     #[test]
+    fn background_clip_text_parses() {
+        let mut s = Style::default();
+        s.set("backgroundClip", StyleValue::Str("text")).unwrap();
+        assert!(s.view.effects.as_ref().unwrap().background_clip_text);
+        s.set("backgroundClip", StyleValue::Str("border-box"))
+            .unwrap();
+        assert!(
+            s.view
+                .effects
+                .as_ref()
+                .is_none_or(|e| !e.background_clip_text)
+        );
+        s.set("backgroundClip", StyleValue::Str("text")).unwrap();
+        s.set("backgroundClip", StyleValue::Null).unwrap();
+        assert!(
+            s.view
+                .effects
+                .as_ref()
+                .is_none_or(|e| !e.background_clip_text)
+        );
+        assert!(s.set("backgroundClip", StyleValue::Str("padding")).is_err());
+    }
+
+    #[test]
     fn mask_image_parses() {
         let mut s = Style::default();
         assert!(s.view.effects.is_none());
@@ -6925,9 +7197,13 @@ mod tests {
         let clip = |v: &str| {
             let mut s = Style::default();
             s.set("clipPath", StyleValue::Str(v))
-                .map(|()| s.view.clip_path().copied())
+                .map(|()| match s.view.clip_path() {
+                    Some(ClipPath::Inset(inset)) => Some(*inset),
+                    None => None,
+                    other => panic!("not an inset: {other:?}"),
+                })
         };
-        let insets = |c: ClipInset| (c.offsets, c.fractions.map(|f| f.0), c.radii);
+        let insets = |c: crate::ClipInset| (c.offsets, c.fractions.map(|f| f.0), c.radii);
         // One to four edges as `margin` takes them, lengths and percentages.
         assert_eq!(
             insets(clip("inset(10px)").unwrap().unwrap()),
@@ -6996,8 +7272,94 @@ mod tests {
             "inset(1px",
             "inset(red)",
             "circle(10px)",
-            "polygon(0 0, 10px 0, 0 10px)",
+            "inset(calc(1px + ))",
+            "inset(calc(100% -8px))",
+            "inset(1px round calc(1px + 1px))",
             "url(#clip)",
+        ] {
+            assert_eq!(clip(bad), Err(StyleError::InvalidValue), "{bad}");
+        }
+    }
+
+    #[test]
+    fn clip_path_parses_css_polygons_and_calc() {
+        use crate::{canvas::FillRule, geometry::px};
+        let clip = |v: &str| {
+            let mut s = Style::default();
+            s.set("clipPath", StyleValue::Str(v))
+                .map(|()| s.view.clip_path().cloned().unwrap())
+        };
+        // Each point as (x points, x fraction, y points, y fraction).
+        let polygon = |v: &str| match clip(v).unwrap_or_else(|e| panic!("{v}: {e:?}")) {
+            ClipPath::Polygon { fill_rule, points } => {
+                let points: Vec<_> = points
+                    .iter()
+                    .map(|(f, o)| (o.x.0, f.x.0, o.y.0, f.y.0))
+                    .collect();
+                (fill_rule, points)
+            }
+            other => panic!("not a polygon: {other:?}"),
+        };
+        assert_eq!(
+            polygon("polygon(0 0, calc(100% - 16px) 0, 100% 1rem, 50% 8px)"),
+            (
+                FillRule::NonZero,
+                vec![
+                    (0.0, 0.0, 0.0, 0.0),
+                    (-16.0, 1.0, 0.0, 0.0),
+                    (0.0, 1.0, 16.0, 0.0),
+                    (0.0, 0.5, 8.0, 0.0),
+                ]
+            )
+        );
+        assert_eq!(polygon("polygon(nonzero, 1px 2px)").0, FillRule::NonZero);
+        assert_eq!(
+            polygon("polygon( evenodd , 1px 2px )"),
+            (FillRule::EvenOdd, vec![(1.0, 0.0, 2.0, 0.0)])
+        );
+        // `calc()` as CSS computes it.
+        for (calc, points, fraction) in [
+            ("calc(100% - 16px)", -16.0, 1.0),
+            ("calc( 16px + 50% )", 16.0, 0.5),
+            ("calc((100% - 2rem) / 2)", -16.0, 0.5),
+            ("calc(2 * 8px + 100%/4)", 16.0, 0.25),
+            ("calc(8px * (1 + 2))", 24.0, 0.0),
+            ("calc(100% - calc(4px + 4px) - -2px)", -6.0, 1.0),
+            ("calc(8px)", 8.0, 0.0),
+        ] {
+            let (_, p) = polygon(&format!("polygon({calc} 0)"));
+            assert_eq!(p, [(points, fraction, 0.0, 0.0)], "{calc}");
+        }
+        // `inset()` takes the same lengths.
+        let Ok(ClipPath::Inset(inset)) = clip("inset(calc(50% - 8px) 0 round 4px)") else {
+            panic!("no inset");
+        };
+        assert_eq!(inset.offsets.top, px(-8.0));
+        assert_eq!(inset.fractions.top.0, 0.5);
+        assert_eq!(inset.radii.top_left, px(4.0));
+        let deep = format!("polygon(calc({}1px{}) 0)", "(".repeat(99), ")".repeat(99));
+        for bad in [
+            "polygon()",
+            "polygon(evenodd)",
+            "polygon(evenodd 0 0, 1px 1px)",
+            "polygon(oddeven, 0 0)",
+            "polygon(0 0, 1px)",
+            "polygon(0 0 0)",
+            "polygon(0 0,)",
+            "polygon(0 0",
+            "polygon(0 0) extra",
+            "polygon(calc(100%-16px) 0)",
+            "polygon(calc(100% -16px) 0)",
+            "polygon(calc(100% - 16) 0)",
+            "polygon(calc(8px * 2px) 0)",
+            "polygon(calc(2 / 8px) 0)",
+            "polygon(calc(8px / 0) 0)",
+            "polygon(calc(8px +) 0)",
+            "polygon(calc(2) 0)",
+            "polygon(calc() 0)",
+            "polygon(calc(8px)) 0)",
+            "polygon(calc(8vw) 0)",
+            deep.as_str(),
         ] {
             assert_eq!(clip(bad), Err(StyleError::InvalidValue), "{bad}");
         }

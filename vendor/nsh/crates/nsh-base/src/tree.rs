@@ -32,7 +32,8 @@
 //! (nothing selected) the first enabled row, where Down starts. The arrows
 //! move the selection between the rows shown (the WAI-ARIA tree view
 //! pattern, which `gpui-base`'s Left / Right extend; Return on a leaf and
-//! a double press are its default action, `onAction`; in a right-to-left
+//! a double press are its default action, `onAction`; every press of a
+//! row is `onItemPress`, with its clicks; in a right-to-left
 //! layout Left and Right trade places, as the pattern says), and the
 //! cursor's row takes the screen reader's focus as it moves and as the
 //! tree takes the keyboard focus.
@@ -312,13 +313,6 @@ impl Open {
     }
 }
 
-/// Whether `label`, in lower case, starts with `prefix` (in lower case):
-/// typeahead folds only the characters it compares.
-fn starts_folded(label: &str, prefix: &str) -> bool {
-    let mut label = label.chars().flat_map(char::to_lowercase);
-    prefix.chars().all(|c| label.next() == Some(c))
-}
-
 /// The rows the items show: every top item, and the children of each
 /// expanded item that shows.
 #[derive(Debug, Default, PartialEq)]
@@ -418,7 +412,7 @@ impl Shown {
         };
         (0..count)
             .map(|k| self.rows[(start + k) % count] as usize)
-            .find(|&n| flat.enabled(n) && starts_folded(&flat.nodes[n].label, prefix))
+            .find(|&n| flat.enabled(n) && crate::fold::starts_with(&flat.nodes[n].label, prefix))
     }
 
     /// The node the keys act on: `selected`'s row, else (hidden under a
@@ -527,6 +521,24 @@ pub enum TreeEvent {
     /// report it. `gpui-base` has none (`docs/dev/api-naming.md`).
     #[args(id)]
     Action(SharedString),
+    /// An enabled item's row was pressed (each press, after the selection
+    /// and the expansion it makes, before a double press's `onAction`):
+    /// its id and the clicks in a row, for an app that opens a file on a
+    /// single press (`clicks < 2`), as `DataTable`'s `onRowPress`. The
+    /// keys never report it.
+    #[args(event)]
+    ItemPress(TreeItemPress),
+}
+
+/// A press of an item's row (`onItemPress`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+#[non_exhaustive]
+pub struct TreeItemPress {
+    /// The item's id.
+    pub id: SharedString,
+    /// The presses in a row: 1 for a click or a tap, 2 for a double
+    /// press, 0 for a screen reader's activation (`PressEvent::clicks`).
+    pub clicks: u32,
 }
 
 /// The methods of a [`Tree`]'s ref.
@@ -982,15 +994,19 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
 
     let desktop = is_desktop();
     let press = Rc::new(move |node: usize, clicks: u32| {
-        if props.disabled.get_untracked() || !flat.with_untracked(|f| f.0.enabled(node)) {
+        if props.disabled.get_untracked() {
             return;
         }
+        let Some(id) = flat.with_untracked(|f| f.0.id(node).filter(|_| f.0.enabled(node))) else {
+            return;
+        };
         select_node(node, false);
         set_open(node, !is_open(node));
         // The keys go on from the row pressed.
         if desktop && !focused.get_untracked() && !props.disabled.get_untracked() {
             root.focus();
         }
+        cx.emit(TreeEvent::ItemPress(TreeItemPress { id, clicks }));
         // The second press of a double press (a triple one acts once).
         if clicks == 2 {
             act(node);
@@ -1325,8 +1341,8 @@ mod tests {
         assert_eq!(typed(Some("src/lib.rs"), "o").as_deref(), None);
         assert_eq!(typed(Some("src"), "re").as_deref(), Some("README.md"));
         // Folded as it is compared: `README.md` by `READ`'s lower case.
-        assert!(super::starts_folded("README.md", "read"));
-        assert!(!super::starts_folded("RE", "read"));
+        assert!(crate::fold::starts_with("README.md", "read"));
+        assert!(!crate::fold::starts_with("RE", "read"));
     }
 
     #[test]

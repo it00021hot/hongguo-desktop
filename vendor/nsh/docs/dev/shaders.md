@@ -65,8 +65,8 @@ wgpu and browsers' WebGPU share:
 The module is parsed twice: without the entry points first, so an error is reported in the app's source rather than
 in what calls `shade`, then with them. Errors (`ShaderError`) carry the 1-based line and column in the app's source
 (0 when the error has no place in it); the validator's innermost span inside the source is the one reported.
-`Shader::animated` is whether any function reads `nsh.time` (an `AccessIndex` of member 1 on the `nsh` global): only
-those draw every frame.
+`Shader::animated` is whether any function reads `nsh.time` (an `AccessIndex` of member 1 on the `nsh` global).
+Those shaders draw every display frame by default.
 
 Each frame is at most `nsh_engine::shader::MAX_SIDE` (4096) pixels a side; larger views render at a lower scale.
 A `Shader`'s `renderScale` (`ShaderRenderScale`, the layer's `render_scale`, 0 to 1) multiplies the scale the same
@@ -79,8 +79,9 @@ program that never ends is stopped by the operating system's GPU watchdog (the b
 
 `Tag::Shader` is a `Kind::Shader` node whose native view is a plain view (`ViewKind::View`), so it takes every view
 prop and has children. Its own props (`ops.rs`): `ShaderSource` (`source`), `Shader` (a compiled program, Rust's),
-`Uniforms` (`uniforms`, `ShaderUniforms`: names and `UniformValue`s) and `ShaderPaused` (`paused`, shared with
-videos' `paused`). `Core::set_shader_prop` keeps them in the node's `ShaderNode`.
+`Uniforms` (`uniforms`, `ShaderUniforms`: names and `UniformValue`s), `ShaderPaused` (`paused`, shared with
+videos' `paused`), and for fills, `ShaderRenderScale` (`renderScale`) and `ShaderFrameRate` (`frameRate`).
+`Core::set_shader_prop` keeps them in the node's `ShaderNode`.
 
 - **Compile cache.** `Core::shaders` maps `source_hash` to the compiled program or its error, so an app setting the
   same source again (another view, a list row, a hot reload) compiles once. It is bounded: at 64 entries it is
@@ -89,7 +90,8 @@ videos' `paused`). `Core::set_shader_prop` keeps them in the node's `ShaderNode`
 - **The layer.** Each prop change makes a new `ShaderLayer` (`ShaderLayer::new`): the program, the uniform words as
   the app set them, the animated slots and their animation nodes, `paused`. A uniform name the struct lacks, or a
   value that does not fit its type, is left out with a warning. When the layer equals the previous one nothing is
-  sent; otherwise the node is marked `dirty::SHADER`, and `dirty::ANIMATION` too when the slots' nodes changed.
+  sent. A change marks the node `dirty::SHADER`. A new, removed or moved animated slot, a different binding
+  or a replacement program using slots also marks it `dirty::ANIMATION` to replay even settled values.
 - **Mount item.** `MountItem::Shader { id, layer }` (`None`: nothing to draw) carries an `Arc<ShaderLayer>`; the
   platforms keep the `Arc`, nothing is copied per frame.
 - **Pipeline refusal.** Each fill's source assignment gets a process-unique `ShaderLayer::source_revision`.
@@ -166,9 +168,17 @@ pass between them.
 
 - **Rendering never waits for the GPU.** Frames are read back asynchronously; a slow GPU drops frames instead of
   stalling the main thread.
+- **Frames on a window (Android).** A view with a `TextureView` renders to its window (`show_on_window`) instead of
+  reading pixels back, and a driver spends milliseconds acquiring, submitting and presenting those frames. So
+  `ShaderView::render` only hands the pipeline, the bindings and the writes over (`FrameTarget::window_frame`), and
+  `Renderer::present_frames`, called once a tick has rendered its views, sends them to one thread
+  (`nsh-shader-present`), which draws all of them in one submission and presents each. A view has one frame on its way
+  at most: the next waits for a later tick, and so does configuring the window for a new size. A window that had no
+  texture is rendered again, `collect` (and the view's first frame) follows the present, and letting go of a window
+  waits for the frame being presented. GPU views present from their own render thread, as before.
 - **A frame's writes.** The built-ins (32 bytes) go inline with the frame and the uniforms as bytes it shares
   (`frames::Writes`), written into their buffers just before its commands, on whichever thread submits it (Apple's
-  submitting thread), so a frame keeps the values it was encoded with. The view writes the last frame's uniform bytes
+  submitting thread, Android's presenting one), so a frame keeps the values it was encoded with. The view writes the last frame's uniform bytes
   again in place once no frame on its way holds them and shares them while they stay the same, and an animated slot
   compares only the words it writes: an animated frame's writes allocate nothing as a rule.
 - **Memory.** The device asks for wgpu's `MemoryUsage` hints: on Direct3D 12 and Vulkan its allocator takes blocks of
@@ -195,7 +205,11 @@ pass between them.
   (`show_on_surfaces(false)`), and a running transition shows what it started from until its first frame read back.
 - **Frame pacing.** `wants_frame` is true while something it reads changed, while it is animated and not paused, or
   while a frame is on its way back. Backends call `render` on their frame clock only while it is true, at most once
-  per display frame.
+  per display frame. A fill's `frameRate` limits GPU submissions driven solely by `nsh.time`, using the same
+  positive, finite Hz values as animations (`style::frame_rate`). The display clock keeps ticking to collect frames
+  and react to changes. A successful submission advances the deadline by one interval, keeping fractional display
+  ticks when the rates do not divide evenly. A changed input or a missed interval starts a fresh interval. The
+  shader still sees elapsed time. The web applies the same rule in `shaderFrame` using the callback timestamp.
 - **Pixels.** Frames are 8-bit premultiplied, in the `PixelFormat` the backend asked for (`Rgba`: GDK, Core Graphics,
   Android; `Bgra`: Direct2D, GPUI), rows `stride` bytes apart (`Frame::rows`, `Frame::tight`).
 
@@ -282,7 +296,7 @@ translates the validated module with naga's GLSL back end to GLSL ES 3.00 once p
 and fragment shaders and the names of the built-ins' and uniforms' uniform blocks (bound to 0 and 1). Bounds checks
 are `Restrict`, so out-of-range indices read in range as they do under wgpu. `nsh-platform-web/src/shader.rs`
 encodes the layer for `nsh.js`'s `op_sh` as JSON: the program's key (its hash), both shaders, the block names, the
-words, the slots as `[word, kind]`, `animated` and `paused`.
+words, the slots as `[word, kind]`, `animated`, `paused` and the optional `frameRate` of a fill.
 
 `nsh.js` draws every shader view with one shared WebGL 2 context (`shaderGl`, on an `OffscreenCanvas` where there is
 one), since a page gets few contexts: programs are cached by key (`shaderProgram`), each view renders into the top-left
@@ -433,7 +447,8 @@ everywhere:
 - **It replaces `animation`.** A page or dialog with a shader comes and goes through it whatever its `animation`
   says, `"none"` included. `animation` is what runs where the shader does not: without a GPU device, with a source
   that did not compile (the core sends `shader: None`), or where the platform cannot take the pictures or put the
-  frames over the change. Such a change takes the page's or the dialog's own motion, at once for `"none"`, never
+  frames over the change. Such a change takes the page's or the dialog's own motion, at once for `"none"` (and for a
+  page's `"default"` on desktop), never
   another motion for the shader's duration. So does a change none of whose frames came back by the time it was to
   end (a slow GPU, a program compiled at its first frame): it takes its own motion from there instead of cutting to
   its end.

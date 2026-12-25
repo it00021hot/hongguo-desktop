@@ -24,6 +24,7 @@
     }
   },
   "macos": {
+    "assets": ["macos-assets"],
     "infoPlist": {
       "LSMinimumSystemVersion": "14.0",
       "LSApplicationCategoryType": "public.app-category.video",

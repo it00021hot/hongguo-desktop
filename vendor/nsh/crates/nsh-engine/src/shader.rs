@@ -38,7 +38,8 @@
 //! Limits: a frame is at most [`MAX_SIDE`] pixels a side (the scale drops
 //! for larger views); a shader is rendered only when something it reads
 //! changed (its size, its uniforms, `nsh.time` for animated ones), never
-//! more than once per call. A shader that loops forever is stopped by the
+//! more than once per call. A fill's `frameRate` limits only redraws
+//! driven by time alone. A shader that loops forever is stopped by the
 //! operating system's GPU watchdog, as a web page's is.
 
 use std::{
@@ -55,6 +56,8 @@ use nsh_core::{
 use rustc_hash::FxHashMap;
 
 use crate::frames::{FrameTarget, Submission, Writes, texture_format};
+#[cfg(target_os = "android")]
+use crate::frames::{WindowFrame, write};
 #[cfg(windows)]
 pub use crate::shader_frame::SharedTexture;
 pub use crate::shader_frame::{Frame, MAX_SIDE, PixelFormat};
@@ -144,8 +147,81 @@ pub struct Renderer {
     instance: wgpu::Instance,
     #[cfg(target_os = "android")]
     adapter: wgpu::Adapter,
+    /// Android: set once the device is lost ([`crate::frames::track_device_loss`]).
+    #[cfg(target_os = "android")]
+    lost: Arc<std::sync::atomic::AtomicBool>,
     /// Android Vulkan crash guard when the opened device uses Vulkan.
     vulkan_guard: Option<Arc<VulkanGuard>>,
+    /// Android: the frames of this tick that go to windows, presented together
+    /// ([`Self::present_frames`]).
+    #[cfg(target_os = "android")]
+    frames: Mutex<Vec<ShaderFrame>>,
+    /// Android: the thread that presents them, started with the first ones (it
+    /// ends when the renderer is dropped).
+    #[cfg(target_os = "android")]
+    presenter: OnceLock<Option<mpsc::Sender<Vec<ShaderFrame>>>>,
+}
+
+/// Android: all a frame for a window needs, encoded where it is presented.
+#[cfg(target_os = "android")]
+struct ShaderFrame {
+    window: WindowFrame,
+    pipeline: Arc<wgpu::RenderPipeline>,
+    group: wgpu::BindGroup,
+    writes: Writes,
+}
+
+/// Renders `frames` in one submission (each has a cost of its own, whatever it
+/// carries) and presents them.
+#[cfg(target_os = "android")]
+fn present(device: &wgpu::Device, queue: &wgpu::Queue, frames: Vec<ShaderFrame>) {
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let mut acquired = Vec::with_capacity(frames.len());
+    for frame in &frames {
+        let Some(texture) = frame.window.acquire() else {
+            continue;
+        };
+        let view = texture.texture.texture.create_view(&Default::default());
+        draw(&mut encoder, &view, &frame.pipeline, &frame.group);
+        write(queue, &frame.writes);
+        acquired.push(texture);
+    }
+    if !acquired.is_empty() {
+        queue.submit([encoder.finish()]);
+    }
+    for texture in acquired {
+        texture.present(queue);
+    }
+    let _ = device.poll(wgpu::PollType::Poll);
+}
+
+/// Draws a shader's frame into `view`.
+fn draw(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    pipeline: &wgpu::RenderPipeline,
+    group: &wgpu::BindGroup,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("nsh shader"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group, &[]);
+    pass.draw(0..3, 0..1);
 }
 
 /// Work for the submitting thread ([`Renderer::submitter`]).
@@ -359,6 +435,8 @@ impl Renderer {
         device.on_uncaptured_error(Arc::new(|e: wgpu::Error| {
             log::warn!("shaders: {e}");
         }));
+        #[cfg(target_os = "android")]
+        let lost = crate::frames::track_device_loss(&device);
         log::debug!("shaders: {:?}", adapter.get_info());
         let entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -435,7 +513,13 @@ impl Renderer {
             instance: _instance,
             #[cfg(target_os = "android")]
             adapter,
+            #[cfg(target_os = "android")]
+            lost,
             vulkan_guard: using_vulkan.then_some(vulkan_guard).flatten(),
+            #[cfg(target_os = "android")]
+            frames: Default::default(),
+            #[cfg(target_os = "android")]
+            presenter: OnceLock::new(),
         })
     }
 
@@ -642,6 +726,52 @@ impl Renderer {
             return;
         }
         submission.run(&self.queue);
+    }
+
+    /// Android: presents the frames rendered for windows since the last call
+    /// ([`ShaderView::show_on_window`]), on a thread of their own: a driver
+    /// takes milliseconds to submit and present one, which the UI thread does
+    /// not wait for. The backend calls it once it rendered a tick's views.
+    #[cfg(target_os = "android")]
+    pub fn present_frames(&self) {
+        let frames =
+            std::mem::take(&mut *self.frames.lock().unwrap_or_else(PoisonError::into_inner));
+        if frames.is_empty() {
+            return;
+        }
+        let frames = match self.presenter() {
+            Some(thread) => match thread.send(frames) {
+                Ok(()) => return,
+                Err(mpsc::SendError(frames)) => frames,
+            },
+            None => frames,
+        };
+        present(&self.device, &self.queue, frames);
+    }
+
+    #[cfg(target_os = "android")]
+    fn presenter(&self) -> Option<&mpsc::Sender<Vec<ShaderFrame>>> {
+        self.presenter
+            .get_or_init(|| {
+                let (tx, rx) = mpsc::channel::<Vec<ShaderFrame>>();
+                let (device, queue) = (self.device.clone(), self.queue.clone());
+                let spawned = std::thread::Builder::new()
+                    .name("nsh-shader-present".into())
+                    .spawn(move || {
+                        // Ends once the renderer (the sender) is dropped.
+                        while let Ok(frames) = rx.recv() {
+                            present(&device, &queue, frames);
+                        }
+                    });
+                match spawned {
+                    Ok(_) => Some(tx),
+                    Err(e) => {
+                        log::warn!("shaders: no thread to present frames on ({e})");
+                        None
+                    }
+                }
+            })
+            .as_ref()
     }
 
     fn write_picture(&self, texture: &wgpu::Texture, pixels: &[u8], stride: u32) {
@@ -895,14 +1025,33 @@ struct Clock {
     since: Option<Instant>,
     /// The time it showed when it last stopped.
     kept: Duration,
+    /// Next time-driven frame in seconds on this clock, for a capped fill.
+    next: f64,
 }
 
 impl Clock {
-    fn time(&self, now: Instant) -> f32 {
+    fn elapsed(&self, now: Instant) -> Duration {
         let running = self
             .since
             .map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
-        (self.kept + running).as_secs_f32()
+        self.kept + running
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        // Display timestamps round fractional periods to whole nanoseconds.
+        self.elapsed(now).as_secs_f64() + 1e-9 >= self.next
+    }
+
+    fn submitted(&mut self, now: Instant, hz: f32, changed: bool) {
+        // Advance from the deadline so 60 Hz on a 144 Hz display alternates
+        // two and three ticks. Rebase after a change or a missed interval:
+        // never submit a burst of frames to catch up.
+        let time = self.elapsed(now).as_secs_f64();
+        let step = f64::from(hz).recip();
+        if changed || time >= self.next + step {
+            self.next = time;
+        }
+        self.next += step;
     }
 }
 
@@ -939,6 +1088,10 @@ pub struct ShaderView {
     refused_revision: u64,
     /// Last source installation whose first frame was submitted.
     drawn_revision: u64,
+    /// Android: the source installation of the last frame sent to the
+    /// presenting thread.
+    #[cfg(target_os = "android")]
+    sent_revision: u64,
     /// A first frame the backend was not told of yet ([`Self::take_first_frame`]).
     first_frame: Option<u64>,
     bindings: Option<Bindings>,
@@ -954,14 +1107,17 @@ pub struct ShaderView {
     transition: Option<(Instant, Duration)>,
     /// It runs backwards: `nsh.progress` goes from 1 to 0.
     backwards: bool,
+    /// The run was turned around ([`Self::reverse_transition`]): its `to`
+    /// picture stays as it was, whatever the platform gives.
+    to_held: bool,
 }
 
 impl ShaderView {
     /// Shows `layer` (`None`: nothing). The animated slots keep the values
-    /// written into them while the program stays.
+    /// written into them while the program and bindings stay.
     pub fn set_layer(&mut self, layer: Option<Arc<ShaderLayer>>) {
         let same_program = match (&self.layer, &layer) {
-            (Some(a), Some(b)) => a.shader == b.shader && a.slots == b.slots,
+            (Some(a), Some(b)) => a.shader == b.shader && a.slots == b.slots && a.nodes == b.nodes,
             _ => false,
         };
         match &layer {
@@ -1043,6 +1199,9 @@ impl ShaderView {
                         }
                     }
                 });
+        if self.to_held && input == ShaderInput::To && self.transition.is_some() {
+            return;
+        }
         let slot = &mut self.pictures[input.index()];
         let Some((pixels, width, height, stride)) = picture else {
             if slot.take().is_some() {
@@ -1064,6 +1223,9 @@ impl ShaderView {
     /// that starts over a running one starts from where it is); `false`
     /// when it shows none. On the GPU when the frame is on a surface.
     pub fn set_input_from_frame(&mut self, renderer: &Renderer, input: ShaderInput) -> bool {
+        if self.to_held && input == ShaderInput::To && self.transition.is_some() {
+            return true;
+        }
         #[cfg(any(target_vendor = "apple", windows))]
         if let Some(texture) = self.frames.shown_texture() {
             let (width, height) = (texture.width(), texture.height());
@@ -1112,7 +1274,29 @@ impl ShaderView {
         }
         self.transition = Some((now, duration));
         self.backwards = false;
+        self.to_held = false;
         self.dirty = true;
+    }
+
+    /// Turns the running transition around from where it is: `nsh.progress`
+    /// goes back the way it came at the same pace, the `from` picture stays,
+    /// and the `to` picture is held as it is while the run goes back toward
+    /// `from` (the children have gone back already). Turning it around again
+    /// lets `to` follow the children once more. `false`: none runs at `now`
+    /// (or it has no `to` picture yet), and nothing changed.
+    pub fn reverse_transition(&mut self, now: Instant) -> bool {
+        let Some((since, duration)) = self.transition else {
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed >= duration || self.collapsed() || !self.has_input(ShaderInput::To) {
+            return false;
+        }
+        self.transition = Some((now - (duration - elapsed), duration));
+        self.backwards = !self.backwards;
+        self.to_held = !self.to_held;
+        self.dirty = true;
+        true
     }
 
     /// Starts a transition that runs backwards, `nsh.progress` from 1 to 0
@@ -1164,6 +1348,7 @@ impl ShaderView {
         if self.transition.take().is_none() {
             return false;
         }
+        self.to_held = false;
         self.pictures[ShaderInput::From.index()] = None;
         self.pictures_changed = true;
         true
@@ -1295,7 +1480,7 @@ impl ShaderView {
         self.due() || (self.layer.is_some() && !self.collapsed() && self.pending())
     }
 
-    /// Whether [`Self::render`] renders a new frame: something changed, or
+    /// Whether [`Self::render`] needs display ticks: something changed, or
     /// its time runs ([`Self::animates`]). One that is only
     /// [`Self::pending`] waits for the GPU ([`Renderer::when_done`]); one
     /// whose pipeline compiles stays due ([`Self::compiling`]).
@@ -1304,8 +1489,8 @@ impl ShaderView {
     }
 
     /// Whether its frames change with time alone: it reads `nsh.time` and
-    /// is not paused, or a transition runs. Such a view renders on every
-    /// display frame; one that does not, only when something changed.
+    /// is not paused, or a transition runs. Keep the display clock running
+    /// even between frames of a fill with a frame rate limit.
     pub fn animates(&self) -> bool {
         self.active() && !self.collapsed() && self.time_runs()
     }
@@ -1372,7 +1557,10 @@ impl ShaderView {
         self.dirty = true;
         match window {
             // SAFETY: as the caller promises.
-            Some(window) => unsafe { self.frames.show_on_window(&renderer.instance, window) },
+            Some(window) => unsafe {
+                self.frames
+                    .show_on_window(&renderer.instance, Arc::clone(&renderer.lost), window)
+            },
             None => {
                 self.frames.drop_window();
                 true
@@ -1412,8 +1600,20 @@ impl ShaderView {
         if self.collapsed() {
             return self.frames.clear_frame();
         }
-        let _ = renderer.device.poll(wgpu::PollType::Poll);
+        // The thread that presents to windows polls for them: here it could
+        // wait for a submission there.
+        #[cfg(target_os = "android")]
+        let poll = !self.on_window();
+        #[cfg(not(target_os = "android"))]
+        let poll = true;
+        if poll {
+            let _ = renderer.device.poll(wgpu::PollType::Poll);
+        }
         let collected = self.frames.collect();
+        #[cfg(target_os = "android")]
+        if collected && self.on_window() {
+            self.drew(self.sent_revision);
+        }
         if collected && let Some(guard) = &renderer.vulkan_guard {
             guard.note_frame_succeeded();
         }
@@ -1441,12 +1641,21 @@ impl ShaderView {
         let Some((box_size, box_scale)) = self.layout else {
             return false;
         };
+        #[cfg(target_os = "android")]
+        if self.frames.take_missed() {
+            self.dirty = true;
+        }
         let running = self.transitioning(now);
         let (width, height) = self.pixels_for(box_size, box_scale);
         if width == 0 || height == 0 {
             self.dirty = false;
             self.compiling = false;
             return self.frames.clear_frame();
+        }
+        // A pending readback can be ready before the next time-driven
+        // frame. Keep collecting it even on ticks that submit nothing.
+        if !self.dirty && !running && layer.frame_rate.is_some() && !self.clock.due(now) {
+            return self.pending() && self.collect_frame(renderer);
         }
         let collected = self.collect_frame(renderer);
         if !self.active() {
@@ -1473,12 +1682,28 @@ impl ShaderView {
         let Some(pipeline) = self.ready_pipeline(renderer.pipeline(&layer, format), refused) else {
             return collected;
         };
-        // None free: the GPU is behind, skip this frame.
-        let Some(destination) =
-            self.frames
-                .destination(&renderer.device, renderer.format, width, height)
-        else {
+        #[cfg(target_os = "android")]
+        let window = self.frames.window_frame(width, height);
+        #[cfg(target_os = "android")]
+        if window.is_none() && self.on_window() {
+            // Its last frame is on its way: skip this one.
             return collected;
+        }
+        #[cfg(target_os = "android")]
+        let to_window = window.is_some();
+        #[cfg(not(target_os = "android"))]
+        let to_window = false;
+        // None free: the GPU is behind, skip this frame.
+        let destination = if to_window {
+            None
+        } else {
+            let destination =
+                self.frames
+                    .destination(&renderer.device, renderer.format, width, height);
+            if destination.is_none() {
+                return collected;
+            }
+            destination
         };
         let size = layer.shader.uniform_size();
         let layout = layout_index(&layer);
@@ -1493,7 +1718,7 @@ impl ShaderView {
         let bindings = self.bindings.as_ref().expect("bindings");
         let overflow = layer.overflow;
         let scale = width as f32 / (box_size.width.0 + 2.0 * overflow.0).max(f32::MIN_POSITIVE);
-        let time = self.clock.time(now);
+        let time = self.clock.elapsed(now).as_secs_f32();
         // Written with the frame, wherever it is submitted.
         let writes = Writes {
             builtins: Some((
@@ -1511,56 +1736,59 @@ impl ShaderView {
                 (buffer.clone(), bytes)
             }),
         };
-        let view = self.frames.view(destination);
-        let mut encoder = renderer
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("nsh shader"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bindings.group, &[]);
-            pass.draw(0..3, 0..1);
+        if let Some(destination) = destination {
+            let mut encoder = renderer
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            let view = self.frames.view(destination);
+            draw(&mut encoder, view, &pipeline, &bindings.group);
+            self.frames.submit_on(
+                &renderer.queue,
+                Some(&|frame| renderer.submit(frame)),
+                destination,
+                encoder,
+                writes,
+            );
+        } else {
+            #[cfg(target_os = "android")]
+            if let Some(window) = window {
+                let frame = ShaderFrame {
+                    window,
+                    pipeline,
+                    group: bindings.group.clone(),
+                    writes,
+                };
+                (renderer.frames.lock())
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(frame);
+            }
         }
-        self.frames.submit_on(
-            &renderer.queue,
-            Some(&|frame| renderer.submit(frame)),
-            destination,
-            encoder,
-            writes,
-        );
-        #[cfg(target_os = "android")]
-        if self.on_window()
-            && let Some(guard) = &renderer.vulkan_guard
-        {
-            guard.note_frame_succeeded();
+        if let Some(hz) = layer.frame_rate {
+            self.clock.submitted(now, hz, self.dirty);
         }
         self.dirty = false;
         let revision = layer.source_revision;
-        if revision != 0 && self.drawn_revision != revision {
-            self.drawn_revision = revision;
-            self.first_frame = Some(revision);
+        #[cfg(target_os = "android")]
+        if to_window {
+            // Drawn once the thread presented it, which a later tick collects.
+            self.sent_revision = revision;
+            return collected;
         }
+        self.drew(revision);
         let _ = renderer.device.poll(wgpu::PollType::Poll);
         let after_submit = self.frames.collect();
         if after_submit && let Some(guard) = &renderer.vulkan_guard {
             guard.note_frame_succeeded();
         }
         after_submit || collected
+    }
+
+    /// A frame of source installation `revision` was drawn.
+    fn drew(&mut self, revision: u64) {
+        if revision != 0 && self.drawn_revision != revision {
+            self.drawn_revision = revision;
+            self.first_frame = Some(revision);
+        }
     }
 
     /// The source revision whose first frame [`Self::render`] drew since the
@@ -1852,6 +2080,41 @@ mod tests {
     }
 
     #[test]
+    fn shader_uniform_updates_keep_only_unchanged_bindings() {
+        use UniformValue::{Animated, List, Number};
+        let source = "struct Uniforms { level: f32, center: vec2f }\n\
+            fn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.center, uniforms.level, 1.0); }";
+        let fill = |level: f32, x, y| {
+            Some(layer(
+                source,
+                &[("level", Number(level)), ("center", List(vec![x, y]))],
+            ))
+        };
+        let mut view = ShaderView::default();
+        view.set_layer(fill(0.25, Animated(7), Number(0.5)));
+        view.set_slot(0, AnimationValue::Number(0.75));
+        view.set_layer(fill(1.0, Animated(7), Number(-0.0)));
+        assert_eq!(
+            view.words,
+            [1.0f32.to_bits(), 0, 0.75f32.to_bits(), (-0.0f32).to_bits()]
+        );
+        // A different binding must not inherit its predecessor's value.
+        view.set_layer(fill(1.0, Animated(8), Number(0.0)));
+        assert_eq!(view.words[2], 0);
+        view.set_slot(0, AnimationValue::Number(0.125));
+        view.set_layer(fill(1.0, Number(0.25), Animated(8)));
+        assert_eq!(view.words[2..], [0.25f32.to_bits(), 0]);
+        view.set_slot(0, AnimationValue::Number(0.5));
+        view.set_layer(fill(1.0, Number(0.25), Number(0.75)));
+        assert_eq!(view.words[3], 0.75f32.to_bits());
+        view.set_layer(Some(layer(
+            "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }",
+            &[],
+        )));
+        assert!(view.words.is_empty());
+    }
+
+    #[test]
     fn an_animated_slot_dirties_the_view_only_when_its_words_change() {
         let mut view = ShaderView::default();
         view.set_layer(Some(layer(
@@ -2049,6 +2312,63 @@ mod tests {
         assert_eq!(pixel(&rebound, 0, 0), [0, 255, 0, 255]);
         assert!(rebound.serial > first.serial);
         assert!(!view.wants_frame());
+    }
+
+    #[test]
+    fn a_capped_shader_keeps_its_rate_across_fractional_display_ticks() {
+        let start = Instant::now();
+        for (display, hz) in [(144, 60), (120, 30), (60, 24), (60, 120)] {
+            let mut clock = Clock {
+                since: Some(start),
+                ..Default::default()
+            };
+            let mut frames = 0;
+            for tick in 0..display {
+                let now = start + Duration::from_secs_f64(f64::from(tick) / f64::from(display));
+                if clock.due(now) {
+                    clock.submitted(now, hz as f32, false);
+                    frames += 1;
+                }
+            }
+            assert_eq!(frames, hz.min(display));
+            let late = start + Duration::from_millis(2002);
+            assert!(clock.due(late));
+            clock.submitted(late, hz as f32, false);
+            assert!(!clock.due(late + Duration::from_millis(5)), "no catch-up");
+        }
+    }
+
+    #[test]
+    fn a_capped_shader_draws_size_and_uniform_changes_between_ticks() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.set_size(size(px(1.0), px(1.0)), 1.0);
+        let source = "struct Uniforms { x: f32 }
+            fn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.x, fract(nsh.time), 0.0, 1.0); }";
+        let fill = layer(source, &[("x", UniformValue::Animated(3))]);
+        let fill = (*fill).clone().with_frame_rate(10.0);
+        view.set_layer(Some(Arc::new(fill)));
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // Collecting the first frame must work even before the next is due.
+        let first = frame_at(&mut view, &renderer, start);
+        assert!(view.wants_frame());
+        assert!(!view.render(&renderer, at(5)));
+        assert!(!view.pending());
+        view.set_slot(0, AnimationValue::Number(1.0));
+        let moved = frame_at(&mut view, &renderer, at(10));
+        assert!(moved.serial > first.serial);
+        assert_eq!(pixel(&moved, 0, 0)[0], 255);
+        view.set_size(size(px(2.0), px(1.0)), 1.0);
+        let resized = frame_at(&mut view, &renderer, at(20));
+        assert_eq!(resized.width, 2);
+        assert!(!view.render(&renderer, at(119)));
+        assert!(!view.pending());
+        let next = frame_at(&mut view, &renderer, at(120));
+        assert!(next.serial > resized.serial);
     }
 
     #[test]
@@ -2542,6 +2862,60 @@ mod tests {
         let end = start + Duration::from_millis(1500);
         assert!(!view.replaces_children(end), "it ended");
         assert!(!view.has_input(ShaderInput::From));
+    }
+
+    #[test]
+    fn a_reversed_transition_goes_back_from_where_it_is() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.set_size(size(px(1.0), px(1.0)), 1.0);
+        let Some(crossfade) = nsh_core::shader::crossfade() else {
+            eprintln!("no cross-fade: skipped");
+            return;
+        };
+        let fade =
+            ShaderLayer::new(crossfade, &[], &mut Vec::new()).with_role(ShaderRole::Transition);
+        view.set_layer(Some(Arc::new(fade)));
+        let start = Instant::now();
+        assert!(
+            !view.reverse_transition(start),
+            "nothing runs to turn around"
+        );
+        view.set_input(
+            &renderer,
+            ShaderInput::From,
+            Some((&[255, 0, 0, 255], 1, 1, 4)),
+        );
+        view.set_input(
+            &renderer,
+            ShaderInput::To,
+            Some((&[0, 0, 255, 255], 1, 1, 4)),
+        );
+        view.start_transition(Duration::from_millis(1000), start);
+        // Turned around at 0.8: back to 0 over 800 ms, `to` held (the
+        // children show `from`'s side again).
+        let at = start + Duration::from_millis(800);
+        assert!(view.reverse_transition(at));
+        view.set_input(
+            &renderer,
+            ShaderInput::To,
+            Some((&[255, 0, 0, 255], 1, 1, 4)),
+        );
+        assert!((view.progress_at(at) - 0.8).abs() < 1e-3);
+        let f = frame_at(&mut view, &renderer, at + Duration::from_millis(400));
+        let p = pixel(&f, 0, 0);
+        assert!(
+            (145..=160).contains(&p[0]) && (95..=110).contains(&p[2]),
+            "at 0.4 on the way back, the held `to` still blue: {p:?}"
+        );
+        assert!(view.replaces_children(at + Duration::from_millis(790)));
+        assert!(
+            !view.replaces_children(at + Duration::from_millis(810)),
+            "it ended"
+        );
     }
 
     #[test]

@@ -856,6 +856,11 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
         let view = AppView::new_inner(options.clone(), true);
         // Before the launch attributes apply: the main window is the app's.
         view.surface.standalone.set(true);
+        {
+            let mut env = view.surface.environment.get();
+            env.media_session = true;
+            view.surface.environment.set(env);
+        }
         window.set_child(Some(&view.widget()));
         crate::window::launch_main(
             &view.surface,
@@ -1145,7 +1150,6 @@ fn install_shortcuts(
     // e.g. to close a tab); this one comes last.
     crate::window::close_shortcut(window.upcast_ref());
     crate::window::fullscreen_action(window.upcast_ref());
-    app.set_accels_for_action("win.fullscreen", &["F11"]);
 }
 
 /// Ties `view` to `window`'s lifetime.

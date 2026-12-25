@@ -754,7 +754,7 @@ impl ModuleTable {
             return object;
         }
         if spec.flat {
-            for f in spec.functions.iter().filter(|f| !f.getter) {
+            for f in spec.functions.iter().filter(|f| !f.getter && !f.setter) {
                 let Some(members) = self
                     .registries
                     .iter()
@@ -937,8 +937,8 @@ fn registry_exports(registry: &Registry, out: &mut Vec<(String, Made)>) {
             continue;
         }
         if m.flat {
-            // A getter reads the object's property; it is no export.
-            for f in m.functions.iter().filter(|f| !f.getter) {
+            // An accessor reads or writes the object's property; it is no export.
+            for f in m.functions.iter().filter(|f| !f.getter && !f.setter) {
                 let members = registry.function_members(f.name);
                 out.push((
                     f.name.to_owned(),
@@ -1506,11 +1506,26 @@ mod tests {
         }
     }
 
+    #[nsh_core::prelude::module]
+    struct FlatConstants;
+
+    #[nsh_core::prelude::module(flat)]
+    impl FlatConstants {
+        /// A constant exported flat from a UI set.
+        pub(crate) const CODE: &'static str = "ERR_FLAT";
+    }
+
     /// The bytecode compiler, which knows a UI set by its description,
     /// links against the names a VM serving the set exports.
     #[test]
     fn a_described_set_exports_what_its_registry_does() {
-        for registry in [nsh_base::registry(), crate::classes::tests::registry()] {
+        let mut flat = nsh_core::element::Registry::ui_set("test/flat");
+        flat.module::<FlatConstants>();
+        for registry in [
+            nsh_base::registry(),
+            crate::classes::tests::registry(),
+            flat,
+        ] {
             let specifier = registry.specifier().unwrap();
             let served = super::ModuleTable::new(std::slice::from_ref(&registry));
             let compiled = super::ModuleTable::compiling(&[(&registry).into()]);
