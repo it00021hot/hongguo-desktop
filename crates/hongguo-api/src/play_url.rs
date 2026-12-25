@@ -383,36 +383,6 @@ pub async fn fetch_play_url(
         ))
     })?;
     let request_epoch = batch_cache().lock().epoch;
-    let portable_body = serde_json::to_vec(&crate::params::portable_model_payload(&[(
-        ct,
-        vid.to_owned(),
-    )]))
-    .map_err(|error| AppError::Media(error.to_string()))?;
-    match crate::client::api_call_portable_playback(portable_body, env).await {
-        Ok(response) => match select_single_response(&response, vid, ct, definition, cap) {
-            Ok((model, play)) => {
-                let Some(stored) = batch_cache().lock().store_models(
-                    request_epoch,
-                    [(vid.to_string(), model)],
-                    None,
-                ) else {
-                    return Err(AppError::StreamMiss(format!(
-                        "取流期间缓存已重置 vid={vid}"
-                    )));
-                };
-                if stored == 0 {
-                    return Err(expired_model_error(vid, ct));
-                }
-                log::info!(
-                    "[PlayUrl] {vid} 便携 V5 取流命中（ct={ct}，定义 {}）",
-                    play.definition
-                );
-                return Ok(play);
-            }
-            Err(error) => log::warn!("[PlayUrl] 便携 V5 响应不可用 vid={vid}: {error}，回退旧通道"),
-        },
-        Err(error) => log::warn!("[PlayUrl] 便携 V5 请求失败 vid={vid}: {error}，回退旧通道"),
-    }
     log::debug!(
         "[PlayUrl] 单集参数 vid={vid} contentType={ct} videoPlatform={platform} source={} grouped={} allDefinitions={} mp4Align={} forceReload={} coldStartDns={} hasFromVideoId={}",
         request.source as i64,
@@ -702,35 +672,6 @@ pub async fn fetch_play_scene(
     };
     let request_epoch = batch_cache().lock().epoch;
     let vids: Vec<_> = pending.iter().map(|(_, vid)| vid.clone()).collect();
-    let portable_body = serde_json::to_vec(&crate::params::portable_model_payload(&pending))
-        .map_err(|error| AppError::Media(error.to_string()))?;
-    match crate::client::api_call_portable_playback(portable_body, env).await {
-        Ok(response) => match parse_model_response(&response.bytes) {
-            Ok(value) => {
-                let models = batch_models(value.as_ref(), &vids, cap, response.clock);
-                if !models.is_empty() {
-                    let stored = batch_cache()
-                        .lock()
-                        .store_models(request_epoch, models, Some(requested_at))
-                        .unwrap_or_default();
-                    log::info!(
-                        "[PlayUrl] 便携 V5 批量模型命中 scene={scene:?} entrance={entrance:?} requested={} stored={stored}",
-                        vids.len()
-                    );
-                    return Ok(stored);
-                }
-                log::warn!(
-                    "[PlayUrl] 便携 V5 批量模型未命中 scene={scene:?} entrance={entrance:?} requested={vids:?}，回退旧通道"
-                );
-            }
-            Err(error) => {
-                log::warn!("[PlayUrl] 便携 V5 批量响应不可用 scene={scene:?}: {error}，回退旧通道");
-            }
-        },
-        Err(error) => {
-            log::warn!("[PlayUrl] 便携 V5 批量请求失败 scene={scene:?}: {error}，回退旧通道");
-        }
-    }
     let (path, payload) = crate::params::player_model_request(&pending, scene, policy);
     let payload =
         serde_json::to_vec(&payload).map_err(|error| AppError::Media(error.to_string()))?;

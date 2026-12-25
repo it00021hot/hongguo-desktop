@@ -354,6 +354,10 @@ pub struct PortableModelPayload {
 }
 
 /// 构造便携 V5 多模型请求体：按内容类型分组 `mixed_video_id_map`。
+#[expect(
+    dead_code,
+    reason = "portable V5 request shape retained for protocol probes and regression tests"
+)]
 pub(crate) fn portable_model_payload(episodes: &[(i64, String)]) -> PortableModelPayload {
     let mut mixed_video_id_map = BTreeMap::<_, Vec<_>>::new();
     for (content_type, vid) in episodes {

@@ -363,45 +363,88 @@ pub(crate) async fn api_call_playback_response(
     Ok(PlaybackResponse { bytes, clock })
 }
 
-/// Current mobile playback: raw JSON with the portable V5 signing profile.
+/// Experimental portable V5 probe. Real-device testing shows HTTP 200 / 0 B
+/// even with a current, internally consistent identity; the official APK uses
+/// the signed playback path in `api_call_playback_response` instead.
+#[expect(
+    dead_code,
+    reason = "kept for isolated protocol probes; production playback follows the official APK signing path"
+)]
 pub(crate) async fn api_call_portable_playback(
     body: Vec<u8>,
     env: &ApiEnv,
 ) -> AppResult<PlaybackResponse> {
     const ORIGIN: &str = "https://api5-normal-sinfonlineb.fqnovel.com";
     const PATH: &str = "/novel/player/multi_video_model/v1/";
-    const UA: &str = "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)";
     let d = &env.device;
     let iid = d.get("iid");
+    // Portable V5 signs this exact query (including version, model and OS) into
+    // its transport headers. Never send a fixed historical client identity
+    // alongside a freshly registered device profile: that mixes two versions
+    // and two devices in one signed request. Keep the official parameter order
+    // while sourcing every value from the active profile.
+    let value = |key: &str, fallback: &str| {
+        let current = d.get(key);
+        if current.is_empty() {
+            fallback.to_owned()
+        } else {
+            current.to_owned()
+        }
+    };
+    let ua = d.user_agent().to_owned();
     let query = vec![
-        ("ac", "wifi".into()),
-        ("channel", "update_64".into()),
-        ("aid", "8662".into()),
-        ("app_name", "novelread".into()),
-        ("version_code", "73932".into()),
-        ("version_name", "7.3.9.32".into()),
-        ("device_platform", "android".into()),
-        ("os", "android".into()),
-        ("ssmix", "a".into()),
-        ("device_type", "25053RT47C".into()),
-        ("device_brand", "Redmi".into()),
-        ("language", "zh".into()),
-        ("os_api", "36".into()),
-        ("os_version", "16".into()),
-        ("manifest_version_code", "73932".into()),
-        ("resolution", "1280*2772".into()),
-        ("dpi", "520".into()),
-        ("update_version_code", "73932".into()),
-        ("host_abi", "arm64-v8a".into()),
-        ("dragon_device_type", "phone".into()),
-        ("pv_player", "73932".into()),
-        ("compliance_status", "0".into()),
+        ("ac", value("ac", "wifi")),
+        (
+            "channel",
+            value("channel", hongguo_signer::device::BUILD_CHANNEL),
+        ),
+        ("aid", value("aid", hongguo_signer::device::APP_ID)),
+        ("app_name", value("app_name", "novelread")),
+        (
+            "version_code",
+            value("version_code", hongguo_signer::device::APP_VERSION_CODE_STR),
+        ),
+        (
+            "version_name",
+            value("version_name", hongguo_signer::device::APP_VERSION_NAME),
+        ),
+        ("device_platform", value("device_platform", "android")),
+        ("os", value("os", "android")),
+        ("ssmix", value("ssmix", "a")),
+        ("device_type", value("device_type", "")),
+        ("device_brand", value("device_brand", "")),
+        ("language", value("language", "zh")),
+        ("os_api", value("os_api", "")),
+        ("os_version", value("os_version", "")),
+        (
+            "manifest_version_code",
+            value(
+                "manifest_version_code",
+                hongguo_signer::device::APP_VERSION_CODE_STR,
+            ),
+        ),
+        ("resolution", value("resolution", "")),
+        ("dpi", value("dpi", "")),
+        (
+            "update_version_code",
+            value(
+                "update_version_code",
+                hongguo_signer::device::APP_VERSION_CODE_STR,
+            ),
+        ),
+        ("host_abi", value("host_abi", "arm64-v8a")),
+        ("dragon_device_type", value("dragon_device_type", "phone")),
+        (
+            "pv_player",
+            value("pv_player", hongguo_signer::device::APP_VERSION_CODE_STR),
+        ),
+        ("compliance_status", value("compliance_status", "0")),
         ("need_personal_recommend", "1".into()),
-        ("player_so_load", "1".into()),
-        ("is_android_pad_screen", "0".into()),
-        ("iid", iid.into()),
-        ("device_id", d.get("device_id").into()),
-        ("cdid", d.get("cdid").into()),
+        ("player_so_load", value("player_so_load", "1")),
+        ("is_android_pad_screen", value("is_android_pad_screen", "0")),
+        ("iid", iid.to_owned()),
+        ("device_id", d.get("device_id").to_owned()),
+        ("cdid", d.get("cdid").to_owned()),
     ];
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -417,7 +460,7 @@ pub(crate) async fn api_call_portable_playback(
     .map_err(|e| AppError::Network(e.into()))?;
     let mut req = build_client(&env.proxy)?
         .post(&signed.url)
-        .header("User-Agent", UA)
+        .header("User-Agent", ua)
         .header(
             "Accept",
             "application/json; charset=utf-8,application/x-protobuf",
