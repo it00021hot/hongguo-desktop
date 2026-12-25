@@ -9,6 +9,15 @@
 - 只写用户可感知的变化：新功能、行为改进、修掉的问题。重构、依赖升级、纯文档不进这里
   （对用户有可感影响才提一句）。
 
+## [0.10.7] - 2026-12-25
+
+### 🐛 修复
+
+- 修复后台预取偶发失败时误切换匿名设备身份的问题。预取失败只影响预取本身，不再打断正在播放的剧集。
+- 修复预取流在自动切集交接时漏掉续填、片尾反复等待超时的问题。当前集读取受阻且没有填充任务时，会自动恢复续填。
+
+English: Fixed background next-episode prefetch failures mistakenly rotating the anonymous device identity during playback. Also fixed lost resume signals when a prefetched stream is promoted during handoff: a blocked current reader now automatically resumes an idle incomplete fill.
+
 ## [0.10.6] - 2026-12-24
 
 ### 🐛 修复
