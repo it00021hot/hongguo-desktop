@@ -22,6 +22,27 @@ pub(super) fn form(state: State, dispatch: impl Fn(Action) + Copy + 'static) -> 
                     .child(
                         view()
                             .gap_3()
+                            .child(label("settings.loginAreaLabel"))
+                            .child(scroll().horizontal().flex_row().gap_2().child(
+                                view().flex_row().gap_2().children(
+                                    model::REGIONS.into_iter().enumerate().map(
+                                        |(index, (code, _))| {
+                                            ui::controls::compact_button(
+                                                SharedString::from(format!("+{code}")),
+                                                ui::ButtonVariant::Secondary,
+                                            )
+                                            .selected(move || state.region.get() == index)
+                                            .on_press(
+                                                move || {
+                                                    state.region.set(index);
+                                                    state.code.set(String::new());
+                                                    state.feedback.set(SharedString::default());
+                                                },
+                                            )
+                                        },
+                                    ),
+                                ),
+                            ))
                             .child(label("settings.loginMobilePlaceholder"))
                             .child(
                                 crate::features::settings::presentation::login_input(move || {
@@ -92,7 +113,10 @@ pub(super) fn form(state: State, dispatch: impl Fn(Action) + Copy + 'static) -> 
                                         .disabled(move || {
                                             state.busy.get()
                                                 || state.countdown() > 0
-                                                || !model::valid_mobile(&state.mobile.get())
+                                                || !model::valid_mobile(
+                                                    &state.mobile.get(),
+                                                    state.area_code(),
+                                                )
                                         })
                                         .on_press(move || dispatch(Action::Send)),
                                     ),
@@ -181,7 +205,12 @@ fn label(key: &'static str) -> Text {
 }
 
 fn masked(mobile: &str) -> String {
-    if model::valid_mobile(mobile) {
+    if let Some(digits) = mobile.strip_prefix('+') {
+        if digits.len() >= 8 {
+            return format!("+{}****{}", &digits[..2], &digits[digits.len() - 4..]);
+        }
+    }
+    if mobile.len() == 11 && mobile.bytes().all(|byte| byte.is_ascii_digit()) {
         format!("{}****{}", &mobile[..3], &mobile[7..])
     } else {
         mobile.to_owned()

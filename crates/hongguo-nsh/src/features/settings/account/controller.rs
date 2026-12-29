@@ -13,7 +13,8 @@ pub(super) fn dispatch(
             return;
         }
         if matches!(action, Action::Send)
-            && (state.countdown() > 0 || !super::model::valid_mobile(&state.mobile.get_untracked()))
+            && (state.countdown() > 0
+                || !super::model::valid_mobile(&state.mobile.get_untracked(), state.area_code()))
         {
             return;
         }
@@ -23,7 +24,7 @@ pub(super) fn dispatch(
         state.busy.set(true);
         state.feedback.set(SharedString::default());
         session.clear_login_notice();
-        let mobile = state.mobile.get_untracked();
+        let mobile = state.full_mobile();
         let code = state.code.get_untracked();
         let app = session.with(|session| session.state.clone());
         spawn(async move {

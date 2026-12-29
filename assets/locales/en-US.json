@@ -603,6 +603,7 @@
     "loginSending": "Sending…",
     "loginResend": "Resend in {s}s",
     "loginMobilePlaceholder": "Phone number",
+    "loginAreaLabel": "Country / region code",
     "loginByPhone": "Phone sign-in",
     "loginByQr": "QR sign-in",
     "loginQrLoading": "Getting your QR code…",

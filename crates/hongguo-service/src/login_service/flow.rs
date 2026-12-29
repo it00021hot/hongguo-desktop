@@ -11,10 +11,15 @@ use crate::app_state::AppState;
 use hongguo_api::login::{self, LoginOutcome, MfaContext, MfaFlow, PassportUser};
 use hongguo_common::{AppError, AppResult};
 
-/// 手机号形态校验：11 位、1 开头、全数字（不做号段穷举，服务端会再校验）。
+/// 手机号形态校验：E.164 带区号（`+区号+本地号`）或旧的大陆 11 位号。
 pub fn validate_mobile(mobile: &str) -> AppResult<()> {
-    let ok =
-        mobile.len() == 11 && mobile.starts_with('1') && mobile.bytes().all(|b| b.is_ascii_digit());
+    let ok = if let Some(digits) = mobile.strip_prefix('+') {
+        (6..=15).contains(&digits.len())
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && (!digits.starts_with("86") || (digits.len() == 13 && digits.as_bytes()[2] == b'1'))
+    } else {
+        mobile.len() == 11 && mobile.starts_with('1') && mobile.bytes().all(|b| b.is_ascii_digit())
+    };
     if ok {
         Ok(())
     } else {

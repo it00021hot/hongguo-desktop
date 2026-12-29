@@ -40,7 +40,7 @@ pub(crate) fn mobile_catalog_header(nav: Navigation, channels: impl IntoElement)
                     .h_full()
                     .flex_row()
                     .items_center()
-                    .justify_start()
+                    .justify_center()
                     .child(channels),
             ),
         )

@@ -29,7 +29,9 @@ impl From<AccountState> for Profile {
                 account.user_name
             },
             avatar: account.avatar_url,
-            mobile: if super::model::valid_mobile(&account.mobile) {
+            mobile: if account.mobile.len() == super::model::MOBILE_LENGTH
+                && account.mobile.bytes().all(|byte| byte.is_ascii_digit())
+            {
                 format!("{}****{}", &account.mobile[..3], &account.mobile[7..])
             } else {
                 account.mobile

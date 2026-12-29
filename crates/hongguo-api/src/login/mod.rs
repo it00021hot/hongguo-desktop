@@ -23,10 +23,14 @@ pub const PASSPORT_ORIGIN: &str = "https://novel.snssdk.com";
 /// passport 系 form 请求的 content-type（官方原值，含 charset）。
 const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded; charset=UTF-8";
 
-/// 手机号编码：`+86` 国码 + 11 位号码，每个 ASCII 字节 XOR 0x05 后转小写 hex
-///（密文解出是 `+8617…`；不带前缀的服务端按残缺号处理）。
+/// 手机号编码：接受带国码的 E.164（如 `+852…`）或兼容旧的 11 位大陆号码
+///（自动补 `+86`），每个 ASCII 字节 XOR 0x05 后转小写 hex。
 pub fn encode_mobile(mobile: &str) -> String {
-    xor05_hex(&format!("+86{mobile}"))
+    if mobile.starts_with('+') {
+        xor05_hex(mobile)
+    } else {
+        xor05_hex(&format!("+86{mobile}"))
+    }
 }
 
 /// 验证码编码：与手机号同套 XOR(0x05) hex（`code` 同为密文）。

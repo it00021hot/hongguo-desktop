@@ -27,6 +27,7 @@ pub(super) enum Action {
 #[derive(Clone, Copy)]
 pub(super) struct State {
     mobile: Signal<String>,
+    region: Signal<usize>,
     code: Signal<String>,
     busy: Signal<bool>,
     feedback: Signal<SharedString>,
@@ -40,6 +41,7 @@ impl State {
     fn new(mfa: Memo<Option<SharedString>>) -> Self {
         Self {
             mobile: signal(String::new()),
+            region: signal(0usize),
             code: signal(String::new()),
             busy: signal(false),
             feedback: signal(SharedString::default()),
@@ -49,12 +51,25 @@ impl State {
             code_focus: signal(0),
         }
     }
+    fn area_code(self) -> &'static str {
+        let index = self.region.get().min(model::REGIONS.len() - 1);
+        model::REGIONS[index].0
+    }
+    fn full_mobile(self) -> String {
+        format!("+{}{}", self.area_code(), self.mobile.get_untracked())
+    }
     fn countdown(self) -> u32 {
+        let mobile = self.full_mobile();
         self.deadlines
-            .with(|deadlines| deadlines.remaining(&self.mobile.get(), self.now.get()))
+            .with(|deadlines| deadlines.remaining(&mobile, self.now.get()))
     }
     fn can_login(self) -> bool {
-        model::can_login(&self.mobile.get(), &self.code.get(), self.busy.get())
+        model::can_login(
+            &self.mobile.get(),
+            self.area_code(),
+            &self.code.get(),
+            self.busy.get(),
+        )
     }
 }
 
