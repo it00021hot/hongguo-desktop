@@ -116,6 +116,13 @@ pub async fn fetch_feed_tabs(env: &ApiEnv) -> AppResult<Vec<FeedTabMeta>> {
     }
     let value = request_bookstore_tab(RECOMMEND_TAB_TYPE, env).await?;
     let tabs = parse_feed_tabs(&value)?;
+    log::info!(
+        "[Recommend] 顶栏原始 tab_item: {}",
+        tabs.iter()
+            .map(|tab| format!("{}:{}", tab.tab_type, tab.title))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
     if tabs.len() <= 1 {
         log::info!(
             "[Recommend] 顶栏塌缩为 {} 个 tab（身份未就绪），不缓存，由调用方回落",

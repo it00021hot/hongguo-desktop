@@ -49,38 +49,65 @@ pub(crate) fn sendbox(
                     .relative()
                     .size(px(ATTACHMENT_PREVIEW_SIZE))
                     .flex_shrink_0()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(move || nsh_base::theme().border)
                     .child(
-                        image(move || {
-                            ImageSrc::from(
-                                attachment
-                                    .and_then(|image| image.get())
-                                    .map_or_else(String::new, |image| image.preview()),
-                            )
-                        })
-                        .label(move || tr("player.emoticon.image"))
-                        .size_full()
-                        .object_fit(nsh_core::ResizeMode::Contain),
+                        view()
+                            .size_full()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(move || nsh_base::theme().border)
+                            .overflow_hidden()
+                            .child(
+                                image(move || {
+                                    ImageSrc::from(
+                                        attachment
+                                            .and_then(|image| image.get())
+                                            .map_or_else(String::new, |image| image.preview()),
+                                    )
+                                })
+                                .label(move || tr("player.emoticon.image"))
+                                .size_full()
+                                .object_fit(nsh_core::ResizeMode::Contain),
+                            ),
                     )
                     .child(
-                        crate::features::player::presentation::player_icon_button(
-                            ui::Icon::Close,
-                            move || tr("player.emoticon.imageRemove"),
-                        )
-                        .absolute()
-                        .top(px(-6.0))
-                        .right(px(-6.0))
-                        .size_5()
-                        .p_0()
-                        .min_h_0()
-                        .disabled(pending)
-                        .on_press(move || {
-                            if let Some(image) = attachment {
-                                image.set(None);
-                            }
-                        }),
+                        crate::ui::controls::surface(crate::ui::ButtonVariant::Quiet)
+                            .accessibility_label(move || Some(tr("player.emoticon.imageRemove")))
+                            .absolute()
+                            .top(px(-8.0))
+                            .right(px(-8.0))
+                            .size(move || px(if is_desktop() { 20.0 } else { 26.0 }))
+                            .min_h(px(0.0))
+                            .p_0()
+                            .rounded_full()
+                            .bg(move || {
+                                nsh_base::theme()
+                                    .color("video-surface")
+                                    .expect("video surface token")
+                                    .opacity(0.72)
+                            })
+                            .hover(|style| {
+                                style.bg(move || {
+                                    nsh_base::theme()
+                                        .color("video-surface")
+                                        .expect("video surface token")
+                                        .opacity(0.9)
+                                })
+                            })
+                            .text_color(move || {
+                                nsh_base::theme()
+                                    .color("video-controls")
+                                    .expect("video controls token")
+                            })
+                            .hit_slop(move || {
+                                EdgeInsets::all(px(if is_desktop() { 0.0 } else { 11.0 }))
+                            })
+                            .disabled(pending)
+                            .on_press(move || {
+                                if let Some(image) = attachment {
+                                    image.set(None);
+                                }
+                            })
+                            .child(ui::icon(ui::Icon::Close).size_4()),
                     )
             },
         ))

@@ -114,7 +114,16 @@ pub(crate) fn body(
                         .style_when(selected, crate::ui::palette::selected)
                         .hover(crate::ui::palette::highlighted)
                         .focus(crate::ui::palette::highlighted)
+                        .active(|style| {
+                            if is_desktop() {
+                                style
+                            } else {
+                                crate::ui::palette::highlighted(style)
+                            }
+                        })
                         .disabled_style(|style| style.opacity(0.45))
+                        .transition()
+                        .duration(move || if reduce_motion() { 0.0 } else { FAST_MS })
                         .on_layout(move |_: &Bounds<Points>| {
                             if is_desktop() && cursor.get_untracked() == Some(at) {
                                 node.focus();
@@ -122,7 +131,11 @@ pub(crate) fn body(
                         })
                         .on_focus(move || cursor.set(Some(at)))
                         .on_press(move || choose(item.value.clone()))
-                        .child(text(title).text_sm())
+                        .child(
+                            text(title)
+                                .text_sm()
+                                .style_when(move || !is_desktop(), |style| style.text_base()),
+                        )
                 })
             },
         )

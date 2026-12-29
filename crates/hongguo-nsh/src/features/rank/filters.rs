@@ -63,7 +63,7 @@ pub(super) fn control(
                 crate::features::rank::presentation::rank_filter_scroll().child(
                     view()
                         .gap_2()
-                        .child(
+                        .child(when(is_desktop, move || {
                             view()
                                 .flex_row()
                                 .justify_between()
@@ -77,8 +77,8 @@ pub(super) fn control(
                                 .child(
                                     crate::features::rank::presentation::rank_filter_close()
                                         .on_press(move || open.set(false)),
-                                ),
-                        )
+                                )
+                        }))
                         .child(when(
                             move || !value.get().is_empty(),
                             move || {

@@ -99,12 +99,14 @@ fn settings_layout(state: DanmakuSettingsState, gap: f32) -> View {
                             text(move || tr(field.label()))
                                 .text_xs()
                                 .line_height(px(16.0))
+                                .style_when(move || !is_desktop(), |style| style.text_sm())
                                 .text_color(move || theme().foreground),
                         )
                         .child(
                             text(move || format!("{}%", (value.get() * 100.0).round() as u32))
                                 .text_xs()
                                 .line_height(px(16.0))
+                                .style_when(move || !is_desktop(), |style| style.text_sm())
                                 .font_family("monospace")
                                 .text_color(move || theme().muted_foreground),
                         ),
@@ -130,7 +132,13 @@ fn settings_layout(state: DanmakuSettingsState, gap: f32) -> View {
                                     .justify_center()
                             })
                             .indicator_style(|style| {
-                                style.h_1().rounded_full().bg(move || theme().secondary)
+                                style.h_1().rounded_full().bg(move || {
+                                    if is_desktop() {
+                                        theme().secondary
+                                    } else {
+                                        theme().muted_foreground.opacity(0.35)
+                                    }
+                                })
                             })
                             .range_style(|style| {
                                 style.h_1().rounded_full().bg(move || theme().primary)

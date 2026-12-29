@@ -15,11 +15,13 @@ pub(super) fn frame(
     view()
         .flex_1()
         .gap(move || {
-            px(if matches!(kind, Kind::Collections | Kind::Liked) {
-                12.0
-            } else {
-                16.0
-            })
+            px(
+                if !is_desktop() || matches!(kind, Kind::Collections | Kind::Liked) {
+                    12.0
+                } else {
+                    16.0
+                },
+            )
         })
         .p(move || px(if kind == Kind::Follows { 0.0 } else { 16.0 }))
         .child(toolbar)
@@ -27,7 +29,7 @@ pub(super) fn frame(
             move || kind == Kind::Reservations && !logged_in.get(),
             move || {
                 crate::features::library::presentation::personal_login_required(
-                    "reservation.loginRequired",
+                    kind.login_required(),
                     ui::Icon::Reservations,
                     move || nav.push(Route::Account),
                 )

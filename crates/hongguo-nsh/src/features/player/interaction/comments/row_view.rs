@@ -44,6 +44,16 @@ pub(super) fn row(state: State, events: Events) -> View {
     } else {
         11.0
     };
+    let name_size = move || {
+        px(if is_desktop() {
+            font
+        } else if reply {
+            13.0
+        } else {
+            14.0
+        })
+    };
+    let meta_size = move || px(if is_desktop() { meta } else { 12.0 });
     let paragraph = match (state.reviews, reply) {
         (true, true) => crate::features::emoji::presentation::EmojiTextStyle::ReviewReply,
         (true, false) => crate::features::emoji::presentation::EmojiTextStyle::Review,
@@ -83,7 +93,7 @@ pub(super) fn row(state: State, events: Events) -> View {
             move || !review,
             move || {
                 text(move || date(&item.get(), state.reviews))
-                    .text_size(px(meta))
+                    .text_size(meta_size)
                     .font_weight(FontWeight::NORMAL)
                     .text_color(muted)
             },
@@ -125,7 +135,7 @@ pub(super) fn row(state: State, events: Events) -> View {
                             item.get().name().to_owned().into()
                         }
                     })
-                    .text_size(px(font))
+                    .text_size(name_size)
                     .font_weight(if review {
                         FontWeight::MEDIUM
                     } else {
@@ -240,13 +250,23 @@ pub(super) fn row(state: State, events: Events) -> View {
         } else {
             10.0
         }))
-        .py(px(if review {
-            16.0
-        } else if reply {
-            4.0
-        } else {
-            8.0
-        }))
+        .py(move || {
+            px(if is_desktop() {
+                if review {
+                    16.0
+                } else if reply {
+                    4.0
+                } else {
+                    8.0
+                }
+            } else if review {
+                16.0
+            } else if reply {
+                6.0
+            } else {
+                12.0
+            })
+        })
         .child(
             view()
                 .size(move || {

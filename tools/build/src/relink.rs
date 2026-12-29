@@ -366,7 +366,7 @@ pub fn distribute_tool(destination: &Path) -> Result<()> {
         .map(|line| match line {
             "version.workspace = true" => format!("version = {}", metadata["version"]),
             "edition.workspace = true" => "edition = \"2024\"".into(),
-            "rust-version.workspace = true" => "rust-version = \"1.99.1\"".into(),
+            "rust-version.workspace = true" => "rust-version = \"1.101.0\"".into(),
             "license.workspace = true" => "license = \"PolyForm-Noncommercial-1.0.0\"".into(),
             _ => line.into(),
         })

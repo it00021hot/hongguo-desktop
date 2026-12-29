@@ -93,6 +93,10 @@ pub(super) fn content(
         .flex_wrap()
         .items_center()
         .gap_2()
+        .style_when(
+            move || !is_desktop(),
+            |style| style.flex_col().items_stretch().gap_3(),
+        )
         .child(
             text(move || {
                 let status = status.get();
@@ -111,7 +115,11 @@ pub(super) fn content(
             .font_weight(FontWeight::NORMAL)
             .text_color(move || theme().muted_foreground),
         )
-        .child(view().flex_1())
+        .child(
+            view()
+                .flex_1()
+                .style_when(move || !is_desktop(), |style| style.hidden()),
+        )
         .child(
             view()
                 .flex_row()
@@ -119,6 +127,7 @@ pub(super) fn content(
                 .max_w(percentage(1.0))
                 .min_w(px(0.0))
                 .gap_2()
+                .style_when(move || !is_desktop(), |style| style.w_full())
                 .child(
                     crate::features::library::presentation::library_action(
                         move || tr("tasks.startAll"),
@@ -265,11 +274,31 @@ pub(super) fn content(
                     ),
             )
     };
+    let mobile_list = move || {
+        list(
+            move || items.get().len(),
+            move |at| {
+                let item = computed(move || items.with(|items| items.get(at.index()).cloned()));
+                super::task_row::build(item, busy, selected, compact, send)
+            },
+        )
+        .keys(move || {
+            items
+                .get()
+                .into_iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>()
+        })
+        .estimated_item_size(px(140.0))
+        .row_gap(px(10.0))
+        .flex_1()
+        .min_h_0()
+    };
     view()
         .flex_1()
         .min_h_0()
-        .p_6()
-        .gap_4()
+        .p(move || px(if is_desktop() { 24.0 } else { 16.0 }))
+        .gap(move || px(if is_desktop() { 16.0 } else { 12.0 }))
         .child(toolbar)
         .child(
             view()
@@ -292,7 +321,9 @@ pub(super) fn content(
                 .child(
                     text(move || tr("tasks.bytevc2PlaybackNote"))
                         .text_xs()
-                        .line_height(px(18.0)),
+                        .line_height(px(18.0))
+                        .flex_1()
+                        .min_w(px(0.0)),
                 ),
         )
         .child(when(
@@ -302,7 +333,10 @@ pub(super) fn content(
                     return ui::status(move || tr("tasks.empty"));
                 }
                 view()
-                    .py_16()
+                    .flex_1()
+                    .justify_center()
+                    .py_12()
+                    .px_4()
                     .items_center()
                     .gap_3()
                     .text_color(move || theme().muted_foreground)
@@ -310,21 +344,42 @@ pub(super) fn content(
                     .child(
                         text(move || tr("tasks.empty"))
                             .text_base()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(move || theme().foreground),
                     )
                     .child(text(move || tr("tasks.emptyHint")).text_sm())
                     .child(
-                        ui::button(move || tr("nav.browse.title"), ui::ButtonVariant::Primary)
-                            .on_press(open_browse),
-                    )
-                    .child(
-                        ui::button(move || tr("tasks.rescan"), ui::ButtonVariant::Quiet)
-                            .disabled(busy)
-                            .on_press(move || send(TaskIntent::Rescan)),
+                        view()
+                            .w_full()
+                            .max_w(px(280.0))
+                            .gap_2()
+                            .child(
+                                ui::button(
+                                    move || tr("nav.browse.title"),
+                                    ui::ButtonVariant::Primary,
+                                )
+                                .w_full()
+                                .on_press(open_browse),
+                            )
+                            .child(
+                                ui::button(move || tr("tasks.rescan"), ui::ButtonVariant::Quiet)
+                                    .w_full()
+                                    .disabled(busy)
+                                    .on_press(move || send(TaskIntent::Rescan)),
+                            ),
                     )
             },
         ))
-        .child(when(move || !ids.get().is_empty(), table))
+        .child(when(
+            move || !ids.get().is_empty(),
+            move || {
+                if is_desktop() {
+                    table().into_element()
+                } else {
+                    mobile_list().into_element()
+                }
+            },
+        ))
         .child(when(
             move || selected_count.get() > 0,
             move || {

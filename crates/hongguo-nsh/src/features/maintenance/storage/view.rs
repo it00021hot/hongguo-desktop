@@ -47,8 +47,10 @@ pub(super) fn content(
                 .child(
                     view()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
-                        .gap_3()
+                        .gap_y_2()
+                        .gap_x_3()
                         .child(
                             text(move || {
                                 data.with(|data| {
@@ -114,11 +116,13 @@ pub(super) fn content(
                                             rows.get(at.index()).cloned().unwrap_or_default()
                                         })
                                     });
-                                    crate::features::maintenance::presentation::maintenance_row()
-                                        .child(crate::features::maintenance::presentation::maintenance_name(move || {
-                                            row.with(|row| row.title.clone())
-                                        }))
-                                        .child(crate::features::maintenance::presentation::maintenance_badge(
+                                    let title = move || {
+                                        crate::features::maintenance::presentation::maintenance_name(
+                                            move || row.with(|row| row.title.clone()),
+                                        )
+                                    };
+                                    let badge = move || {
+                                        crate::features::maintenance::presentation::maintenance_badge(
                                             move || {
                                                 SharedString::from(
                                                     tr("storage.downloadedEpisodes").replace(
@@ -127,39 +131,65 @@ pub(super) fn content(
                                                     ),
                                                 )
                                             },
-                                            || crate::features::maintenance::presentation::MaintenanceTone::Secondary,
-                                        ))
-                                        .child(
-                                            crate::features::maintenance::presentation::maintenance_bytes(move || {
-                                                row.with(|row| format_bytes(row.bytes))
-                                            })
-                                            .w_16()
-                                            .text_right(),
+                                            || {
+                                                crate::features::maintenance::presentation::MaintenanceTone::Secondary
+                                            },
                                         )
-                                        .child(
-                                            crate::features::maintenance::presentation::maintenance_icon_action(
-                                                move || {
-                                                    tr("storage.deleteFilesOf").replace(
-                                                        "{title}",
-                                                        &row.with(|row| row.title.clone()),
-                                                    )
-                                                },
-                                                crate::features::maintenance::presentation::MaintenanceIcon::Delete,
+                                    };
+                                    let bytes = move || {
+                                        crate::features::maintenance::presentation::maintenance_bytes(
+                                            move || row.with(|row| format_bytes(row.bytes)),
+                                        )
+                                        .flex_shrink_0()
+                                    };
+                                    let remove = move || {
+                                        crate::features::maintenance::presentation::maintenance_icon_action(
+                                            move || {
+                                                tr("storage.deleteFilesOf").replace(
+                                                    "{title}",
+                                                    &row.with(|row| row.title.clone()),
+                                                )
+                                            },
+                                            crate::features::maintenance::presentation::MaintenanceIcon::Delete,
+                                        )
+                                        .min_h(move || px(if is_desktop() { 32.0 } else { 48.0 }))
+                                        .h(move || px(if is_desktop() { 32.0 } else { 48.0 }))
+                                        .disabled(disabled)
+                                        .on_press(move || {
+                                            dispatch.with(|send| {
+                                                let row = row.get_untracked();
+                                                send(Intent::Series(row.id, row.title));
+                                            })
+                                        })
+                                    };
+                                    let base = crate::features::maintenance::presentation::maintenance_row();
+                                    if !is_desktop() {
+                                        return base
+                                            .flex_col()
+                                            .items_stretch()
+                                            .gap_2()
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(title())
+                                                    .child(remove()),
                                             )
-                                            .min_h(move || {
-                                                px(if is_desktop() { 32.0 } else { 48.0 })
-                                            })
-                                            .h(move || px(if is_desktop() { 32.0 } else { 48.0 }))
-                                            .disabled(disabled)
-                                            .on_press(
-                                                move || {
-                                                    dispatch.with(|send| {
-                                                        let row = row.get_untracked();
-                                                        send(Intent::Series(row.id, row.title));
-                                                    })
-                                                },
-                                            ),
-                                        )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(badge())
+                                                    .child(view().flex_1())
+                                                    .child(bytes().text_right()),
+                                            );
+                                    }
+                                    base.child(title())
+                                        .child(badge())
+                                        .child(bytes().w_16().text_right())
+                                        .child(remove())
                                 },
                             )
                             .viewport(nsh_core::ListViewport::Parent)
@@ -170,7 +200,7 @@ pub(super) fn content(
                                 })
                             })
                             .estimated_item_size(move || {
-                                px(if is_desktop() { 50.0 } else { 66.0 })
+                                px(if is_desktop() { 50.0 } else { 104.0 })
                             }),
                         ),
                 ),

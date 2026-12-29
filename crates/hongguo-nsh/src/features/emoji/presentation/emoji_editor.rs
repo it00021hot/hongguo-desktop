@@ -29,11 +29,12 @@ pub(crate) enum EmojiEditorSkin {
 pub(crate) fn emoji_editor_views(skin: EmojiEditorSkin) -> NodeViews {
     let font = if matches!(
         skin,
-        EmojiEditorSkin::Video
-            | EmojiEditorSkin::FloatingVideo
-            | EmojiEditorSkin::Reply
-            | EmojiEditorSkin::ReviewReply
+        EmojiEditorSkin::Video | EmojiEditorSkin::FloatingVideo
     ) {
+        12.0
+    } else if !is_desktop() {
+        16.0
+    } else if matches!(skin, EmojiEditorSkin::Reply | EmojiEditorSkin::ReviewReply) {
         12.0
     } else {
         14.0
@@ -184,7 +185,11 @@ fn styles(skin: EmojiEditorSkin, multiline: bool) -> RichEditorStyles {
             theme().foreground
         }
     };
-    let font = if video || matches!(skin, EmojiEditorSkin::Reply | EmojiEditorSkin::ReviewReply) {
+    let font = if video {
+        12.0
+    } else if !is_desktop() {
+        16.0
+    } else if matches!(skin, EmojiEditorSkin::Reply | EmojiEditorSkin::ReviewReply) {
         12.0
     } else {
         14.0
@@ -193,6 +198,8 @@ fn styles(skin: EmojiEditorSkin, multiline: bool) -> RichEditorStyles {
         16.0
     } else if skin == EmojiEditorSkin::Review {
         24.0
+    } else if !is_desktop() {
+        22.0
     } else {
         20.0
     };

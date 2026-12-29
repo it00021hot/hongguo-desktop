@@ -36,7 +36,7 @@ jobs:
           ref: ${{ inputs.source_ref || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: rustfmt
       - uses: swatinem/rust-cache@v2.9.3

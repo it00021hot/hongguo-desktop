@@ -40,7 +40,7 @@ pub(in crate::features) fn page(session: SessionHandle, nav: Navigation) -> View
                 .relative()
                 .flex_1()
                 .min_h_0()
-                .p_6()
+                .p(move || px(if is_desktop() { 24.0 } else { 16.0 }))
                 .style_when(
                     move || crate::shell::local_video_immersive(nav),
                     |style| style.p_0(),

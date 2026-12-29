@@ -101,6 +101,10 @@ pub(crate) fn related_poster(data: impl IntoReactive<RelatedPoster>) -> nsh_base
                 .mt_1p5()
                 .text_xs()
                 .line_height(px(16.5))
+                .style_when(
+                    move || !is_desktop(),
+                    |style| style.text_sm().line_height(px(19.0)),
+                )
                 .font_weight(FontWeight::NORMAL)
                 .number_of_lines(2),
         )
@@ -109,6 +113,7 @@ pub(crate) fn related_poster(data: impl IntoReactive<RelatedPoster>) -> nsh_base
                 .mt_0p5()
                 .text_size(px(11.0))
                 .line_height(px(16.0))
+                .style_when(move || !is_desktop(), |style| style.text_xs())
                 .font_weight(FontWeight::NORMAL)
                 .text_color(move || theme().muted_foreground)
                 .number_of_lines(1),

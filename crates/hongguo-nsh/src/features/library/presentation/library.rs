@@ -107,7 +107,7 @@ pub(crate) fn library_search(
 ) -> View {
     view()
         .relative()
-        .w_60()
+        .w(move || px(if is_desktop() { 240.0 } else { 176.0 }))
         .max_w(percentage(1.0))
         .child(
             crate::ui::field(placeholder)
@@ -142,9 +142,10 @@ pub(crate) fn task_batch_bar() -> View {
     view()
         .flex_row()
         .items_center()
-        .gap_3()
-        .px_4()
+        .gap(move || px(if is_desktop() { 12.0 } else { 8.0 }))
+        .px(move || px(if is_desktop() { 16.0 } else { 12.0 }))
         .py_2()
+        .style_when(move || !is_desktop(), |style| style.flex_wrap())
         .rounded(move || theme().radius)
         .border_1()
         .border_color(move || theme().border)
@@ -311,6 +312,7 @@ pub(crate) fn library_check(
 pub(crate) fn task_badge(status: TaskStatus, label: impl IntoReactive<SharedString>) -> View {
     view()
         .self_start()
+        .flex_shrink_0()
         .px_2()
         .py_0p5()
         .rounded(radii::control)

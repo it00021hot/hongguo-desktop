@@ -13,6 +13,7 @@ pub(crate) fn batch_bar() -> View {
         .mx(px(-16.0))
         .px_4()
         .py_3()
+        .style_when(move || !is_desktop(), |style| style.flex_wrap())
         .border_t_1()
         .border_color(move || theme().border)
         .bg(move || theme().background.opacity(0.95))

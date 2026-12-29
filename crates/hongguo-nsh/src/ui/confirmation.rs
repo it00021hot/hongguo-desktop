@@ -63,6 +63,7 @@ pub(crate) fn confirmation<E: IntoElement>(
                             .max_h(percentage(0.9))
                             .p_6()
                             .gap_4()
+                            .style_when(move || !is_desktop(), |style| style.p_4().gap_3())
                             .rounded(move || theme().radius)
                             .border_1()
                             .border_color(move || theme().border)
@@ -87,6 +88,7 @@ pub(crate) fn confirmation<E: IntoElement>(
                             .child(
                                 view()
                                     .flex_row()
+                                    .flex_wrap()
                                     .justify_end()
                                     .gap_2()
                                     .child(cancel().on_press(move || open.set(false)))
@@ -148,6 +150,7 @@ fn cancel() -> nsh_base::ButtonElement {
         .child(
             text(move || tr("common.cancel"))
                 .text_sm()
+                .style_when(move || !is_desktop(), |style| style.text_base())
                 .line_height(px(20.0))
                 .font_weight(FontWeight::MEDIUM),
         )

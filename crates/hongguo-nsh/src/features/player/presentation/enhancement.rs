@@ -95,6 +95,7 @@ pub(crate) fn enhancement_settings(
                 text(message)
                     .text_size(px(11.0))
                     .line_height(px(18.0))
+                    .style_when(move || !is_desktop(), |style| style.text_xs())
                     .text_color(move || {
                         ink().opacity(if phase.get() == EnhancementPhase::Error {
                             1.0
@@ -129,7 +130,11 @@ fn toggle(label: &'static str, selected: Memo<bool>) -> nsh_base::ButtonElement 
                 crate::ui::motion::FAST_MS
             }
         })
-        .child(text(move || tr(label)).text_xs())
+        .child(
+            text(move || tr(label))
+                .text_xs()
+                .style_when(move || !is_desktop(), |style| style.text_sm()),
+        )
 }
 
 fn ink() -> nsh_core::element::AdaptiveColor {
@@ -140,5 +145,6 @@ fn note(label: &'static str) -> Text {
     text(move || tr(label))
         .text_size(px(11.0))
         .line_height(px(18.0))
+        .style_when(move || !is_desktop(), |style| style.text_xs())
         .text_color(move || theme().muted_foreground)
 }

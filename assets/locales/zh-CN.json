@@ -89,6 +89,7 @@
     "searchFailed": "搜索失败",
     "downloadedBadge": "已下载 {count} 集",
     "totalCount": "共 {total} 部",
+    "loadedCount": "已加载 {count} 部",
     "loadMore": "第 {page} / {total} 页",
     "fGenre": "体裁",
     "fTheme": "主题",
@@ -831,8 +832,11 @@
     "empty": "推荐流暂时为空",
     "tabFeed": "推荐",
     "tabFollowing": "关注",
+    "followLogin": "登录后查看关注的短剧",
+    "expand": "展开",
+    "collapse": "收起",
     "tabComic": "漫剧",
-    "tabHuman": "真人"
+    "tabHuman": "真人剧"
   },
   "collections": {
     "searchPlaceholder": "搜索收藏的剧",
@@ -888,6 +892,7 @@
     "batchRemoveTitle": "批量取消收藏？"
   },
   "liked": {
+    "loginRequired": "登录后可查看点赞（与官方 App 同步）",
     "loadFailed": "点赞列表加载失败",
     "empty": "还没有点赞",
     "emptyHint": "在推荐页点 ❤ 赞过的视频会出现在这里",

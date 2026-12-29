@@ -95,6 +95,11 @@ fn mode_tabs(mode: Signal<Mode>) -> View {
                     ui::header_tab(move || tr(label))
                 } else {
                     ui::button(move || tr(label), ui::ButtonVariant::Secondary)
+                        .style_when(
+                            move || !is_desktop(),
+                            |style| style.flex_1().h_12().min_h(px(48.0)),
+                        )
+                        .hit_slop(0.0)
                 };
                 tab.selected(move || mode.get() == value)
                     .on_press(move || mode.set(value))

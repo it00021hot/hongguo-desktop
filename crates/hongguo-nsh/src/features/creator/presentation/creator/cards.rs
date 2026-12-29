@@ -66,9 +66,12 @@ pub(crate) fn creator_grid(
                 items.with(|items| items.iter().map(|item| item.id.clone()).collect::<Vec<_>>())
             })
             .estimated_item_size(move || {
+                let width = width.get();
+                if width <= 0.0 {
+                    return px(240.0);
+                }
                 px(
-                    ((width.get() - (columns.get() as f32 - 1.0) * 12.0) / columns.get() as f32)
-                        .max(0.0)
+                    ((width - (columns.get() as f32 - 1.0) * 12.0) / columns.get() as f32).max(0.0)
                         * 4.0
                         / 3.0,
                 )
@@ -155,8 +158,10 @@ fn metadata(item: Memo<CreatorCard>) -> View {
     view()
         .mt_1()
         .flex_row()
+        .style_when(move || !is_desktop(), |style| style.flex_wrap())
         .items_center()
         .gap_2()
+        .gap_y(move || px(if is_desktop() { 8.0 } else { 2.0 }))
         .text_color(move || {
             theme()
                 .color("video-caption")
@@ -173,6 +178,7 @@ fn metadata(item: Memo<CreatorCard>) -> View {
                 .text_xs()
                 .font_weight(FontWeight::NORMAL)
                 .flex_shrink(1.0)
+                .style_when(move || !is_desktop(), |style| style.flex_shrink(0.0))
             },
         ))
         .child(when(
@@ -183,6 +189,7 @@ fn metadata(item: Memo<CreatorCard>) -> View {
                     .items_center()
                     .gap_0p5()
                     .flex_shrink(1.0)
+                    .style_when(move || !is_desktop(), |style| style.flex_shrink(0.0))
                     .child(
                         crate::ui::icon(crate::ui::Icon::Home)
                             .size_3()
@@ -192,7 +199,8 @@ fn metadata(item: Memo<CreatorCard>) -> View {
                         text(move || crate::i18n::format_count_precise(item.get().hot))
                             .text_xs()
                             .font_weight(FontWeight::NORMAL)
-                            .flex_shrink(1.0),
+                            .flex_shrink(1.0)
+                            .style_when(move || !is_desktop(), |style| style.flex_shrink(0.0)),
                     )
             },
         ))
@@ -208,6 +216,7 @@ fn metadata(item: Memo<CreatorCard>) -> View {
                 .text_xs()
                 .font_weight(FontWeight::NORMAL)
                 .flex_shrink(1.0)
+                .style_when(move || !is_desktop(), |style| style.flex_shrink(0.0))
             },
         ))
 }
@@ -234,9 +243,12 @@ pub(crate) fn creator_skeleton_grid() -> View {
             .column_gap(px(12.0))
             .row_gap(px(12.0))
             .estimated_item_size(move || {
+                let width = width.get();
+                if width <= 0.0 {
+                    return px(240.0);
+                }
                 px(
-                    ((width.get() - (columns.get() as f32 - 1.0) * 12.0) / columns.get() as f32)
-                        .max(0.0)
+                    ((width - (columns.get() as f32 - 1.0) * 12.0) / columns.get() as f32).max(0.0)
                         * 4.0
                         / 3.0,
                 )

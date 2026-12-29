@@ -20,6 +20,8 @@ pub(crate) struct MobilePlayerMoreState {
     pub selected_definition: Memo<Option<u32>>,
     pub danmaku_on: Signal<bool>,
     pub danmaku: DanmakuSettingsState,
+    pub volume: Signal<f32>,
+    pub muted: Signal<bool>,
     pub busy: Memo<bool>,
     pub episode_count: Memo<u32>,
     pub enhancement_available: Memo<bool>,
@@ -30,6 +32,8 @@ pub(crate) enum MobilePlayerMoreAction {
     SetRate(f32),
     SetDefinition(Option<u32>),
     ToggleDanmaku,
+    SetVolume(f32),
+    ToggleMute,
     Episodes,
     Download,
     Enhancement,
@@ -115,9 +119,13 @@ pub(crate) fn mobile_player_more(
                                         .pt_2()
                                         .pb_safe_area_plus(px(16.0))
                                         .role(AccessibilityRole::Group)
-                                        .label(move || tr("player.playbackRate"))
+                                        .label(move || tr("player.more"))
                                         .child(segments::rates(state, action))
                                         .child(segments::definitions(state, action))
+                                        .child(when(
+                                            move || !is_desktop(),
+                                            move || segments::volume(state, action),
+                                        ))
                                         .child(actions(state, expanded, change, action)),
                                 ),
                         )
@@ -249,11 +257,12 @@ fn more_switch(checked: Signal<bool>) -> nsh_base::SwitchElement {
     nsh_base::switch()
         .accessibility_label(move || tr("player.danmaku"))
         .checked(checked)
-        .hit_slop(if is_desktop() { 4.0 } else { 14.0 })
+        .hit_slop(if is_desktop() { 4.0 } else { 12.0 })
         .track_style(|style| {
             style
-                .w_8()
-                .h(px(18.4))
+                .w(move || px(if is_desktop() { 32.0 } else { 44.0 }))
+                .h(move || px(if is_desktop() { 18.4 } else { 24.0 }))
+                .p(move || px(if is_desktop() { 0.0 } else { 1.0 }))
                 .border_1()
                 .border_color(move || theme().border)
                 .justify_center()
@@ -263,10 +272,12 @@ fn more_switch(checked: Signal<bool>) -> nsh_base::SwitchElement {
         })
         .thumb_style(|style| {
             style
-                .size_4()
+                .size(move || px(if is_desktop() { 16.0 } else { 20.0 }))
                 .rounded_full()
                 .bg(move || theme().background)
-                .checked(|style| style.translate_x(px(14.0)))
+                .checked(|style| {
+                    style.translate_x(move || px(if is_desktop() { 14.0 } else { 20.0 }))
+                })
                 .transition()
                 .duration(move || if reduce_motion() { 0.0 } else { FAST_MS })
         })

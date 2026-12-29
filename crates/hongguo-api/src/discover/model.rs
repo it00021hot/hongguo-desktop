@@ -39,6 +39,9 @@ pub struct FeedItem {
     /// 官方运营角标（tag_info.text：「新剧/爆剧/红果首发」等）
     #[serde(default)]
     pub badge: String,
+    /// 剧情简介（series_intro / video_desc / abstract，任一非空即用）
+    #[serde(default)]
+    pub description: String,
     /// 内容类型：1=真人剧，1004=漫剧（推荐流「按类型刷」的过滤键）
     #[serde(default)]
     pub content_type: i64,

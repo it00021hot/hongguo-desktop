@@ -61,6 +61,7 @@ pub(super) fn hero(
                         .child(
                             text(title)
                                 .min_w_0()
+                                .style_when(move || !is_desktop(), |style| style.flex_1())
                                 .text_size(move || {
                                     px(if window().width.0 >= 768.0 {
                                         24.0

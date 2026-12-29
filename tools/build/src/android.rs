@@ -353,6 +353,7 @@ pub fn audit_elf(binary: &Path, readelf: &Path) -> Result<()> {
         "libm.so",
         "liblog.so",
         "libandroid.so",
+        "libjnigraphics.so",
         "libmediandk.so",
         "libdl.so",
         "libEGL.so",

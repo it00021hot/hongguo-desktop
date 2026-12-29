@@ -30,7 +30,7 @@ pub(super) fn content(model: MergeView, dispatch: Stored<impl Fn(Intent) + 'stat
                     .collect::<Vec<_>>()
             })
         })
-        .estimated_item_size(move || px(if is_desktop() { 54.0 } else { 66.0 })),
+        .estimated_item_size(move || px(if is_desktop() { 54.0 } else { 124.0 })),
     )
 }
 
@@ -64,86 +64,141 @@ fn row(
             })
         })
     });
-    crate::features::maintenance::presentation::maintenance_row()
+    let badge = move || {
+        crate::features::maintenance::presentation::maintenance_badge(
+            move || {
+                status
+                    .get()
+                    .map(|status| tr(super::super::model::status_key(status)))
+                    .unwrap_or_default()
+            },
+            move || match status.get() {
+                Some(MergeStatus::Completed) => {
+                    crate::features::maintenance::presentation::MaintenanceTone::Success
+                }
+                Some(MergeStatus::Failed) => {
+                    crate::features::maintenance::presentation::MaintenanceTone::Destructive
+                }
+                _ => crate::features::maintenance::presentation::MaintenanceTone::Secondary,
+            },
+        )
+    };
+    let size_text = move || {
+        crate::features::maintenance::presentation::maintenance_bytes(move || {
+            format_bytes(size.get())
+        })
+        .font_family("monospace")
+    };
+    let reveal = move || {
+        crate::features::maintenance::presentation::maintenance_icon_action(
+            move || {
+                tr(if is_desktop() {
+                    "merge.actions.openOutput"
+                } else {
+                    "nsh.exportFile"
+                })
+            },
+            crate::features::maintenance::presentation::MaintenanceIcon::Folder,
+        )
+        .disabled(model.busy)
+        .on_press(move || dispatch.with(|send| send(Intent::Reveal(id.get_untracked()))))
+    };
+    let remove = move || {
+        crate::features::maintenance::presentation::maintenance_icon_action(
+            move || tr("merge.actions.remove"),
+            crate::features::maintenance::presentation::MaintenanceIcon::Delete,
+        )
+        .disabled(move || model.busy.get() || model.confirming.get())
+        .on_press(move || dispatch.with(|send| send(Intent::Remove(id.get_untracked()))))
+    };
+    let progress = move || {
+        view()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                crate::features::maintenance::presentation::maintenance_progress(move || {
+                    percent.get() as f32
+                })
+                .flex_1()
+                .min_w(px(0.0)),
+            )
+            .child(
+                crate::features::maintenance::presentation::maintenance_bytes(move || {
+                    format!("{}%", percent.get().round())
+                })
+                .flex_shrink_0()
+                .font_family("monospace"),
+            )
+    };
+    let desktop_progress = move || {
+        view()
+            .w_28()
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                crate::features::maintenance::presentation::maintenance_progress(move || {
+                    percent.get() as f32
+                })
+                .w_full()
+                .flex_shrink(1.0),
+            )
+            .child(
+                crate::features::maintenance::presentation::maintenance_bytes(move || {
+                    format!("{}%", percent.get().round())
+                })
+                .w_9()
+                .flex_shrink(1.0)
+                .text_right()
+                .font_family("monospace"),
+            )
+    };
+    let base = crate::features::maintenance::presentation::maintenance_row()
         .role(nsh_core::AccessibilityRole::Group)
         .label(move || title.get())
-        .style_when(move || id.get().is_empty(), |style| style.hidden())
-        .child(crate::features::maintenance::presentation::maintenance_name(move || title.get()))
-        .child(
-            crate::features::maintenance::presentation::maintenance_badge(
-                move || {
-                    status
-                        .get()
-                        .map(|status| tr(super::super::model::status_key(status)))
-                        .unwrap_or_default()
-                },
-                move || match status.get() {
-                    Some(MergeStatus::Completed) => {
-                        crate::features::maintenance::presentation::MaintenanceTone::Success
-                    }
-                    Some(MergeStatus::Failed) => {
-                        crate::features::maintenance::presentation::MaintenanceTone::Destructive
-                    }
-                    _ => crate::features::maintenance::presentation::MaintenanceTone::Secondary,
-                },
-            ),
-        )
-        .child(when(
-            move || size.get() > 0,
-            move || {
-                crate::features::maintenance::presentation::maintenance_bytes(move || {
-                    format_bytes(size.get())
-                })
-                .font_family("monospace")
-            },
-        ))
-        .child(when(
-            move || status.get() == Some(MergeStatus::Running),
-            move || {
+        .style_when(move || id.get().is_empty(), |style| style.hidden());
+    if !is_desktop() {
+        return base
+            .flex_col()
+            .items_stretch()
+            .gap_2()
+            .child(
                 view()
-                    .w_28()
-                    .flex_shrink_0()
                     .flex_row()
                     .items_center()
                     .gap_2()
                     .child(
-                        crate::features::maintenance::presentation::maintenance_progress(
-                            move || percent.get() as f32,
-                        )
-                        .w_full()
-                        .flex_shrink(1.0),
+                        crate::features::maintenance::presentation::maintenance_name(move || {
+                            title.get()
+                        }),
                     )
-                    .child(
-                        crate::features::maintenance::presentation::maintenance_bytes(move || {
-                            format!("{}%", percent.get().round())
-                        })
-                        .w_9()
-                        .flex_shrink(1.0)
-                        .text_right()
-                        .font_family("monospace"),
-                    )
-            },
+                    .child(when(can_reveal, reveal))
+                    .child(remove()),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(badge())
+                    .child(when(move || size.get() > 0, size_text)),
+            )
+            .child(when(
+                move || status.get() == Some(MergeStatus::Running),
+                progress,
+            ));
+    }
+    base.child(crate::features::maintenance::presentation::maintenance_name(move || title.get()))
+        .child(badge())
+        .child(when(move || size.get() > 0, size_text))
+        .child(when(
+            move || status.get() == Some(MergeStatus::Running),
+            desktop_progress,
         ))
-        .child(when(can_reveal, move || {
-            crate::features::maintenance::presentation::maintenance_icon_action(
-                move || {
-                    tr(if is_desktop() {
-                        "merge.actions.openOutput"
-                    } else {
-                        "nsh.exportFile"
-                    })
-                },
-                crate::features::maintenance::presentation::MaintenanceIcon::Folder,
-            )
-            .disabled(model.busy)
-            .on_press(move || dispatch.with(|send| send(Intent::Reveal(id.get_untracked()))))
-        }))
-        .child(
-            crate::features::maintenance::presentation::maintenance_icon_action(
-                move || tr("merge.actions.remove"),
-                crate::features::maintenance::presentation::MaintenanceIcon::Delete,
-            )
-            .disabled(move || model.busy.get() || model.confirming.get())
-            .on_press(move || dispatch.with(|send| send(Intent::Remove(id.get_untracked())))),
-        )
+        .child(when(can_reveal, reveal))
+        .child(remove())
 }

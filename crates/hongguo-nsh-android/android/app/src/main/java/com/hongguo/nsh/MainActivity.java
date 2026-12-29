@@ -3,11 +3,13 @@ package com.hongguo.nsh;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
 import android.os.Bundle;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.view.Window;
 import android.view.WindowManager;
+import com.longbridge.nsh.DevActivity;
 import com.longbridge.nsh.NshView;
 import java.lang.ref.WeakReference;
 
@@ -47,6 +49,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        DevActivity.edgeToEdge(this);
         current = new WeakReference<>(this);
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
         try {
@@ -56,6 +59,8 @@ public final class MainActivity extends Activity {
         }
         initialize(getFilesDir().getAbsolutePath());
         view = new NshView(this);
+        view.useStandaloneLimits();
+        view.ownSystemBars();
         view.registerComponent("hongguo.window-modes", context -> new WindowModeComponent(this, context));
         view.registerComponent("hongguo.file-export", context -> {
             fileExport = new FileExportComponent(this, context);
@@ -65,6 +70,15 @@ public final class MainActivity extends Activity {
         setContentView(view);
         view.runRustApp("nsh");
         view.handleNotificationIntent(getIntent());
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        DevActivity.systemBars(this);
+        if (view != null) {
+            view.refreshSystemBars();
+        }
     }
 
     @Override

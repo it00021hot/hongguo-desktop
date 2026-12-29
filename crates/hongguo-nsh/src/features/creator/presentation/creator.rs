@@ -23,8 +23,8 @@ pub(crate) fn creator_page() -> View {
         .w_full()
         .max_w(px(1152.0))
         .self_center()
-        .px_8()
-        .py_6()
+        .px(move || px(if is_desktop() { 32.0 } else { 16.0 }))
+        .py(move || px(if is_desktop() { 24.0 } else { 16.0 }))
 }
 
 pub(crate) fn creator_back() -> nsh_base::ButtonElement {
@@ -98,7 +98,11 @@ pub(crate) fn creator_profile_skeleton() -> View {
             view()
                 .gap_2()
                 .child(crate::ui::loading::skeleton().h_6().w_36())
-                .child(crate::ui::loading::skeleton().h_4().w_64()),
+                .child(
+                    crate::ui::loading::skeleton()
+                        .h_4()
+                        .w(move || px(if is_desktop() { 256.0 } else { 200.0 })),
+                ),
         )
 }
 

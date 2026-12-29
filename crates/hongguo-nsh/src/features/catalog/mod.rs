@@ -75,7 +75,6 @@ fn content(session: SessionHandle, nav: Navigation) -> View {
     );
     let available = computed(move || {
         session.identity();
-        let signed_in = session.with(|session| session.state.settings().account.is_some());
         tabs.with(|tabs| {
             tabs.cloned()
                 .filter(|tabs| !tabs.is_empty())
@@ -90,17 +89,36 @@ fn content(session: SessionHandle, nav: Navigation) -> View {
                         .collect()
                 })
                 .into_iter()
-                .filter(|tab| {
-                    (tab.tab_type != FOLLOWING_CHANNEL || signed_in)
-                        && CHANNELS.iter().any(|(id, _)| *id == tab.tab_type)
-                })
-                .collect::<Vec<_>>()
+                .filter(|tab| tab.tab_type != "105")
+                .collect()
         })
     });
+    let signed_in = move || {
+        session.identity();
+        session.with(|session| session.state.settings().account.is_some())
+    };
     let cached = move |id: &str| {
         channels.with_untracked(|channels| channels.get(id).is_some_and(Channel::has_items))
     };
     let select_channel = move |id: String| {
+        if !CHANNELS.iter().any(|(tab_type, _)| *tab_type == id) {
+            log::warn!("[Catalog] 忽略未知类型的顶栏 tab_type={id}");
+            return;
+        }
+        if id == FOLLOWING_CHANNEL && !signed_in() {
+            batch(|| {
+                channel.set(id.clone());
+                channels.update(|channels| {
+                    channels.entry(id).or_default();
+                });
+                query.set(None);
+                manual.set(true);
+            });
+            if !active.get_untracked() {
+                nav.push(Route::Catalog);
+            }
+            return;
+        }
         batch(|| {
             if channel.get_untracked() != id || (!cached(&id) && query.get_untracked().is_none()) {
                 let cached = cached(&id);
@@ -344,6 +362,11 @@ fn content(session: SessionHandle, nav: Navigation) -> View {
                     .is_some_and(|page| !page.has_items())
             })
     };
+    let guest_follow = computed(move || {
+        session.identity();
+        channel.get() == FOLLOWING_CHANNEL
+            && !session.with(|session| session.state.settings().account.is_some())
+    });
     effect(move || {
         let ready = target.with(|value| {
             value
@@ -388,6 +411,8 @@ fn content(session: SessionHandle, nav: Navigation) -> View {
                             heat: item.heat_text.clone(),
                             season: item.season_tag.clone(),
                             badge: item.badge.clone(),
+                            tags: item.tags.clone(),
+                            description: item.description.clone(),
                         })
                 })
                 .unwrap_or_default()
@@ -424,15 +449,7 @@ fn content(session: SessionHandle, nav: Navigation) -> View {
     view()
         .flex_1()
         .min_h(px(0.0))
-        .child(when(
-            move || !is_desktop(),
-            move || {
-                crate::shell::mobile_catalog_header(
-                    nav,
-                    channel_tabs(available, channel, tab_pending, select_channel),
-                )
-            },
-        ))
+        .relative()
         .child(
             view()
                 .flex_1()
@@ -467,13 +484,35 @@ fn content(session: SessionHandle, nav: Navigation) -> View {
                             )
                     },
                     move || {
-                        view()
+                        let surface = view()
                             .absolute()
                             .inset_0()
                             .items_center()
                             .justify_center()
-                            .pointer_events(PointerEvents::None)
-                            .child(ui::loading::indicator("common.loading").size_6())
+                            .pointer_events(PointerEvents::None);
+                        if is_desktop() {
+                            surface.child(ui::loading::indicator("common.loading").size_6())
+                        } else {
+                            surface
+                                .role(nsh_core::AccessibilityRole::Status)
+                                .label(move || tr("common.loading"))
+                                .gap_3()
+                                .bg(move || nsh_base::theme().background)
+                                .child(
+                                    ui::loading::spinner()
+                                        .size(px(28.0))
+                                        .text_color(move || nsh_base::theme().muted_foreground)
+                                        .accessible(false),
+                                )
+                                .child(
+                                    text(move || tr("common.loading"))
+                                        .text_sm()
+                                        .line_height(px(20.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || nsh_base::theme().foreground)
+                                        .accessible(false),
+                                )
+                        }
                     },
                 ))
                 .child(ui::loading::switch_cue(cue))
@@ -509,7 +548,9 @@ fn content(session: SessionHandle, nav: Navigation) -> View {
                         .justify_center()
                         .gap_3()
                         .child(ui::status(move || {
-                            tr(if channel.with(|id| id == FOLLOWING_CHANNEL) {
+                            tr(if guest_follow.get() {
+                                "home.followLogin"
+                            } else if channel.with(|id| id == FOLLOWING_CHANNEL) {
                                 "feed.followEmpty"
                             } else {
                                 "common.empty"
@@ -517,13 +558,57 @@ fn content(session: SessionHandle, nav: Navigation) -> View {
                         }))
                         .child(
                             ui::controls::button(
-                                move || tr("common.retry"),
+                                move || {
+                                    tr(if guest_follow.get() {
+                                        "settings.loginAction"
+                                    } else {
+                                        "common.retry"
+                                    })
+                                },
                                 ui::controls::ButtonVariant::Secondary,
                             )
-                            .on_press(move || select_channel(channel.get_untracked())),
+                            .on_press(move || {
+                                if guest_follow.get_untracked() {
+                                    nav.push(Route::Account);
+                                } else {
+                                    select_channel(channel.get_untracked());
+                                }
+                            }),
                         )
                 })),
         )
+        .child(when(
+            move || !is_desktop(),
+            move || {
+                view()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .z_index(30)
+                    .pb(px(20.0))
+                    .bg_linear_to_b()
+                    .gradient_from(move || {
+                        nsh_base::theme()
+                            .color("video-surface")
+                            .expect("video surface token")
+                            .opacity(0.58)
+                    })
+                    .gradient_to(AdaptiveColor::TRANSPARENT)
+                    .pointer_events(PointerEvents::BoxNone)
+                    .style_when(
+                        move || {
+                            crate::shell::chrome_hidden(nav)
+                                || crate::shell::PlayerOverlay::comments_open()
+                        },
+                        |style| style.hidden(),
+                    )
+                    .child(crate::shell::mobile_catalog_header(
+                        nav,
+                        channel_tabs(available, channel, tab_pending, select_channel),
+                    ))
+            },
+        ))
 }
 
 fn channel_tabs(
@@ -535,7 +620,7 @@ fn channel_tabs(
     view()
         .flex_row()
         .items_center()
-        .gap_1()
+        .gap_0p5()
         .pointer_events(PointerEvents::Auto)
         .child(each(
             available,

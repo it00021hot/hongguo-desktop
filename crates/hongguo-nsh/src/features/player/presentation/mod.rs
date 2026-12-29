@@ -30,7 +30,7 @@ pub(crate) use player_episode::{
 
 pub(crate) mod player_menu;
 pub(crate) use player_menu::player_danmaku_panel;
-pub(crate) use player_menu::player_enhancement_panel;
+pub(crate) use player_menu::{player_enhancement_panel, player_enhancement_sheet};
 pub(crate) use player_menu::{
     player_episode, player_episode_cell, player_episode_group, player_episode_panel,
     player_episode_sheet, player_menu, player_menu_label, player_menu_option, player_toggle_icon,
@@ -70,7 +70,7 @@ pub(crate) mod video;
 pub(crate) use video::player_campaign_badge;
 pub(crate) use video::{
     PlayerComposerVariant, player_badge, player_binge, player_chrome, player_control,
-    player_episode_label, player_icon_button, player_phone_rate, player_phone_time,
-    player_privacy_button, player_rail_item, player_seek, player_send_action, player_send_surface,
-    player_stage, player_title,
+    player_episode_label, player_heat_pill, player_icon_button, player_ink, player_phone_rate,
+    player_phone_time, player_privacy_button, player_rail_item, player_seek, player_send_action,
+    player_send_surface, player_stage, player_surface, player_tag_chip, player_title,
 };

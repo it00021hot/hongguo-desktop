@@ -14,11 +14,18 @@ pub(super) fn entries(kind: Kind) -> View {
     if !matches!(kind, Kind::Collections | Kind::Liked) {
         return rows(3, 149.0);
     }
-    let columns = computed(move || super::presentation::personal_poster_columns(window().width.0));
+    let columns = computed(move || {
+        let width = window().width.0;
+        super::presentation::personal_poster_columns(if is_desktop() {
+            width
+        } else {
+            (width - 32.0).max(0.0)
+        })
+    });
     placeholder_group().child(dynamic(move || {
         view()
             .flex_row()
-            .gap_4()
+            .gap(move || px(if is_desktop() { 16.0 } else { 12.0 }))
             .children((0..columns.get()).map(|_| {
                 view()
                     .flex_1()

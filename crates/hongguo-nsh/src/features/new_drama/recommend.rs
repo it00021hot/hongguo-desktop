@@ -68,13 +68,13 @@ pub(super) fn content(session: SessionHandle, nav: Navigation, active: Memo<bool
         .child(when(
             move || feed.error().is_some(),
             move || {
-                super::super::error_state(
+                view().px_4().child(super::super::error_state(
                     move || {
                         feed.error()
                             .map_or_else(SharedString::default, |error| error.text())
                     },
                     move || feed.refetch(),
-                )
+                ))
             },
         ))
         .child(when(
@@ -84,9 +84,11 @@ pub(super) fn content(session: SessionHandle, nav: Navigation, active: Memo<bool
                     && feed.with(|page| page.is_some_and(|page| page.items.is_empty()))
             },
             move || {
-                crate::features::browse::presentation::browse_empty(move || {
-                    tr("newDrama.emptyRecommend")
-                })
+                view()
+                    .px_4()
+                    .child(crate::features::browse::presentation::browse_empty(
+                        move || tr("newDrama.emptyRecommend"),
+                    ))
             },
         ))
         .child(
@@ -201,6 +203,7 @@ pub(super) fn presentation(
                 .justify_end()
                 .flex_wrap()
                 .gap_2()
+                .style_when(move || !is_desktop(), |style| style.gap_x(px(20.0)))
                 .children(
                     [
                         (Audience::All, "newDrama.gender.all"),

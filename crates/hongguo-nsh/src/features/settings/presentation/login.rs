@@ -11,6 +11,7 @@ pub(crate) fn login_dialog(
     close: impl Fn() + Copy + 'static,
     content: impl Fn() -> View + 'static,
 ) -> View {
+    let content = stored(content);
     view().child(when(open, move || {
         on_key_with(
             "escape",
@@ -42,27 +43,13 @@ pub(crate) fn login_dialog(
                             .expect("dialog backdrop token")
                     })
                     .child(
-                        view().flex_1().items_center().justify_center().p_4().child(
-                            view()
-                                .relative()
-                                .w(move || {
-                                    px(if window().width.0 >= 640.0 {
-                                        512.0
-                                    } else {
-                                        384.0
-                                    })
-                                })
-                                .max_w(percentage(1.0))
-                                .max_h(percentage(0.9))
-                                .p_6()
-                                .gap_4()
-                                .rounded(move || theme().radius)
-                                .border_1()
-                                .border_color(move || theme().border)
-                                .bg(move || theme().background)
-                                .text_color(move || theme().foreground)
-                                .shadow_lg()
-                                .child(
+                        view()
+                            .flex_1()
+                            .items_center()
+                            .justify_center()
+                            .p_4()
+                            .child({
+                                let header = || {
                                     view()
                                         .gap_2()
                                         .child(
@@ -76,10 +63,9 @@ pub(crate) fn login_dialog(
                                                 .text_sm()
                                                 .line_height(px(20.0))
                                                 .text_color(move || theme().muted_foreground),
-                                        ),
-                                )
-                                .child(content())
-                                .child(
+                                        )
+                                };
+                                let close_button = move || {
                                     view().absolute().top_4().right_4().child(
                                         nsh_base::button()
                                             .accessibility_label(move || Some(tr("common.close")))
@@ -93,9 +79,50 @@ pub(crate) fn login_dialog(
                                             .focus_visible(crate::ui::palette::keyboard_focus)
                                             .on_press(close)
                                             .child(icon(Icon::Close).size_4()),
-                                    ),
-                                ),
-                        ),
+                                    )
+                                };
+                                let box_style = move || {
+                                    view()
+                                        .relative()
+                                        .w(move || {
+                                            px(if window().width.0 >= 640.0 {
+                                                512.0
+                                            } else {
+                                                384.0
+                                            })
+                                        })
+                                        .max_w(percentage(1.0))
+                                        .max_h(percentage(0.9))
+                                        .rounded(move || theme().radius)
+                                        .border_1()
+                                        .border_color(move || theme().border)
+                                        .bg(move || theme().background)
+                                        .text_color(move || theme().foreground)
+                                        .shadow_lg()
+                                };
+                                if is_desktop() {
+                                    box_style()
+                                        .p_6()
+                                        .gap_4()
+                                        .child(header())
+                                        .child(content.with(|content| content()))
+                                        .child(close_button())
+                                } else {
+                                    box_style()
+                                        .min_h_0()
+                                        .overflow_hidden()
+                                        .p_4()
+                                        .gap_3()
+                                        .child(header().pr_8())
+                                        .child(
+                                            scroll()
+                                                .flex_shrink(1.0)
+                                                .min_h_0()
+                                                .child(content.with(|content| content())),
+                                        )
+                                        .child(close_button())
+                                }
+                            }),
                     ),
             )
     }))

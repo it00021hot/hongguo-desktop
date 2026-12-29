@@ -35,34 +35,39 @@ pub(crate) fn rank_row(
     let open = stored(Box::new(open) as Box<dyn Fn()>);
     let reserve = stored(Box::new(reserve) as Box<dyn Fn()>);
     let play = stored(Box::new(play) as Box<dyn Fn()>);
+    let leading = if is_desktop() {
+        Some(
+            when(
+                move || data.get().rank > 0,
+                move || {
+                    text(move || data.get().rank.to_string())
+                        .min_w_14()
+                        .flex_shrink_0()
+                        .text_center()
+                        .text_2xl()
+                        .font_weight(FontWeight::BLACK)
+                        .tabular_nums()
+                        .number_of_lines(1)
+                        .accessible(false)
+                        .text_color(move || {
+                            if data.get().rank <= 3 {
+                                theme().color("star").expect("star token")
+                            } else {
+                                theme().muted_foreground.opacity(0.5)
+                            }
+                        })
+                },
+            )
+            .into_element(),
+        )
+    } else {
+        None
+    };
     series_row(
         move || SharedString::from(data.get().title),
         move || data.get().cover,
         SeriesRowParts {
-            leading: Some(
-                when(
-                    move || data.get().rank > 0,
-                    move || {
-                        text(move || data.get().rank.to_string())
-                            .min_w_14()
-                            .flex_shrink_0()
-                            .text_center()
-                            .text_2xl()
-                            .font_weight(FontWeight::BLACK)
-                            .tabular_nums()
-                            .number_of_lines(1)
-                            .accessible(false)
-                            .text_color(move || {
-                                if data.get().rank <= 3 {
-                                    theme().color("star").expect("star token")
-                                } else {
-                                    theme().muted_foreground.opacity(0.5)
-                                }
-                            })
-                    },
-                )
-                .into_element(),
-            ),
+            leading,
             content: info(data).into_element(),
             actions: Some(
                 view()
@@ -88,6 +93,7 @@ pub(crate) fn rank_row(
                                     }
                                 },
                             )
+                            .style_when(move || !is_desktop(), |style| style.px_2())
                             .disabled(move || data.get().pending)
                             .on_press(move || reserve.with(|reserve| reserve()))
                         },
@@ -100,14 +106,16 @@ pub(crate) fn rank_row(
                                 .items_stretch()
                                 .child(
                                     outline(move || tr("player.play"), || Icon::Play)
+                                        .style_when(move || !is_desktop(), |style| style.px_2())
                                         .disabled(move || data.get().pending)
                                         .on_press(move || play.with(|play| play())),
                                 )
                                 .child(
                                     surface(ButtonVariant::Quiet)
-                                        .min_h(px(16.0))
-                                        .h_4()
-                                        .p_0()
+                                        .min_h(move || px(if is_desktop() { 16.0 } else { 48.0 }))
+                                        .h(move || px(if is_desktop() { 16.0 } else { 48.0 }))
+                                        .p(move || px(if is_desktop() { 0.0 } else { 8.0 }))
+                                        .hit_slop(0.0)
                                         .child(
                                             text(move || tr("rank.detail"))
                                                 .text_xs()
@@ -134,17 +142,43 @@ fn info(data: Memo<RankRowData>) -> View {
                 .flex_row()
                 .items_center()
                 .gap_1p5()
+                .child(when(
+                    move || !is_desktop() && data.get().rank > 0,
+                    move || {
+                        text(move || data.get().rank.to_string())
+                            .min_w(px(18.0))
+                            .flex_shrink_0()
+                            .text_center()
+                            .text_size(px(16.0))
+                            .line_height(px(20.0))
+                            .font_weight(FontWeight::BOLD)
+                            .tabular_nums()
+                            .number_of_lines(1)
+                            .accessible(false)
+                            .text_color(move || {
+                                if data.get().rank <= 3 {
+                                    theme().color("star").expect("star token")
+                                } else {
+                                    theme().muted_foreground.opacity(0.5)
+                                }
+                            })
+                    },
+                ))
                 .child(
                     text(move || data.get().title)
+                        .flex_1()
+                        .min_w(px(0.0))
                         .text_sm()
                         .line_height(px(20.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .number_of_lines(1),
+                        .number_of_lines(1)
+                        .truncate(),
                 )
                 .child(when(
-                    move || !data.get().season.is_empty(),
+                    move || is_desktop() && !data.get().season.is_empty(),
                     move || {
                         view()
+                            .flex_shrink_0()
                             .px_1()
                             .py_0p5()
                             .rounded(px(4.0))
@@ -161,14 +195,31 @@ fn info(data: Memo<RankRowData>) -> View {
                 )),
         )
         .child(when(
-            move || !data.get().metadata.is_empty(),
             move || {
-                text(move || data.get().metadata)
+                !data.get().metadata.is_empty() || (!is_desktop() && !data.get().season.is_empty())
+            },
+            move || {
+                view().flex_row().items_center().child(
+                    text(move || {
+                        let data = data.get();
+                        if !is_desktop() && !data.season.is_empty() {
+                            if data.metadata.is_empty() {
+                                data.season
+                            } else {
+                                format!("{} · {}", data.season, data.metadata)
+                            }
+                        } else {
+                            data.metadata
+                        }
+                    })
+                    .flex_1()
+                    .min_w(px(0.0))
                     .text_xs()
                     .line_height(px(16.0))
                     .font_weight(FontWeight::NORMAL)
                     .text_color(move || theme().muted_foreground)
-                    .number_of_lines(1)
+                    .number_of_lines(1),
+                )
             },
         ))
         .child(when(
@@ -209,6 +260,8 @@ fn info(data: Memo<RankRowData>) -> View {
                     ))
                     .child(
                         text(move || data.get().secondary)
+                            .flex_1()
+                            .min_w(px(0.0))
                             .text_xs()
                             .line_height(px(16.0))
                             .font_weight(FontWeight::NORMAL)
@@ -225,10 +278,11 @@ fn outline(
 ) -> nsh_base::ButtonElement {
     let glyph = glyph.into_reactive();
     surface(ButtonVariant::Quiet)
-        .min_h(px(32.0))
-        .h_8()
-        .px_2p5()
-        .py_1()
+        .min_h(move || px(if is_desktop() { 32.0 } else { 48.0 }))
+        .h(move || px(if is_desktop() { 32.0 } else { 48.0 }))
+        .px(move || px(if is_desktop() { 10.0 } else { 12.0 }))
+        .py(move || px(if is_desktop() { 4.0 } else { 2.0 }))
+        .hit_slop(0.0)
         .flex_row()
         .gap_1()
         .border_1()
@@ -257,7 +311,9 @@ fn outline(
 }
 
 pub(crate) fn rank_sub_group() -> nsh_base::ToggleGroupElement {
-    nsh_base::toggle_group().gap_1().items_start()
+    nsh_base::toggle_group()
+        .gap(move || px(if is_desktop() { 4.0 } else { 20.0 }))
+        .items_start()
 }
 
 pub(crate) fn rank_sub_tab(

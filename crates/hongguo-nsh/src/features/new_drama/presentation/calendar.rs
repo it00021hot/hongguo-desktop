@@ -23,26 +23,52 @@ pub(crate) struct CalendarRowData {
     pub(crate) pending: bool,
 }
 
-pub(crate) fn calendar_dates(count: impl IntoReactive<usize>, content: impl IntoElement) -> View {
+pub(crate) fn calendar_dates(
+    count: impl IntoReactive<usize>,
+    content: impl Fn() -> AnyElement + 'static,
+) -> View {
     let count = count.into_reactive();
+    let content = stored(Box::new(content) as Box<dyn Fn() -> AnyElement>);
     let width = signal(0.0_f32);
     view()
         .w_full()
         .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width.0))
-        .child(
-            nsh_base::radio_group()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .min_h(px(56.0))
-                .w(move || {
-                    let count = count.get();
-                    px((count as f32 * 56.0 + count.saturating_sub(1) as f32 * 8.0)
-                        .min(width.get()))
-                })
-                .child(content),
-        )
+        .child(when(is_desktop, {
+            let count = count.clone();
+            move || {
+                let count_w = count.clone();
+                nsh_base::radio_group()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .min_h(px(56.0))
+                    .w(move || {
+                        let count = count_w.get();
+                        px((count as f32 * 56.0 + count.saturating_sub(1) as f32 * 8.0)
+                            .min(width.get()))
+                    })
+                    .child(content.with(|render| render()))
+            }
+        }))
+        .child(when(
+            move || !is_desktop(),
+            move || {
+                let count_w = count.clone();
+                scroll().horizontal().w_full().h(px(60.0)).pb_1().child(
+                    nsh_base::radio_group()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .min_h(px(56.0))
+                        .w(move || {
+                            let count = count_w.get();
+                            px(count as f32 * 56.0 + count.saturating_sub(1) as f32 * 8.0)
+                        })
+                        .child(content.with(|render| render())),
+                )
+            },
+        ))
 }
 
 pub(crate) fn calendar_date(
@@ -125,10 +151,13 @@ pub(crate) fn calendar_row(
                         .gap_1p5()
                         .child(
                             text(move || data.get().title)
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .text_sm()
                                 .line_height(px(20.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .number_of_lines(1),
+                                .number_of_lines(1)
+                                .truncate(),
                         )
                         .child(status_badge(move || data.get().online)),
                 )
@@ -181,8 +210,13 @@ pub(crate) fn calendar_row(
                                     nsh_base::button()
                                         .items_center()
                                         .justify_center()
+                                        .style_when(
+                                            move || !is_desktop(),
+                                            |style| style.h_12().min_h(px(48.0)).px_2(),
+                                        )
                                         .text_color(move || theme().muted_foreground)
                                         .hover(|style| style.text_color(move || theme().foreground))
+                                        .active(|style| style.opacity(0.8))
                                         .focus_visible(crate::ui::palette::keyboard_focus)
                                         .child(
                                             text(move || tr("rank.detail"))

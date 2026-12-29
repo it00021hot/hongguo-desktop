@@ -16,7 +16,7 @@ impl Preferences {
             move || preferences.is_some(),
             move || {
                 let preferences = preferences.expect("mobile shell provides preferences");
-                ui::controls::surface(ui::ButtonVariant::Quiet)
+                ui::controls::surface_height(ui::ButtonVariant::Quiet, 48.0)
                     .accessibility_label(move || tr("common.toggleTheme"))
                     .size_12()
                     .p_0()

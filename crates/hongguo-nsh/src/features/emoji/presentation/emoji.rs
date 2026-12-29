@@ -297,6 +297,7 @@ pub(crate) fn emoji_search() -> nsh_base::Input {
         .min_h(move || px(if is_desktop() { 32.0 } else { 48.0 }))
         .h(move || px(if is_desktop() { 32.0 } else { 48.0 }))
         .text_xs()
+        .style_when(move || !is_desktop(), |style| style.text_base())
         .border(px(0.0))
         .bg(move || theme().muted)
         .text_color(move || theme().foreground)
@@ -305,6 +306,7 @@ pub(crate) fn emoji_search() -> nsh_base::Input {
 pub(crate) fn emoji_hint(value: impl IntoReactive<SharedString>) -> Text {
     text(value)
         .text_xs()
+        .style_when(move || !is_desktop(), |style| style.text_sm())
         .text_color(move || theme().muted_foreground)
 }
 

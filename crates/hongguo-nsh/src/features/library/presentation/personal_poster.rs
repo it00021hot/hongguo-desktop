@@ -180,8 +180,9 @@ pub(crate) fn personal_poster_remove(
         .top_2()
         .right_2()
         .p_0()
-        .size(move || px(if is_desktop() { 28.0 } else { 48.0 }))
-        .min_h(move || px(if is_desktop() { 28.0 } else { 48.0 }))
+        .size(move || px(if is_desktop() { 28.0 } else { 32.0 }))
+        .min_h(move || px(if is_desktop() { 28.0 } else { 32.0 }))
+        .hit_slop(if is_desktop() { 0.0 } else { 8.0 })
         .rounded_full()
         .bg(move || {
             theme()
@@ -212,5 +213,16 @@ pub(crate) fn personal_poster_remove(
 }
 
 pub(crate) fn personal_poster_columns(width: f32) -> u32 {
-    crate::ui::poster_grid::columns(width)
+    if is_desktop() {
+        return crate::ui::poster_grid::columns(width);
+    }
+    if width >= 900.0 {
+        5
+    } else if width >= 600.0 {
+        4
+    } else if width >= 340.0 {
+        3
+    } else {
+        2
+    }
 }

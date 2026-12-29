@@ -24,6 +24,8 @@ pub(crate) struct OverlayMeta {
     pub heat: String,
     pub season: String,
     pub badge: String,
+    pub tags: Vec<String>,
+    pub description: String,
 }
 
 pub(super) fn observe(
@@ -57,6 +59,8 @@ pub(super) fn observe(
                 heat: tags.heat,
                 season: tags.season,
                 badge: tags.badge,
+                tags: tags.tags,
+                description: tags.description,
                 highlight: source.highlight.clone(),
             }
         })

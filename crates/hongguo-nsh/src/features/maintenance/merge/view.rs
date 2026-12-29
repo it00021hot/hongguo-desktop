@@ -171,6 +171,7 @@ pub(super) fn content(model: MergeView, dispatch: impl Fn(Intent) + 'static) -> 
                                             .is_some_and(|preflight| preflight.episode_count > 0)
                                     })
                             })
+                            .style_when(move || !is_desktop(), |style| style.w_full())
                             .on_press(move || dispatch.with(|send| send(Intent::Start))),
                         ),
                 ),

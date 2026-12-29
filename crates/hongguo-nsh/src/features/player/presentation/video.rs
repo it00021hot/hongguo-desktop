@@ -68,6 +68,51 @@ pub(crate) fn player_campaign_badge(label: impl IntoReactive<SharedString>) -> V
     player_badge(label).bg(move || theme().color("hot").expect("hot token").opacity(0.9))
 }
 
+pub(crate) fn player_heat_pill(label: impl IntoReactive<SharedString>) -> View {
+    let label = label.into_reactive();
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .self_start()
+        .max_w(px(280.0))
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded_full()
+        .bg(move || theme().color("hot").expect("hot token").opacity(0.92))
+        .child(
+            icon(Icon::Trophy)
+                .size(px(12.0))
+                .flex_shrink_0()
+                .text_color(player_ink),
+        )
+        .child(
+            text(move || label.get())
+                .text_size(px(11.0))
+                .line_height(px(16.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(player_ink)
+                .number_of_lines(1),
+        )
+}
+
+pub(crate) fn player_tag_chip(label: impl IntoReactive<SharedString>) -> View {
+    view()
+        .flex_shrink_0()
+        .px_2()
+        .py(px(2.0))
+        .rounded(px(4.0))
+        .bg(move || player_ink().opacity(0.2))
+        .child(
+            text(label)
+                .text_size(px(11.0))
+                .line_height(px(16.0))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(move || player_ink().opacity(0.92))
+                .number_of_lines(1),
+        )
+}
+
 pub(crate) fn player_binge(label: impl IntoReactive<SharedString>) -> nsh_base::ButtonElement {
     let label = label.into_reactive();
     if !is_desktop() {
@@ -343,6 +388,7 @@ pub(crate) fn player_send_action(
     label: impl IntoReactive<SharedString>,
     variant: Memo<PlayerComposerVariant>,
 ) -> nsh_base::ButtonElement {
+    let landscape = computed(move || variant.get() == PlayerComposerVariant::Landscape);
     player_surface()
         .min_h(move || {
             px(if variant.get() == PlayerComposerVariant::Landscape {
@@ -361,6 +407,16 @@ pub(crate) fn player_send_action(
         .px_2()
         .py_0()
         .rounded_full()
+        .style_when(landscape, |style| {
+            style.min_w(move || px(if is_desktop() { 0.0 } else { 48.0 }))
+        })
+        .hit_slop(move || {
+            EdgeInsets::all(px(if !is_desktop() && landscape.get() {
+                10.0
+            } else {
+                0.0
+            }))
+        })
         .text_color(move || {
             if variant.get() == PlayerComposerVariant::Popover {
                 theme().primary_foreground

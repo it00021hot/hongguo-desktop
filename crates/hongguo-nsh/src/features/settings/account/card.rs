@@ -206,7 +206,9 @@ pub(super) fn profile() -> View {
                             .unwrap_or_else(|| tr("nav.signedOut"))
                     })
                     .text_base()
-                    .font_weight(FontWeight::SEMIBOLD),
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .number_of_lines(1)
+                    .truncate(),
                 )
                 .child(dynamic(move || match state.account.get() {
                     Some(account) if !account.hongguo_id.is_empty() => {
@@ -246,6 +248,12 @@ fn hongguo_id(id: String) -> View {
         .gap_1()
         .text_color(move || theme().muted_foreground)
         .child(text(move || format!("{}：", tr("settings.hongguoId"))).text_xs())
-        .child(text(move || id.get()).font_family("monospace").text_xs())
+        .child(
+            text(move || id.get())
+                .font_family("monospace")
+                .text_xs()
+                .number_of_lines(1)
+                .truncate(),
+        )
         .child(ui::copy_button("settings.copyHongguoId", move || id.get()))
 }

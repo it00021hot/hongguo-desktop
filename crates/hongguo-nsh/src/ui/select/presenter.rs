@@ -80,6 +80,10 @@ pub(crate) fn ChoiceSelect(
                     open.update(|open| *open = !*open);
                 }
             })
+            .active(|style| style.opacity(0.85))
+            .transition()
+            .duration(move || if reduce_motion() { 0.0 } else { FAST_MS })
+            .ease_out()
             .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width.0))
             .group_named("choice-trigger")
             .focus_visible(|style| {
@@ -161,7 +165,8 @@ pub(crate) fn ChoiceSelect(
                                 .unwrap_or_default()
                         })
                         .flex_1()
-                        .text_sm(),
+                        .text_sm()
+                        .style_when(move || !is_desktop(), |style| style.text_base()),
                     )
                     .child(
                         icon(Icon::Dropdown)
@@ -220,7 +225,9 @@ pub(crate) fn ChoiceSelect(
                             .w_full()
                             .p_4()
                             .pb_safe_area_plus(px(16.0))
-                            .rounded_t(radii::control)
+                            .rounded_t(radii::card())
+                            .border_t_1()
+                            .border_color(move || theme().border)
                             .bg(move || theme().popover)
                             .text_color(move || theme().popover_foreground)
                     })

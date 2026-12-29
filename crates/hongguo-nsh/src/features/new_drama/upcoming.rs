@@ -117,18 +117,19 @@ pub(super) fn content(
         .flex_1()
         .min_h(px(0.0))
         .gap_3()
+        .style_when(move || !is_desktop(), |style| style.gap_5())
         .child(filters(session, active, query))
         .child(ui::transient_notice(reservations.message))
         .child(when(
             move || feed.error().is_some(),
             move || {
-                crate::features::error_state(
+                view().px_4().child(crate::features::error_state(
                     move || {
                         feed.error()
                             .map_or_else(SharedString::default, |error| error.text())
                     },
                     move || feed.refetch(),
-                )
+                ))
             },
         ))
         .child(when(initial, move || {
@@ -255,7 +256,7 @@ fn upcoming_list(
         .flex_1()
         .content_padding_x(px(16.0))
         .row_gap(px(8.0))
-        .estimated_item_size(px(133.0))
+        .estimated_item_size(move || px(if is_desktop() { 133.0 } else { 148.0 }))
         .keys(move || {
             current.with(|page| {
                 page.as_ref()
@@ -412,7 +413,12 @@ fn set_filters(query: Signal<Query>, filters: UpcomingFilters) {
 }
 
 fn filter_row() -> View {
-    view().flex_row().flex_wrap().items_center().gap_2()
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_x(move || px(if is_desktop() { 8.0 } else { 20.0 }))
+        .gap_y(px(if is_desktop() { 8.0 } else { 20.0 }))
 }
 
 fn selector_label(label: &str) -> SharedString {

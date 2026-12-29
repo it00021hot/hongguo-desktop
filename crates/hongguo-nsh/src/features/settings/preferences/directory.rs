@@ -18,7 +18,9 @@ pub(super) fn field(
         };
         return view()
             .gap_1()
-            .child(text(move || tr("nsh.privateDirectory")).text_base())
+            .child(crate::features::settings::presentation::form_label(
+                move || tr("nsh.privateDirectory"),
+            ))
             .child(crate::features::settings::presentation::form_description(
                 move || tr(hint),
             ));

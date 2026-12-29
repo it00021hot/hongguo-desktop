@@ -45,12 +45,25 @@ pub(super) fn content(
     let load_more = stored(load_more);
     ui::form(
         crate::features::creator::presentation::creator_page()
-            .child(
-                crate::features::creator::presentation::creator_back().on_press(move || nav.back()),
-            )
+            .child(when(is_desktop, move || {
+                crate::features::creator::presentation::creator_back().on_press(move || nav.back())
+            }))
             .child(when(
                 move || profile.loading() && data.with(Option::is_none),
                 crate::features::creator::presentation::creator_profile_skeleton,
+            ))
+            .child(when(
+                move || profile.error().is_some() && data.with(Option::is_none),
+                move || {
+                    view().mt_4().child(crate::features::error_state(
+                        move || {
+                            profile
+                                .error()
+                                .map_or_else(SharedString::default, |error| error.text())
+                        },
+                        move || profile.refetch(),
+                    ))
+                },
             ))
             .child(when(
                 move || data.with(Option::is_some),

@@ -35,6 +35,8 @@ pub(super) fn section(
                     .value(move || draft.with(|draft| draft.proxy.url.clone()))
                     .disabled(busy)
                     .auto_correct(false)
+                    .keyboard_type(nsh_core::KeyboardType::Url)
+                    .style_when(move || !is_desktop(), |style| style.text_sm())
                     .on_change(move |value: &str| {
                         draft.update(|draft| draft.proxy.url = value.to_owned())
                     })

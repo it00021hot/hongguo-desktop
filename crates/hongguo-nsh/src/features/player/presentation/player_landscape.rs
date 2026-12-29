@@ -13,8 +13,11 @@ pub(crate) struct PlayerGeometry {
     pub toolbar_height: Signal<f32>,
     pub binge_height: Signal<f32>,
     pub comments_open: Signal<bool>,
+    pub info_expanded: Signal<bool>,
+    pub info_top: Signal<f32>,
     pub comment_anchor: ElementRef,
     pub comment_trigger: ElementRef,
+    pub feed_overlay: bool,
 }
 
 impl PlayerGeometry {
@@ -44,17 +47,12 @@ pub(crate) fn player_narrow() -> bool {
 pub(crate) fn player_resize_mode(
     source: Signal<(f64, f64)>,
     mini: Memo<bool>,
+    feed_overlay: bool,
 ) -> Memo<hongguo_nsh_video_api::ResizeMode> {
-    let geometry = use_context::<PlayerGeometry>();
-    let modes = crate::window_modes::WindowModes::current();
     computed(move || {
         let (width, height) = source.get();
-        if !is_desktop()
-            && (modes.is_some_and(|modes| modes.state().landscape)
-                || geometry.is_some_and(|geometry| geometry.comments_open.get()))
-        {
-            hongguo_nsh_video_api::ResizeMode::Contain
-        } else if mini.get() || (player_narrow() && width > 0.0 && height > width) {
+        let wide = width > 0.0 && height > 0.0 && width > height;
+        if mini.get() || (!is_desktop() && feed_overlay && !wide) {
             hongguo_nsh_video_api::ResizeMode::Cover
         } else {
             hongguo_nsh_video_api::ResizeMode::Contain
@@ -78,23 +76,31 @@ pub(crate) fn player_watch_fullscreen(
         .pointer_events(PointerEvents::BoxNone)
         .child(when(
             move || {
-                let (width, height) = geometry.source.get();
-                !is_desktop() && width > 0.0 && height > 0.0 && !fullscreen.get()
+                !is_desktop() && wide.get() && !fullscreen.get() && !geometry.info_expanded.get()
             },
             move || {
                 view()
                     .absolute()
+                    .left_0()
+                    .right_0()
                     .items_center()
-                    .style_when(wide, |style| {
-                        style.left_0().right_0().top(move || {
-                            let (width, height) = geometry.viewport.get();
-                            let (video_width, video_height) = geometry.source.get();
-                            let rendered_height = (f64::from(width) * video_height / video_width)
-                                .min(f64::from(height));
-                            px((f64::from(height) + rendered_height) as f32 * 0.5 + 10.0)
-                        })
+                    .top(move || {
+                        let (width, height) = geometry.viewport.get();
+                        let (video_width, video_height) = geometry.source.get();
+                        let rendered_height =
+                            (f64::from(width) * video_height / video_width).min(f64::from(height));
+                        let mut top = (f64::from(height) + rendered_height) as f32 * 0.5 + 10.0;
+                        let info_top = geometry.info_top.get();
+                        if info_top > 0.0 {
+                            let button_height = if matches!(os(), nsh_core::platform::Os::Android) {
+                                48.0
+                            } else {
+                                44.0
+                            };
+                            top = top.min(info_top - button_height - 8.0);
+                        }
+                        px(top.max(8.0))
                     })
-                    .style_when(move || !wide.get(), |style| style.right_3().top_16())
                     .child(
                         crate::features::player::presentation::video::player_surface()
                             .flex_row()
@@ -170,7 +176,20 @@ pub(crate) fn player_landscape_header(
         })
         .child(
             crate::features::player::presentation::video::player_surface()
-                .size_11()
+                .size(move || {
+                    px(if matches!(os(), nsh_core::platform::Os::Android) {
+                        48.0
+                    } else {
+                        44.0
+                    })
+                })
+                .min_h(move || {
+                    px(if matches!(os(), nsh_core::platform::Os::Android) {
+                        48.0
+                    } else {
+                        44.0
+                    })
+                })
                 .rounded_full()
                 .accessibility_label(move || Some(tr("player.exitWatchFullscreen")))
                 .child(icon(Icon::ChevronLeft).size_7())
@@ -191,7 +210,7 @@ pub(crate) fn player_landscape_header(
             .flex_1()
             .min_w_0()
             .truncate()
-            .text_sm()
+            .text_base()
             .font_weight(FontWeight::MEDIUM),
         )
 }

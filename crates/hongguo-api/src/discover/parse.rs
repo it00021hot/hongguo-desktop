@@ -74,6 +74,18 @@ pub(super) fn parse_feed(data: Option<&Value>) -> AppResult<FeedPage> {
             .filter(|_| raw.pointer("/tag_info/enable").and_then(Value::as_bool) != Some(false))
             .unwrap_or("")
             .to_string();
+        let description = ["series_intro", "video_desc", "abstract"]
+            .into_iter()
+            .find_map(|key| {
+                raw.get(key)
+                    .and_then(Value::as_str)
+                    .map(|text| {
+                        text.trim_matches(|ch: char| ch == '\u{feff}' || ch.is_whitespace())
+                    })
+                    .filter(|text| !text.is_empty())
+            })
+            .unwrap_or("")
+            .to_string();
         items.push(FeedItem {
             series_id: series_id.to_string(),
             title: str_field(raw, "title"),
@@ -88,6 +100,7 @@ pub(super) fn parse_feed(data: Option<&Value>) -> AppResult<FeedPage> {
             season_tag,
             heat_text,
             badge,
+            description,
             content_type: int_field(raw, "content_type"),
             highlight: None,
         });

@@ -303,7 +303,10 @@ fn thread_with_header(
                         .child(content)
                         .into_element()
                 } else {
-                    view().px_4().child(content).into_element()
+                    view()
+                        .px(move || px(if is_desktop() { 16.0 } else { 0.0 }))
+                        .child(content)
+                        .into_element()
                 }
             },
         ))
@@ -311,14 +314,19 @@ fn thread_with_header(
             move || !root_review,
             move || {
                 view()
-                    .p_3()
                     .border_t_1()
                     .border_color(move || {
-                        nsh_base::theme()
-                            .color("video-controls")
-                            .expect("controls")
-                            .opacity(0.1)
+                        if is_desktop() {
+                            nsh_base::theme()
+                                .color("video-controls")
+                                .expect("controls")
+                                .opacity(0.1)
+                        } else {
+                            nsh_base::theme().border
+                        }
                     })
+                    .style_when(is_desktop, |style| style.p_3())
+                    .style_when(move || !is_desktop(), |style| style.pt_3().px_0().pb_0())
                     .child(form())
             },
         ))

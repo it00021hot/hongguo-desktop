@@ -24,6 +24,7 @@ final class PixelPlayback {
     private volatile boolean released;
     private final Runnable progress = this::progress;
     private boolean framesWanted;
+    private boolean playing;
     private final Choreographer.FrameCallback framePulse = this::frame;
 
     PixelPlayback(Activity activity, PixelVideoComponent owner) {
@@ -104,8 +105,14 @@ final class PixelPlayback {
         catch (Exception error) { error("decoderFailed", "Native PCM interruption failed"); }
         updateFrames(false);
     }
-    private void updateFrames(boolean playing) {
-        boolean wanted = active() && direct != null && (playing || direct.needsFrames());
+    void ensurePresentationPulse() {
+        if (direct != null && output.presentationPending())
+            updateFrames(playing);
+    }
+    private void updateFrames(boolean playingNow) {
+        playing = playingNow;
+        boolean wanted = direct != null
+                && (output.presentationPending() || (active() && (playing || direct.needsFrames())));
         if (wanted == framesWanted) return;
         framesWanted = wanted;
         if (wanted) Choreographer.getInstance().postFrameCallback(framePulse);
@@ -116,7 +123,11 @@ final class PixelPlayback {
         try {
             if (!direct.isOwner()) { stopFrames(); return; }
             output.frame();
-            owner.frameTick();
+            if (active()) owner.frameTick();
+            if (!(output.presentationPending() || (active() && (playing || direct.needsFrames())))) {
+                stopFrames();
+                return;
+            }
             Choreographer.getInstance().postFrameCallback(framePulse);
         } catch (Exception error) { stopFrames(); error("decoderFailed", "Display scheduling failed"); }
     }

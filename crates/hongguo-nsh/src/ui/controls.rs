@@ -29,6 +29,7 @@ pub(crate) fn button(
     surface(variant).h(px(DESKTOP_CONTROL_HEIGHT)).child(
         text(label)
             .text_sm()
+            .style_when(move || !is_desktop(), |style| style.text_base())
             .line_height(px(20.0))
             .font_weight(FontWeight::MEDIUM),
     )
@@ -131,6 +132,7 @@ pub(crate) fn labelled_field(label: impl IntoReactive<SharedString>) -> nsh_base
         .px_3()
         .py_2()
         .text_sm()
+        .style_when(move || !is_desktop(), |style| style.text_base())
         .rounded(crate::ui::radii::control())
         .border_1()
         .border_color(move || theme().input)

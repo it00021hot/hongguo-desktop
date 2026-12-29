@@ -28,43 +28,48 @@ pub(crate) fn download_sheet(
             player_popup::surface(style)
                 .w_full()
                 .max_h(move || px(window().height.0 * 0.8))
+                .rounded_t(px(16.0))
         })
         .child(dynamic(move || {
-            view()
-                .gap_4()
-                .px(move || px(if is_desktop() { 24.0 } else { 16.0 }))
-                .pt_4()
-                .pb_safe_area()
-                .pb_keyboard()
-                .child(
-                    view()
-                        .relative()
-                        .h(move || px(if is_desktop() { 24.0 } else { 48.0 }))
-                        .justify_center()
-                        .child(
-                            text(move || tr("player.downloadToLocal"))
-                                .text_base()
-                                .line_height(px(24.0))
-                                .font_weight(FontWeight::SEMIBOLD),
-                        )
-                        .child(
-                            surface(16.0)
-                                .absolute()
-                                .top(move || px(if is_desktop() { 4.0 } else { 0.0 }))
-                                .right_0()
-                                .size(move || px(if is_desktop() { 16.0 } else { 48.0 }))
-                                .p_0()
-                                .accessibility_label(move || Some(tr("common.close")))
-                                .on_press(move || open.set(false))
-                                .child(icon(Icon::Close)),
-                        ),
-                )
-                .child(
-                    scroll()
-                        .min_h_0()
-                        .max_h(move || px(window().height.0 * 0.8 - 72.0))
-                        .child(view().pb_4().child(content())),
-                )
+            view().pb_keyboard().child(
+                view()
+                    .gap_4()
+                    .px(move || px(if is_desktop() { 24.0 } else { 16.0 }))
+                    .pt_4()
+                    .pb_safe_area_plus(px(16.0))
+                    .child(
+                        view()
+                            .relative()
+                            .h(move || px(if is_desktop() { 24.0 } else { 48.0 }))
+                            .justify_center()
+                            .child(
+                                text(move || tr("player.downloadToLocal"))
+                                    .text_base()
+                                    .line_height(px(24.0))
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(
+                                surface(16.0)
+                                    .absolute()
+                                    .top(move || px(if is_desktop() { 4.0 } else { 0.0 }))
+                                    .right_0()
+                                    .size(move || px(if is_desktop() { 16.0 } else { 48.0 }))
+                                    .p_0()
+                                    .accessibility_label(move || Some(tr("common.close")))
+                                    .on_press(move || open.set(false))
+                                    .child(icon(Icon::Close)),
+                            ),
+                    )
+                    .child(
+                        scroll()
+                            .min_h_0()
+                            .max_h(move || {
+                                px((window().height.0 * 0.8 - 96.0 - safe_area().bottom.0)
+                                    .max(160.0))
+                            })
+                            .child(view().pb_4().child(content())),
+                    ),
+            )
         }))
 }
 
@@ -92,8 +97,9 @@ pub(crate) fn download_episode(
     selected: impl IntoReactive<bool>,
 ) -> nsh_base::ButtonElement {
     let selected = selected.into_reactive();
-    surface(32.0)
-        .h_8()
+    let height = if is_desktop() { 32.0 } else { 48.0 };
+    surface(height)
+        .h(move || px(if is_desktop() { 32.0 } else { 48.0 }))
         .p_0()
         .border_1()
         .border_color(move || nsh_base::theme().border)

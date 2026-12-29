@@ -8,6 +8,7 @@ pub(super) type Panel = Resource<Vec<SelectorRow>, bridge::Failure>;
 pub(super) fn content(panel: Panel, query: Signal<Query>) -> View {
     view()
         .gap_1p5()
+        .style_when(move || !is_desktop(), |style| style.gap_6())
         .child(when(
             move || panel.loading() && panel.with(|rows| rows.is_none()),
             move || crate::ui::loading::indicator("common.loading"),

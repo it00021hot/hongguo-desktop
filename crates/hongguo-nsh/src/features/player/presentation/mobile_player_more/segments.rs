@@ -1,6 +1,7 @@
 use super::{MobilePlayerMoreAction, MobilePlayerMoreState};
 use crate::i18n::tr;
-use nsh_base::theme;
+use crate::ui::{Icon, icon};
+use nsh_base::{SliderValue, theme};
 use nsh_core::prelude::*;
 
 const RATE_MATCH_TOLERANCE: f32 = 0.01;
@@ -119,6 +120,123 @@ pub(crate) fn definitions(
                 )
             },
         ))
+}
+
+pub(crate) fn volume(
+    state: MobilePlayerMoreState,
+    action: impl Fn(MobilePlayerMoreAction) + Copy + 'static,
+) -> View {
+    let muted = computed(move || state.muted.get() || state.volume.get() <= 0.0);
+    view()
+        .gap_2()
+        .child(heading(move || tr("player.volume")))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    nsh_base::button()
+                        .accessibility_label(move || {
+                            Some(tr(if muted.get() {
+                                "player.unmute"
+                            } else {
+                                "player.mute"
+                            }))
+                        })
+                        .size(px(48.0))
+                        .min_h(px(48.0))
+                        .p_0()
+                        .rounded_full()
+                        .items_center()
+                        .justify_center()
+                        .text_color(move || theme().foreground)
+                        .hover(|style| style.bg(move || theme().accent))
+                        .active(move |style| {
+                            style.opacity(0.8).scale(move || {
+                                if reduce_motion() {
+                                    1.0
+                                } else {
+                                    crate::ui::motion::PRESS_SCALE
+                                }
+                            })
+                        })
+                        .focus_visible(crate::ui::palette::keyboard_focus)
+                        .disabled_style(|style| style.opacity(0.4))
+                        .on_press(move || action(MobilePlayerMoreAction::ToggleMute))
+                        .child(dynamic(move || {
+                            icon(if muted.get() {
+                                Icon::Muted
+                            } else {
+                                Icon::Volume
+                            })
+                            .size_5()
+                            .into_element()
+                        })),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w_0()
+                        .pointer_events(PointerEvents::BoxNone)
+                        .child(
+                            nsh_base::slider()
+                                .accessibility_label(move || Some(tr("player.volume")))
+                                .min(0.0)
+                                .max(1.0)
+                                .step(0.01)
+                                .value(move || {
+                                    Some(SliderValue::from(if state.muted.get() {
+                                        0.0
+                                    } else {
+                                        f64::from(state.volume.get())
+                                    }))
+                                })
+                                .on_change(move |value: &SliderValue| {
+                                    let next = value.start() as f32;
+                                    if next.is_finite() {
+                                        action(MobilePlayerMoreAction::SetVolume(
+                                            next.clamp(0.0, 1.0),
+                                        ));
+                                    }
+                                })
+                                .w_full()
+                                .h(px(48.0))
+                                .track_style(|style| style.h(px(48.0)).justify_center())
+                                .indicator_style(|style| {
+                                    style
+                                        .h_1()
+                                        .rounded_full()
+                                        .bg(move || theme().muted_foreground.opacity(0.35))
+                                })
+                                .range_style(|style| {
+                                    style.h_1().rounded_full().bg(move || theme().primary)
+                                })
+                                .thumb_style(|style| {
+                                    style.size_3().rounded_full().bg(move || theme().primary)
+                                })
+                                .thumb_class("focus-visible:opacity-75"),
+                        ),
+                )
+                .child(
+                    view().min_w(px(40.0)).justify_end().child(
+                        text(move || {
+                            format!(
+                                "{}%",
+                                (if state.muted.get() {
+                                    0.0
+                                } else {
+                                    state.volume.get()
+                                } * 100.0)
+                                    .round() as u32
+                            )
+                        })
+                        .font_family("monospace")
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                    ),
+                ),
+        )
 }
 
 fn heading(label: impl IntoReactive<SharedString>) -> Text {

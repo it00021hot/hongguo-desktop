@@ -91,18 +91,20 @@ pub(crate) fn browse_filter_group() -> nsh_base::ToggleGroupElement {
         .flex_1()
         .flex_row()
         .flex_wrap()
-        .gap_x_1()
-        .gap_y(move || px(if is_desktop() { 6.0 } else { 8.0 }))
+        .gap_x(move || px(if is_desktop() { 4.0 } else { 20.0 }))
+        .gap_y(move || px(if is_desktop() { 6.0 } else { 20.0 }))
 }
 
 pub(crate) fn browse_expander(
-    expanded: Signal<bool>,
+    expanded: impl IntoReactive<bool>,
     count: Memo<usize>,
     toggle: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
+    let expanded = expanded.into_reactive();
     nsh_base::button()
         .accessibility_label(move || tr("browse.filters"))
         .min_h(px(20.0))
+        .hit_slop(if is_desktop() { 0.0 } else { 14.0 })
         .flex_row()
         .items_center()
         .gap_1p5()
@@ -198,11 +200,12 @@ fn BrowseGridSurface(
                 items.with(|items| items.iter().map(|item| item.id.clone()).collect::<Vec<_>>())
             })
             .estimated_item_size(move || {
+                let width = width.get();
+                if width <= 0.0 {
+                    return px(280.0);
+                }
                 let columns = columns.get() as f32;
-                px(
-                    ((width.get() - (columns - 1.0) * 16.0) / columns - 2.0).max(0.0) * 4.0 / 3.0
-                        + 44.0,
-                )
+                px(((width - (columns - 1.0) * 16.0) / columns).max(0.0) * 4.0 / 3.0 + 37.0)
             }),
         )
 }

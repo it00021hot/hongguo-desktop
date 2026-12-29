@@ -137,6 +137,8 @@ fn content(
     let position = signal((0.0_f64, 0.0_f64));
     let video_size = signal((0.0_f64, 0.0_f64));
     let comments_open = signal(false);
+    let info_expanded = signal(false);
+    let feed_overlay = feed.is_some() && !is_desktop();
     let geometry = crate::features::player::presentation::PlayerGeometry {
         comment_anchor: element_ref(),
         comment_trigger: element_ref(),
@@ -146,6 +148,9 @@ fn content(
         toolbar_height: signal(0.0),
         binge_height: signal(0.0),
         comments_open,
+        info_expanded,
+        info_top: signal(0.0),
+        feed_overlay,
     };
     provide_context(geometry);
     let window_modes = crate::window_modes::WindowModes::current();
@@ -606,8 +611,54 @@ fn content(
             has_surface,
             staged: staging.layer,
             preloaded_duration,
+            feed_overlay,
         },
-        move || danmaku.overlay(),
+        move || {
+            view()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(move || {
+                    let (source_width, source_height) = video_size.get();
+                    let (_, viewport_height) = geometry.viewport.get();
+                    if !is_desktop() && feed_overlay && source_width > 0.0 && source_height > 0.0 {
+                        if source_width > source_height {
+                            if viewport_height > 0.0 {
+                                let rendered_height = (geometry.viewport.get().0
+                                    * source_height as f32
+                                    / source_width as f32)
+                                    .min(viewport_height);
+                                px((viewport_height - rendered_height) * 0.5)
+                            } else {
+                                px(0.0)
+                            }
+                        } else {
+                            // 竖向封面流：顶部频道/搜索 overlay 占 48dp，弹幕避开顶栏文字。
+                            px(48.0)
+                        }
+                    } else {
+                        px(0.0)
+                    }
+                })
+                .h(move || {
+                    let (source_width, source_height) = video_size.get();
+                    let (viewport_width, viewport_height) = geometry.viewport.get();
+                    if !is_desktop() && feed_overlay && source_width > 0.0 && source_height > 0.0 {
+                        if source_width > source_height {
+                            px(
+                                (viewport_width * source_height as f32 / source_width as f32)
+                                    .min(viewport_height),
+                            )
+                        } else {
+                            px((viewport_height - 48.0).max(0.0))
+                        }
+                    } else {
+                        px(viewport_height)
+                    }
+                })
+                .pointer_events(PointerEvents::None)
+                .child(danmaku.overlay())
+        },
         auto_next,
         reacquire_expired,
     );
@@ -649,6 +700,9 @@ fn content(
             })
         }),
         busy,
+        error: computed(move || {
+            source.state() == ResourceState::Errored || !failure.get().is_empty()
+        }),
         seek_pending: computed(move || pending_seek.get().is_some()),
         has_previous: computed(move || {
             playlist.map_or_else(|| adjacent_episode(-1).is_some(), |items| items.get().0)
@@ -866,15 +920,19 @@ fn content(
             .child(when(
                 move || files.is_none(),
                 move || {
-                    stage::info(information, move || {
-                        if let Some(id) = source.with(|source| {
-                            source
-                                .and_then(prepare::Playback::history)
-                                .map(|history| history.series_id.clone())
-                        }) {
-                            nav.push(Route::Detail(id));
-                        }
-                    })
+                    stage::info(
+                        information,
+                        move || {
+                            if let Some(id) = source.with(|source| {
+                                source
+                                    .and_then(prepare::Playback::history)
+                                    .map(|history| history.series_id.clone())
+                            }) {
+                                nav.push(Route::Detail(id));
+                            }
+                        },
+                        info_expanded,
+                    )
                 },
             ))
             .child(when(
@@ -923,7 +981,7 @@ fn content(
                             source.with(|source| source.is_some()),
                         )
                 },
-                move || ui::loading::indicator("common.loading"),
+                error_state::loading,
             ))
             .child(when(
                 move || source.state() == ResourceState::Errored || !failure.get().is_empty(),
@@ -948,10 +1006,11 @@ fn content(
                     (buffering.get() || chrome.silent_handoff())
                         && (manual_label.get().is_none() || !chrome.silent_handoff())
                         && !chrome.suppress_status()
+                        && !(cfg!(target_os = "android") && paused.get())
                 },
-                move || ui::status(move || tr("player.bufferingShort")),
+                error_state::buffering,
             ))
-            .child(ui::status(relay_notice)),
+            .child(error_state::status(relay_notice)),
         computed(move || controls_state.binge_bar_visible()),
     )
     .child(ui::transient_notice(notice))

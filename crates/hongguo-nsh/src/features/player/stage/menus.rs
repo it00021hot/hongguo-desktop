@@ -189,11 +189,16 @@ pub(crate) fn episodes(
     trigger: nsh_base::ButtonElement,
     action: impl Fn(MenuAction) + Copy + 'static,
 ) -> View {
+    let series = signal(false);
+    let group = signal(super::menu_model::group_for(
+        &state.episodes.get_untracked(),
+        state.current_episode.get_untracked(),
+    ));
     crate::features::player::presentation::player_episode_panel(
         move || state.open.get() == Some(Panel::Episodes),
         move |open| state.set_open(Panel::Episodes, open),
         trigger.disabled(move || busy.get() || state.episodes.with(Vec::is_empty)),
-        move || super::episodes::picker(state, busy, action),
+        move || super::episodes::picker(state, busy, series, group, action),
     )
 }
 
@@ -203,11 +208,49 @@ pub(super) fn episode_sheet(
     return_focus: ElementRef,
     action: impl Fn(MenuAction) + Copy + 'static,
 ) -> View {
+    let series = signal(false);
+    let group = signal(super::menu_model::group_for(
+        &state.episodes.get_untracked(),
+        state.current_episode.get_untracked(),
+    ));
+    effect(move || {
+        if state.open.get() != Some(Panel::Episodes) {
+            series.set(false);
+        }
+    });
+    let height = computed(move || {
+        let max_height = window().height.0 * 0.72;
+        let count = state.episodes.with(Vec::len);
+        if series.get() || count == 0 {
+            return max_height;
+        }
+        let columns = crate::features::player::presentation::picker_mobile_columns(
+            (window().width.0 - 32.0).max(0.0),
+        ) as usize;
+        let rows = state
+            .episodes
+            .with(|episodes| super::menu_model::group_slice(episodes.len(), group.get()).len())
+            .div_ceil(columns.max(1));
+        if rows == 0 {
+            return max_height;
+        }
+        let grid = rows as f32 * 48.0
+            + rows.saturating_sub(1) as f32
+                * crate::features::player::presentation::PICKER_GRID_GAP;
+        let groups = if count > super::menu_model::GROUP_SIZE {
+            48.0 + 12.0
+        } else {
+            0.0
+        };
+        let content = 48.0 + 12.0 + groups + grid;
+        (16.0 + 48.0 + 12.0 + content + safe_area().bottom.0 + 16.0).min(max_height)
+    });
     crate::features::player::presentation::player_episode_sheet(
         move || state.open.get() == Some(Panel::Episodes),
         move |open| state.set_open(Panel::Episodes, open),
         return_focus,
-        move || super::episodes::picker(state, busy, action),
+        height,
+        move || super::episodes::picker(state, busy, series, group, action),
     )
 }
 

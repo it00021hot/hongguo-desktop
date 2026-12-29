@@ -52,10 +52,10 @@ pub(super) fn render(state: DetailState) -> View {
     let header = move || {
         crate::features::detail::presentation::detail_section()
         .pt(move || px(if window().width.0 >= 768.0 { 24.0 } else { 16.0 }))
-        .child(crate::features::detail::presentation::detail_action(move || tr("detail.back"), ui::Icon::Back, false)
+        .child(when(is_desktop, move || crate::features::detail::presentation::detail_action(move || tr("detail.back"), ui::Icon::Back, false)
             .border(px(0.0)).text_color(move || nsh_base::theme().muted_foreground).self_start().px_0()
-            .on_press(move || nav.back()))
-        .child(hero::hero(displayed, metadata, upcoming).mt_4())
+            .on_press(move || nav.back())))
+        .child(hero::hero(displayed, metadata, upcoming).mt_4().style_when(move || !is_desktop(), |style| style.mt_0()))
         .child(view().mt_5().style_when(move ||intro.get().is_empty(),|style|style.hidden())
             .child(text(move || tr("detail.plotIntro")).text_sm().line_height(px(20.0)).font_weight(FontWeight::SEMIBOLD))
             .child(text(move ||intro.get()).mt_1p5().text_sm().line_height(px(22.75))
@@ -121,7 +121,10 @@ pub(super) fn render(state: DetailState) -> View {
                                     .mt_2()
                                     .grid()
                                     .grid_cols(move || {
-                                        if window().width.0 < 768.0 {
+                                        let width = window().width.0;
+                                        if width < 360.0 {
+                                            5_u16
+                                        } else if width < 768.0 {
                                             6_u16
                                         } else if window().width.0 >= 1536.0 {
                                             5

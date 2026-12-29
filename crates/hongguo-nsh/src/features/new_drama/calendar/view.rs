@@ -52,63 +52,75 @@ pub(super) fn presentation(state: State, events: Events) -> View {
                 .flex_row()
                 .items_center()
                 .gap_2()
+                .style_when(
+                    move || !is_desktop(),
+                    |style| style.flex_col().items_stretch(),
+                )
                 .child(genre_selector(panel, identity, filter))
-                .child(view().min_w(px(0.0)).flex_1().child(
-                    crate::features::new_drama::presentation::calendar_dates(
-                        move || {
-                            feed.with(|result| result.map_or(0, |result| result.page.dates.len()))
-                        },
-                        each(
+                .child(
+                    view()
+                        .min_w(px(0.0))
+                        .flex_1()
+                        .style_when(move || !is_desktop(), |style| style.flex_none().w_full())
+                        .child(crate::features::new_drama::presentation::calendar_dates(
                             move || {
-                                feed.with(|page| {
-                                    page.map(|result| result.page.dates.clone())
-                                        .unwrap_or_default()
+                                feed.with(|result| {
+                                    result.map_or(0, |result| result.page.dates.len())
                                 })
                             },
-                            |date: &String| date.clone(),
-                            move |day, _| {
-                                crate::features::new_drama::presentation::calendar_date(
+                            move || {
+                                each(
                                     move || {
-                                        date::weekday_key(&day.get(), &today.get())
-                                            .map_or_else(SharedString::default, tr)
+                                        feed.with(|page| {
+                                            page.map(|result| result.page.dates.clone())
+                                                .unwrap_or_default()
+                                        })
                                     },
-                                    move || SharedString::from(date::day_month(&day.get())),
-                                    move || {
-                                        let selected = selected.get();
-                                        if selected.is_empty() {
-                                            feed.with(|page| {
-                                                page.is_some_and(|result| {
-                                                    result.page.default_date == day.get()
-                                                })
-                                            })
-                                        } else {
-                                            selected == day.get()
-                                        }
-                                    },
-                                )
-                                .on_change(
-                                    move |checked: &bool| {
-                                        if *checked {
-                                            selected.set(day.get_untracked());
-                                        }
+                                    |date: &String| date.clone(),
+                                    move |day, _| {
+                                        crate::features::new_drama::presentation::calendar_date(
+                                            move || {
+                                                date::weekday_key(&day.get(), &today.get())
+                                                    .map_or_else(SharedString::default, tr)
+                                            },
+                                            move || SharedString::from(date::day_month(&day.get())),
+                                            move || {
+                                                let selected = selected.get();
+                                                if selected.is_empty() {
+                                                    feed.with(|page| {
+                                                        page.is_some_and(|result| {
+                                                            result.page.default_date == day.get()
+                                                        })
+                                                    })
+                                                } else {
+                                                    selected == day.get()
+                                                }
+                                            },
+                                        )
+                                        .on_change(
+                                            move |checked: &bool| {
+                                                if *checked {
+                                                    selected.set(day.get_untracked());
+                                                }
+                                            },
+                                        )
                                     },
                                 )
                             },
-                        ),
-                    ),
-                )),
+                        )),
+                ),
         )
         .child(ui::transient_notice(reservations.message))
         .child(when(
             move || feed.error().is_some(),
             move || {
-                crate::features::error_state(
+                view().px_4().child(crate::features::error_state(
                     move || {
                         feed.error()
                             .map_or_else(SharedString::default, |error| error.text())
                     },
                     move || feed.refetch(),
-                )
+                ))
             },
         ))
         .child(when(initial, move || {
@@ -168,7 +180,7 @@ pub(super) fn presentation(state: State, events: Events) -> View {
                 .flex_1()
                 .content_padding_x(px(16.0))
                 .row_gap(px(8.0))
-                .estimated_item_size(px(133.0))
+                .estimated_item_size(move || px(if is_desktop() { 133.0 } else { 148.0 }))
                 .keys(move || {
                     feed.with(|page| {
                         page.map(|result| {

@@ -27,6 +27,7 @@ pub(crate) struct ControlState {
     pub(crate) display_duration: Memo<f64>,
     pub(crate) quality: Memo<SharedString>,
     pub(crate) busy: Memo<bool>,
+    pub(crate) error: Memo<bool>,
     pub(crate) episode_busy: Memo<bool>,
     pub(crate) seek_pending: Memo<bool>,
     pub(crate) has_previous: Memo<bool>,
@@ -188,7 +189,7 @@ pub(crate) fn controls<E: IntoElement>(
         .absolute()
         .inset_0()
         .pointer_events(PointerEvents::BoxNone)
-        .child(when(move || !is_desktop(), move || {
+        .child(when(move || !is_desktop() && !state.error.get(), move || {
             crate::features::player::presentation::video::player_pause_indicator(state.paused)
         }))
         .child(crate::features::player::presentation::player_watch_fullscreen(
@@ -211,7 +212,9 @@ pub(crate) fn controls<E: IntoElement>(
                     .on_press(move || action.with(|action| action(ControlAction::ExitBinge)))
             ),
         ))
-        .child(when(compact, move || {
+        .child(when(
+            move || compact() && !state.geometry.feed_overlay,
+            move || {
             view()
                 .absolute()
                 .top_3()
@@ -225,6 +228,8 @@ pub(crate) fn controls<E: IntoElement>(
                         selected_definition: state.menus.selected_definition,
                         danmaku_on: state.danmaku_enabled,
                         danmaku: state.danmaku_settings,
+                        volume: state.menus.volume,
+                        muted: state.menus.muted,
                         busy: state.busy,
                         episode_count: state.episode_count,
                         enhancement_available: state.advanced.enhancement,
@@ -244,6 +249,12 @@ pub(crate) fn controls<E: IntoElement>(
                                 Intent::ToggleDanmaku => {
                                     action.with(|action| action(ControlAction::Danmaku))
                                 }
+                                Intent::SetVolume(value) => {
+                                    action.with(|action| action(ControlAction::SetVolume(value)))
+                                }
+                                Intent::ToggleMute => {
+                                    action.with(|action| action(ControlAction::ToggleMute))
+                                }
                                 Intent::Episodes => {
                                     state.menus.open.set(Some(super::Panel::Episodes))
                                 }
@@ -258,13 +269,20 @@ pub(crate) fn controls<E: IntoElement>(
                         .accessibility_label(move || tr("player.playbackRate")),
                     more_stop,
                 ))
-        }))
+        }
+        ))
         .child(
             view()
                 .absolute()
                 .left_0()
                 .right_0()
-                .bottom_0()
+                .bottom(move || {
+                    px(if state.geometry.feed_overlay && !super::landscape::active() {
+                        48.0 + safe_area().bottom.0
+                    } else {
+                        0.0
+                    })
+                })
                 .on_layout(move |bounds: &Bounds<Points>| {
                     state.geometry.toolbar_height.set(bounds.size.height.0);
                 })
@@ -491,9 +509,17 @@ pub(crate) fn controls<E: IntoElement>(
                     px(if is_desktop() {
                         state.geometry.toolbar_height.get() + 8.0
                     } else if compact() {
-                        40.0
+                        40.0 + if state.geometry.feed_overlay && !super::landscape::active() {
+                            48.0 + safe_area().bottom.0
+                        } else {
+                            0.0
+                        }
                     } else {
-                        56.0
+                        56.0 + if state.geometry.feed_overlay && !super::landscape::active() {
+                            48.0 + safe_area().bottom.0
+                        } else {
+                            0.0
+                        }
                     })
                 })
                 .style_when(
@@ -506,6 +532,9 @@ pub(crate) fn controls<E: IntoElement>(
             menus::episode_sheet(state.menus, state.episode_busy, more_stop, move |intent| {
                 action.with(|action| action(intent.into()))
             })
+        }))
+        .child(when(move || !is_desktop() && compact(), move || {
+            enhancement_sheet(more_stop)
         }))
 }
 
@@ -529,6 +558,26 @@ fn enhancement_control(available: Memo<bool>) -> View {
                 state.phase,
                 state.message,
             )
+        },
+    )
+}
+
+fn enhancement_sheet(return_focus: ElementRef) -> View {
+    let Some(state) = crate::features::player::enhancement::Controller::current() else {
+        return view();
+    };
+    crate::features::player::presentation::player_enhancement_sheet(
+        state.open,
+        move |open| state.open.set(open),
+        return_focus,
+        move || {
+            view().child(scroll().flex_1().min_h_0().child(
+                crate::features::player::presentation::enhancement_settings(
+                    state.settings,
+                    state.phase,
+                    state.message,
+                ),
+            ))
         },
     )
 }

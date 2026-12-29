@@ -10,7 +10,18 @@ pub(super) fn build(
     more: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let width = crate::view_memory::scope(rows.kind.memory_name()).signal("grid-width", 0.0_f32);
+    let gap = move || if is_desktop() { 16.0 } else { 12.0 };
     let columns = computed(move || {
+        if !is_desktop() {
+            let available = width.get();
+            return crate::features::library::presentation::personal_poster_columns(
+                if available > 0.0 {
+                    available
+                } else {
+                    (window().width.0 - 32.0).max(0.0)
+                },
+            );
+        }
         if rows
             .scroll_scope
             .with(|scope| matches!(scope.4, super::CollectionFolder::Official(_)))
@@ -27,15 +38,16 @@ pub(super) fn build(
     let liked = rows.kind == Kind::Liked;
     let card_height = computed(move || {
         let columns = columns.get() as f32;
-        let card = (width.get() - (columns - 1.0) * 16.0) / columns;
+        let card = (width.get() - (columns - 1.0) * gap()) / columns;
         (card - 2.0).max(0.0) * 4.0 / 3.0 + 62.0
     });
+    let count_rows = computed(move || rows.items.with(Vec::len).div_ceil(columns.get() as usize));
     view()
         .flex_1()
         .min_h(px(0.0))
         .max_h(move || {
-            let count = rows.items.with(Vec::len).div_ceil(columns.get() as usize);
-            px(count as f32 * card_height.get() + count.saturating_sub(1) as f32 * 16.0)
+            let count = count_rows.get();
+            px(count as f32 * card_height.get() + count.saturating_sub(1) as f32 * gap())
         })
         .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
         .child(
@@ -164,8 +176,8 @@ pub(super) fn build(
                 rows.cards.report(viewable);
             })
             .columns(columns)
-            .column_gap(px(16.0))
-            .row_gap(px(16.0))
+            .column_gap(move || px(gap()))
+            .row_gap(move || px(gap()))
             .keys(move || {
                 rows.items.with(|items| {
                     items

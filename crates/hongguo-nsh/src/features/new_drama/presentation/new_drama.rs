@@ -99,8 +99,12 @@ fn NewDramaGridSurface(
                     items.with(|rows| rows.iter().map(|item| item.id.clone()).collect::<Vec<_>>())
                 })
                 .estimated_item_size(move || {
+                    let width = width.get();
+                    if width <= 0.0 {
+                        return px(280.0);
+                    }
                     let columns = columns.get() as f32;
-                    let card_width = (width.get() - 32.0 - (columns - 1.0) * 16.0) / columns;
+                    let card_width = (width - 32.0 - (columns - 1.0) * 16.0) / columns;
                     px((card_width - 2.0).max(0.0) * 4.0 / 3.0 + 44.0)
                 })
                 .footer(

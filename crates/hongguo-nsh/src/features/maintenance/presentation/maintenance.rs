@@ -52,7 +52,12 @@ pub(crate) fn maintenance_icon(glyph: MaintenanceIcon) -> Svg {
 }
 
 pub(crate) fn maintenance_page() -> View {
-    view().w_full().max_w(px(768.0)).self_center().p_6().gap_4()
+    view()
+        .w_full()
+        .max_w(px(768.0))
+        .self_center()
+        .p(move || px(if is_desktop() { 24.0 } else { 16.0 }))
+        .gap(move || px(if is_desktop() { 16.0 } else { 12.0 }))
 }
 
 pub(crate) fn maintenance_title(label: impl IntoReactive<SharedString>) -> Text {
@@ -194,7 +199,7 @@ pub(crate) fn maintenance_alert(warning: impl IntoReactive<bool>) -> View {
         .w_full()
         .rounded(move || theme().radius)
         .border_1()
-        .px_4()
+        .px(move || px(if is_desktop() { 16.0 } else { 12.0 }))
         .py_3()
         .gap_0p5()
         .border_color(move || {

@@ -7,6 +7,33 @@
 不能代替功能对齐；“已接入”表示代码链路存在，尚不代表四个平台都通过真实运行。
 Windows/macOS 的桌面能力和 Android/iOS 的系统交互分别验收。Linux/Web 留待后续版本。
 
+## 手机端专项（2026-12-28）
+
+- 2026-12-29 已安装官方 APK 7.5.1.32 实机对照并完成 final18：逻辑与版本身份对齐 7.5.1.32
+  （`75132/7.5.1.32`、`REGISTER_REGIME=75132:4.3.2-rc.44.2-bugfix`、`release_build=efc910a_20261223`），
+  手机首页为全屏浸入式，顶栏完全由 API `tab_item[]` 驱动（实测返回
+  `45:关注 | 105:年度大赏 | 36:漫剧 | 39:真人剧 | 16:推荐`，某次仅返回 4 项也不补位），
+  105 映射本地排行榜（年度榜），游客关注提示登录；底部深色 overlay 四入口；
+  竖片 Cover 铺满，横片 Contain 完整画面并在画面底边黑台居中保留全屏观看；首页横片弹幕限制在
+  视频矩形内；信息层新增热度/榜单胶囊、题材标签、简介摘要与展开。游客关注 login CTA、年度大赏
+  到排行榜；Android PixelOutput 暂停/全屏旋转返回的 presentation token 误报 GpuFailed 已修，
+  暂停原地、暂停切页返回、暂停态全屏旋转 BACK、播放中离页到 Rank/tabs 返回均无错误；
+  信息层简介支持内联展开/收起（手机横片展开时暂时隐藏全屏入口，收起恢复；竖片弹幕避开顶栏），
+  热度/标签/简介桌面端共享。最终包与截图见 `target/mobile-audit/final18-shots/REPORT.md`
+  （SHA-256 `8abbf984f2d316da7bac80dc5d18e3cd439a5f6f75873c5414627eafa0878351`；API 简介文本已清理 U+FEFF）。
+- 在 Android 15 / API35 独立 `medium_phone` 模拟器（1080×2400@420dpi，匿名、独立数据）完成基线 63 张
+  截图与后续 final3 最终包回归，证据在 `target/mobile-audit/final3-shots/REPORT.md`（最终包
+  SHA-256 `ab95e9f3c64f3424a3f02b50d7871f60d1b89f7552359d5a263cb30acf6841c1`）。
+- 本轮修复：手机竖片/横片统一按完整比例 `Contain`（仅桌面 mini 保留 Cover），竖片不再被 Cover 裁切、
+  横片全屏入口/横屏/返回可用；Android 宿主接入 NSH edge-to-edge/ownSystemBars，暗色系统导航栏同步；
+  冷启动加载态为 spinner +「加载中…」；主菜单改为 11 个真实二级入口、1080×2400 一屏完整、短屏整行滚屏；
+  详情去除重复返回；筛选胶囊 28dp 视觉+48dp 命中；下载/片库/历史/设置/维护/播放器 More/评论/选集/下载
+  Sheet 完成手机密度、安全区、换行与触控修正；找剧计数仅在 has_more=false 后显示真实总数；首页暂停
+  跨路由返回延迟交接 seek，避免永久缓冲；播放错误态隐藏中央暂停三角。
+- 已验证通过项、截图索引与仍未验证项（找剧终页「共 N 部」、iOS/平板/大字体/读屏、桌面重新截图）详见
+  上文设计文档的「验收记录（2026-12-28）」与 final3 报告。最终 `cargo check --workspace --all-targets`、
+  `make lint` 通过。
+
 ## 持续对齐（2026-11-13）
 
 - 评论/剧评修复了点击回复时持有 Events 借用并同步重绘造成的重入错误；回调取出后再
@@ -312,3 +339,9 @@ HLS 时长约束，原始完整 MP4 保留自己的时间线。Android 已用 `M
 
 实施方案见 [nsh-shell-plan.md](nsh-shell-plan.md)，本地命令与已知构建限制见
 [NSH 开发说明](../.agents/skills/hongguo-dev/references/nsh.md)。
+
+
+## 2026-12-29 方向调整
+
+- 按用户要求：年度大赏入口与相关页面/实现已删除；从 API `tab_item[]` 过滤 `tab_type=105`，顶栏不再显示年度大赏，不保留 Awards 路由/页面/文案。
+- Android HDR：不强制 SDR。官方 7.5.1.32 的 TTMediaPlayer 依据解码帧 color transfer/primaries/range 设置 Surface/SurfaceTexture data space（native 日志 `convert dataSpace ...` / `setBufferDataSpace` / `setSurfaceTextureDataSpace` / `checkColorSpaceChangeAndSetSurfaceDataSpace`），并分路 `VideoSDR2HDR`、`GLHDR2SDRFilter`。番果改为 SDR-first：默认 SDR TextureView，只有 Rust 根据实际帧元数据回报 `source_hdr=true` 才升级 HDR SurfaceView；HDR 展示超时退回 SDR 并重新驱动播放。

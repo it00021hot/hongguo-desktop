@@ -95,6 +95,7 @@ pub(super) struct State {
     pub has_surface: Signal<bool>,
     pub staged: Signal<Option<VideoSource>>,
     pub preloaded_duration: Signal<Option<PreloadedDuration>>,
+    pub feed_overlay: bool,
 }
 
 pub(super) fn mount<E: IntoElement>(
@@ -126,12 +127,14 @@ pub(super) fn mount<E: IntoElement>(
         has_surface,
         staged,
         preloaded_duration,
+        feed_overlay,
     } = state;
     let enhancement = super::enhancement::Controller::current();
     let shown = signal(None::<VideoSource>);
     let incoming = signal(None::<VideoSource>);
     let incoming_ready = signal(false);
     let incoming_opaque = signal(false);
+    let incoming_size = signal((0.0_f64, 0.0_f64));
     effect(move || {
         has_surface.set(shown.get().is_some() || incoming.get().is_some());
     });
@@ -139,6 +142,7 @@ pub(super) fn mount<E: IntoElement>(
         incoming.get();
         incoming_ready.set(false);
         incoming_opaque.set(false);
+        incoming_size.set((0.0, 0.0));
     });
     effect(move || {
         if source.state() == ResourceState::Errored {
@@ -207,6 +211,13 @@ pub(super) fn mount<E: IntoElement>(
         let url = next.url.clone();
         shown.set(Some(next));
         incoming.set(None);
+        let size = incoming_size.get_untracked();
+        if size.0 > 0.0 && size.1 > 0.0 {
+            video_size.set(size);
+            if let Some(modes) = crate::window_modes::WindowModes::current() {
+                modes.refit(crate::window_modes::portrait_aspect(size.0, size.1));
+            }
+        }
         if staged
             .get_untracked()
             .as_ref()
@@ -346,6 +357,7 @@ pub(super) fn mount<E: IntoElement>(
                             modes.state().mode == crate::window_modes::Mode::Mini
                         })
                     }),
+                    feed_overlay,
                 );
                 if !is_incoming.get_untracked() && pending_seek.get_untracked().is_none() {
                     pending_seek.set(transport::initial_seek(mounted.resume_at));
@@ -388,13 +400,22 @@ pub(super) fn mount<E: IntoElement>(
                 let finished_series = stored(mounted.history.as_ref().map_or_else(String::new, |history| history.series_id.clone()));
                 let finished_episode = mounted.history.as_ref().map(|history| history.vid_index);
                 let recorder = mounted.history.take().map(|history| progress::observe(session, history, routed));
+                let deferred_handoff = stored(false);
                 effect(move || {
+                    let defer =
+                        cfg!(target_os = "android") && routed.get() && !is_incoming.get() && paused.get();
+                    if deferred_handoff.replace(defer) != defer && defer {
+                        log::info!(
+                            "[Player] defer route handoff seek while paused; wait for resume"
+                        );
+                    }
                     if routed.get()
                         && !is_incoming.get()
+                        && !defer
                         && current_source()
                         && let Some(target) = recorder.and_then(progress::Recorder::take_handoff)
                     {
-                        log::debug!("[Player] resume from other route at {target:.3}s");
+                        log::info!("[Player] resume from other route at {target:.3}s");
                         if (native_position.get_untracked().0 - target).abs() > 0.3
                             || pending_seek.get_untracked().is_some()
                         {
@@ -545,6 +566,10 @@ pub(super) fn mount<E: IntoElement>(
                                 );
                             }
                             if is_incoming.get_untracked() {
+                                incoming_size.set((
+                                    f64::from(info.size.width.0),
+                                    f64::from(info.size.height.0),
+                                ));
                                 if let Some(episode) = finished_episode {
                                     preloaded_duration.set(Some(PreloadedDuration {
                                         series: finished_series.get(),

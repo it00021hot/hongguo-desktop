@@ -37,7 +37,7 @@ pub(crate) use controls::{
 pub(crate) use copy::copy_feedback;
 pub(crate) use icons::{Icon, icon};
 pub(crate) use select::{SelectControl, SelectOption, select};
-pub(crate) use sheet::sheet;
+pub(crate) use sheet::{sheet, sheet_fit};
 pub(crate) use slider::{SliderValue, slider};
 pub(crate) use switch::switch;
 pub(crate) use transient_notice::{transient_notice, window_notice};

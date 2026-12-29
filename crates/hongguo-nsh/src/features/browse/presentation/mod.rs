@@ -22,6 +22,14 @@ pub(super) fn content(
     load_more: impl Fn() + 'static,
 ) -> View {
     let expanded = super::preferences::expanded();
+    let filters_sheet = signal(false);
+    let filters_open = computed(move || {
+        if is_desktop() {
+            expanded.get()
+        } else {
+            filters_sheet.get()
+        }
+    });
     let load_more = stored(Box::new(load_more) as Box<dyn Fn()>);
     let submit = move || {
         search.dismiss();
@@ -157,54 +165,73 @@ pub(super) fn content(
             view()
                 .p_4()
                 .gap_4()
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(when(
-                            move || is_desktop() && query.with(|query| !query.term.is_empty()),
-                            move || {
-                                crate::features::browse::presentation::browse_exit_action()
-                                    .on_press(move || {
-                                        search.clear();
-                                        query.update(|query| {
-                                            query.term.clear();
-                                            query.reset_paging();
-                                        });
-                                    })
-                            },
-                        ))
-                        .child(when(
-                            move || query.with(|q| q.term.is_empty()),
-                            move || {
-                                crate::features::browse::presentation::browse_expander(
-                                    expanded,
-                                    computed(move || query.with(Query::selected_filter_count)),
-                                    move || super::preferences::toggle(expanded),
-                                )
-                            },
-                        ))
-                        .child(when(
-                            move || {
-                                query.with(|query| query.term.is_empty())
-                                    && !cards.with(Vec::is_empty)
-                            },
-                            move || {
-                                text(move || {
-                                    tr("browse.totalCount")
-                                        .replace("{total}", &cards.with(Vec::len).to_string())
-                                })
-                                .text_sm()
-                                .ml(auto())
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(move || nsh_base::theme().muted_foreground)
-                            },
-                        )),
-                )
                 .child(when(
-                    move || query.with(|q| q.term.is_empty()),
+                    move || is_desktop() || query.with(|q| q.term.is_empty()),
+                    move || {
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(when(
+                                move || is_desktop() && query.with(|query| !query.term.is_empty()),
+                                move || {
+                                    crate::features::browse::presentation::browse_exit_action()
+                                        .on_press(move || {
+                                            search.clear();
+                                            query.update(|query| {
+                                                query.term.clear();
+                                                query.reset_paging();
+                                            });
+                                        })
+                                },
+                            ))
+                            .child(when(
+                                move || query.with(|q| q.term.is_empty()),
+                                move || {
+                                    crate::features::browse::presentation::browse_expander(
+                                        filters_open,
+                                        computed(move || query.with(Query::selected_filter_count)),
+                                        move || {
+                                            if is_desktop() {
+                                                super::preferences::toggle(expanded);
+                                            } else {
+                                                filters_sheet.set(true);
+                                            }
+                                        },
+                                    )
+                                },
+                            ))
+                            .child(when(
+                                move || {
+                                    query.with(|query| query.term.is_empty())
+                                        && !cards.with(Vec::is_empty)
+                                },
+                                move || {
+                                    text(move || {
+                                        let scope = query.with(Query::scope);
+                                        let has_more = feed.with(|page| {
+                                            page.as_ref()
+                                                .filter(|loaded| loaded.scope == scope)
+                                                .is_some_and(|loaded| loaded.page.has_more)
+                                        });
+                                        let total = cards.with(Vec::len).to_string();
+                                        if has_more {
+                                            tr("browse.loadedCount").replace("{count}", &total)
+                                        } else {
+                                            tr("browse.totalCount").replace("{total}", &total)
+                                        }
+                                    })
+                                    .text_sm()
+                                    .ml(auto())
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(move || nsh_base::theme().muted_foreground)
+                                },
+                            ))
+                    },
+                ))
+                .child(when(
+                    move || is_desktop() && query.with(|q| q.term.is_empty()),
                     move || {
                         view().gap_1p5().child(when(
                             move || expanded.get(),
@@ -308,6 +335,22 @@ pub(super) fn content(
                 "browse.scroll",
                 computed(move || query.with(|query| (query.scope(), query.identity))),
             ),
+        ))
+        .child(when(
+            move || !is_desktop(),
+            move || {
+                ui::sheet(
+                    filters_sheet,
+                    move || tr("browse.filters"),
+                    move || {
+                        view().flex_1().min_h(px(0.0)).child(
+                            scroll()
+                                .flex_1()
+                                .child(view().pb_2().child(filters::content(panel, query))),
+                        )
+                    },
+                )
+            },
         ))
 }
 

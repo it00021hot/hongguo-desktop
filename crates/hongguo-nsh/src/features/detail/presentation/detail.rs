@@ -35,10 +35,11 @@ fn detail_surface(primary: bool) -> nsh_base::ButtonElement {
     } else {
         ButtonVariant::Quiet
     })
-    .min_h(px(32.0))
-    .h_8()
-    .px_2p5()
-    .py_1()
+    .min_h(move || px(if is_desktop() { 32.0 } else { 48.0 }))
+    .h(move || px(if is_desktop() { 32.0 } else { 48.0 }))
+    .px(move || px(if is_desktop() { 10.0 } else { 12.0 }))
+    .py(move || px(if is_desktop() { 4.0 } else { 2.0 }))
+    .hit_slop(0.0)
     .flex_row()
     .gap_1p5()
     .border_1()
@@ -135,6 +136,7 @@ pub(crate) fn detail_inline(label: impl IntoReactive<SharedString>) -> nsh_base:
         .min_h(px(20.0))
         .h_5()
         .p_0()
+        .hit_slop(if is_desktop() { 0.0 } else { 14.0 })
         .self_start()
         .child(
             text(label)

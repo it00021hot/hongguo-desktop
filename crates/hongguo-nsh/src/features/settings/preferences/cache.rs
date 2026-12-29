@@ -96,6 +96,7 @@ pub(super) fn section(
                             None,
                         )
                         .disabled(runtime.clearing)
+                        .self_end()
                         .on_press(move || runtime.clear()),
                     ),
             )

@@ -45,6 +45,19 @@ pub(crate) fn surface(
     let chrome = super::chrome::Chrome::current();
     let modes = crate::window_modes::WindowModes::current();
     let geometry = use_context::<crate::features::player::presentation::PlayerGeometry>();
+    let overlay_inset = move || {
+        if geometry.is_some_and(|geometry| geometry.feed_overlay)
+            && !landscape::active()
+            && !is_desktop()
+        {
+            48.0 + safe_area().bottom.0
+        } else {
+            0.0
+        }
+    };
+    let feed_rail_bottom = move || {
+        geometry.map_or(0.0, |geometry| geometry.toolbar_height.get()) + overlay_inset() + 12.0
+    };
     let overlay = crate::features::player::presentation::player_chrome(computed(move || {
         chrome.is_none_or(|chrome| chrome.shown().get())
     }))
@@ -57,22 +70,25 @@ pub(crate) fn surface(
                 px(if is_desktop() {
                     geometry.map_or(0.0, |geometry| geometry.info_bottom(show_binge_bar.get()))
                 } else if compact() {
-                    40.0
+                    40.0 + overlay_inset()
                 } else if show_binge_bar.get() {
-                    104.0
+                    104.0 + overlay_inset()
                 } else {
-                    80.0
+                    80.0 + overlay_inset()
                 })
             })
             .right_20()
+            .on_layout(move |bounds: &Bounds<Points>| {
+                if let Some(geometry) = geometry {
+                    geometry.info_top.set(bounds.origin.y.0);
+                }
+            })
             .style_when(
                 move || !is_desktop() && compact(),
                 |style| {
-                    style
-                        .left_4()
-                        .right_20()
-                        .w(auto())
-                        .bottom(move || px(if show_binge_bar.get() { 64.0 } else { 56.0 }))
+                    style.left_4().right_20().w(auto()).bottom(move || {
+                        px((if show_binge_bar.get() { 64.0 } else { 56.0 }) + overlay_inset())
+                    })
                 },
             )
             .style_when(
@@ -93,13 +109,23 @@ pub(crate) fn surface(
             .bottom(move || {
                 px(if is_desktop() {
                     geometry.map_or(0.0, |geometry| geometry.info_bottom(show_binge_bar.get()))
+                } else if geometry.is_some_and(|geometry| geometry.feed_overlay) {
+                    feed_rail_bottom()
                 } else {
-                    96.0
+                    96.0 + overlay_inset()
                 })
             })
             .style_when(
                 move || !is_desktop() && compact(),
-                |style| style.right_2().bottom_24(),
+                |style| {
+                    style.right_2().bottom(move || {
+                        px(if geometry.is_some_and(|geometry| geometry.feed_overlay) {
+                            feed_rail_bottom()
+                        } else {
+                            24.0 + overlay_inset()
+                        })
+                    })
+                },
             )
             .style_when(
                 move || {
@@ -167,6 +193,26 @@ pub(crate) fn surface(
                 .child(video),
         )
         .child(when(
+            move || geometry.is_some_and(|geometry| geometry.feed_overlay),
+            move || {
+                view()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(300.0))
+                    .bg_linear_to_t()
+                    .gradient_from(move || {
+                        nsh_base::theme()
+                            .color("video-surface")
+                            .expect("video surface token")
+                            .opacity(0.72)
+                    })
+                    .gradient_to(AdaptiveColor::TRANSPARENT)
+                    .pointer_events(PointerEvents::None)
+            },
+        ))
+        .child(when(
             move || is_desktop() && geometry.is_some(),
             move || {
                 view()
@@ -211,6 +257,8 @@ pub(crate) struct Info {
     pub(crate) heat: String,
     pub(crate) season: String,
     pub(crate) badge: String,
+    pub(crate) tags: Vec<String>,
+    pub(crate) description: String,
     pub(crate) highlight: Option<hongguo_common::model::Highlight>,
 }
 
@@ -250,9 +298,17 @@ impl From<Info> for crate::features::player::presentation::WindowCaption {
 pub(crate) fn info(
     model: impl IntoReactive<Info>,
     open_detail: impl Fn() + Copy + 'static,
+    expanded: Signal<bool>,
 ) -> View {
     let model = model.into_reactive();
     let model = computed(move || model.get());
+    let previous_title = stored(String::new());
+    effect(move || {
+        let next = model.with(|info| info.title.clone());
+        if previous_title.replace(next.clone()) != next {
+            untracked(move || expanded.set(false));
+        }
+    });
     view()
         .w_full()
         .gap_0p5()
@@ -266,6 +322,19 @@ pub(crate) fn info(
             },
             |style| style.hidden(),
         )
+        .child(when(
+            move || model.with(|info| info.highlight.is_none() && !info.heat.trim().is_empty()),
+            move || {
+                crate::features::player::presentation::player_heat_pill(move || {
+                    let heat = model.with(|info| info.heat.trim().to_owned());
+                    if heat.contains("热度") || heat.contains("榜") || heat.contains("追") {
+                        heat
+                    } else {
+                        format!("{heat}热度")
+                    }
+                })
+            },
+        ))
         .child(
             view()
                 .flex_row()
@@ -324,21 +393,164 @@ pub(crate) fn info(
                 )),
         )
         .child(when(
+            move || model.with(|info| info.highlight.is_none() && !info.tags.is_empty()),
+            move || {
+                dynamic(move || {
+                    let tags = model.with(|info| {
+                        info.tags
+                            .iter()
+                            .map(|tag| tag.trim())
+                            .filter(|tag| !tag.is_empty())
+                            .take(4)
+                            .map(ToOwned::to_owned)
+                            .collect::<Vec<_>>()
+                    });
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .overflow_hidden()
+                        .children(
+                            tags.into_iter().map(|tag| {
+                                crate::features::player::presentation::player_tag_chip(tag)
+                            }),
+                        )
+                })
+            },
+        ))
+        .child(when(
             move || model.with(|info| info.highlight.is_none()),
             move || {
-                crate::features::player::presentation::player_episode_label(move || {
-                    model.with(|info| {
-                        let episode =
-                            tr("player.epShort").replace("{index}", &info.episode.to_string());
-                        if !is_desktop() {
-                            return episode;
-                        }
-                        let total =
-                            tr("player.totalEpisodes").replace("{count}", &info.total.to_string());
-                        format!("{episode} · {total}")
-                    })
-                })
-                .number_of_lines(1)
+                view()
+                    .flex_row()
+                    .items_start()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        crate::features::player::presentation::player_episode_label(move || {
+                            model.with(|info| {
+                                let episode = tr("player.epShort")
+                                    .replace("{index}", &info.episode.to_string());
+                                if !is_desktop() {
+                                    return episode;
+                                }
+                                let total = tr("player.totalEpisodes")
+                                    .replace("{count}", &info.total.to_string());
+                                format!("{episode} · {total}")
+                            })
+                        })
+                        .number_of_lines(1)
+                        .flex_shrink_0()
+                        .py(px(6.0)),
+                    )
+                    .child(when(
+                        move || model.with(|info| !info.description.trim().is_empty()),
+                        move || {
+                            let toggle = move || expanded.update(|open| *open = !*open);
+                            view()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_col()
+                                .gap_1()
+                                .child(when(
+                                    move || !expanded.get(),
+                                    move || {
+                                        view()
+                                            .flex_row()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_1()
+                                        .child(
+                                            crate::features::player::presentation::player_surface()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h(px(32.0))
+                                                .min_h(px(32.0))
+                                                .px_0()
+                                                .py_0()
+                                                .hit_slop(move || EdgeInsets::all(px(8.0)))
+                                                .accessibility_label(move || {
+                                                    Some(SharedString::from(model.with(|info| {
+                                                        info.description.trim().to_owned()
+                                                    })))
+                                                })
+                                                .on_press(toggle)
+                                                .child(
+                                                    text(move || {
+                                                        model.with(|info| {
+                                                            info.description.trim().to_owned()
+                                                        })
+                                                    })
+                                                    .text_sm()
+                                                    .line_height(px(20.0))
+                                                    .min_w_0()
+                                                    .w_full()
+                                                    .number_of_lines(1)
+                                                    .text_color(move || {
+                                                        crate::features::player::presentation::player_ink()
+                                                            .opacity(0.72)
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            crate::features::player::presentation::player_surface()
+                                                .h(px(32.0))
+                                                .min_h(px(32.0))
+                                                .px_1()
+                                                .py_0()
+                                                .hit_slop(move || EdgeInsets::all(px(8.0)))
+                                                .accessibility_label(move || tr("home.expand"))
+                                                .on_press(toggle)
+                                                .child(
+                                                    text(move || tr("home.expand"))
+                                                        .text_sm()
+                                                        .line_height(px(20.0))
+                                                        .font_weight(FontWeight::SEMIBOLD),
+                                                ),
+                                        )
+                                    },
+                                ))
+                                .child(when(expanded, move || {
+                                    view()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            text(move || {
+                                                model
+                                                    .with(|info| info.description.trim().to_owned())
+                                            })
+                                            .text_sm()
+                                            .line_height(px(20.0))
+                                            .number_of_lines(move || if is_desktop() {
+                                                4_u32
+                                            } else {
+                                                6_u32
+                                            })
+                                            .text_color(move || {
+                                                crate::features::player::presentation::player_ink()
+                                                    .opacity(0.82)
+                                            }),
+                                        )
+                                        .child(
+                                            crate::features::player::presentation::player_surface()
+                                                .self_end()
+                                                .h(px(32.0))
+                                                .min_h(px(32.0))
+                                                .px_1()
+                                                .py_0()
+                                                .accessibility_label(move || tr("home.collapse"))
+                                                .on_press(toggle)
+                                                .child(
+                                                    text(move || tr("home.collapse"))
+                                                        .text_sm()
+                                                        .line_height(px(20.0))
+                                                        .font_weight(FontWeight::SEMIBOLD),
+                                                ),
+                                        )
+                                }))
+                        },
+                    ))
             },
         ))
         .child(when(

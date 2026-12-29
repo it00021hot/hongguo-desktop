@@ -61,17 +61,21 @@ fn completed<'a>(
         .find(|t| t.series_id == series_id && t.vid_index == vid_index && t.is_done())
 }
 
+#[cfg(not(windows))]
 fn same_path(selected: &Path, tracked: &Path) -> bool {
-    if selected == tracked {
-        return true;
-    }
-    #[cfg(windows)]
-    if let (Some(a), Some(b)) = (selected.to_str(), tracked.to_str()) {
-        return a.len() == b.len()
-            && a.bytes().zip(b.bytes()).all(|(a, b)| {
-                let separator = |byte| matches!(byte, b'/' | b'\\');
-                a.eq_ignore_ascii_case(&b) || (separator(a) && separator(b))
-            });
-    }
-    false
+    selected == tracked
+}
+
+#[cfg(windows)]
+fn same_path(selected: &Path, tracked: &Path) -> bool {
+    selected == tracked
+        || matches!(
+            (selected.to_str(), tracked.to_str()),
+            (Some(a), Some(b))
+                if a.len() == b.len()
+                    && a.bytes().zip(b.bytes()).all(|(a, b)| {
+                        let separator = |byte| matches!(byte, b'/' | b'\\');
+                        a.eq_ignore_ascii_case(&b) || (separator(a) && separator(b))
+                    })
+        )
 }

@@ -75,12 +75,14 @@ public final class DevActivity extends Activity {
         view.ownSystemBars();
         view.setMediaSessionEnabled(true);
         setContentView(view);
-        // The CLI's launch (its `url` or `package`) is no notification's press: its extras are the CLI's.
-        if (!getIntent().hasExtra("url") && !getIntent().hasExtra("package")) {
-            view.handleNotificationIntent(getIntent());
+        // A recreated activity's intent was handed in already, also by a process that is gone.
+        if (state == null) {
+            // The CLI's launch (its `url` or `package`) is no notification's press: its extras are the CLI's.
+            if (!getIntent().hasExtra("url") && !getIntent().hasExtra("package")) {
+                view.handleNotificationIntent(getIntent());
+            }
+            view.handleUrlSchemeIntent(getIntent());
         }
-        // A recreated activity's intent was handed in already.
-        if (state == null) view.handleUrlSchemeIntent(getIntent());
         String pkg = getIntent().getStringExtra("package");
         if (pkg != null) {
             trust = new NshTrust(new java.io.File(getCacheDir(), "nsh-trust"));
@@ -157,13 +159,13 @@ public final class DevActivity extends Activity {
     }
 
     /** Draw behind the system bars: the app gets them as `safeArea()`. */
-    static void edgeToEdge(Activity activity) {
+    public static void edgeToEdge(Activity activity) {
         WindowSetup.apply(activity);
         systemBars(activity);
     }
 
     /** Dark system bar icons in light mode, light ones in dark mode (the system's, until the app sets its own). */
-    static void systemBars(Activity activity) {
+    public static void systemBars(Activity activity) {
         int night = activity.getResources().getConfiguration().uiMode
                 & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
         systemBars(activity, night == android.content.res.Configuration.UI_MODE_NIGHT_YES);

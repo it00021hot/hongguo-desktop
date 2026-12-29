@@ -243,7 +243,7 @@ pub(super) fn form_dialog(
                         .max_w(percentage(1.0))
                         .max_h(percentage(0.9))
                         .min_h_0()
-                        .p_5()
+                        .p(move || px(if is_desktop() { 20.0 } else { 16.0 }))
                         .rounded(move || theme().radius)
                         .border_1()
                         .border_color(move || theme().border)

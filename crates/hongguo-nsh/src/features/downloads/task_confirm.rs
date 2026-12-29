@@ -77,6 +77,10 @@ pub(super) fn build(
                             })
                             .text_sm()
                             .line_height(px(14.0))
+                            .style_when(
+                                move || !is_desktop(),
+                                |style| style.line_height(px(20.0)).flex_1().min_w(px(0.0)),
+                            )
                             .text_color(move || theme().muted_foreground),
                         ),
                 )

@@ -1,4 +1,3 @@
-use super::mobile_menu::MainMenu;
 use crate::{
     i18n::tr,
     navigation::{Navigation, Route},
@@ -7,14 +6,18 @@ use crate::{
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
-fn control_height() -> Points {
-    px(if is_desktop() {
+fn control_height_value() -> f32 {
+    if is_desktop() {
         32.0
     } else if os() == nsh_core::platform::Os::Ios {
         44.0
     } else {
         48.0
-    })
+    }
+}
+
+fn control_height() -> Points {
+    px(control_height_value())
 }
 
 pub(crate) fn mobile_catalog_header(nav: Navigation, channels: impl IntoElement) -> View {
@@ -23,32 +26,36 @@ pub(crate) fn mobile_catalog_header(nav: Navigation, channels: impl IntoElement)
         .flex_shrink_0()
         .flex_row()
         .items_center()
-        .px_2()
-        .bg(move || theme().background);
+        .pl(px(18.0))
+        .pr_3();
     header = header.style_when(
         move || super::chrome_hidden(nav) || super::PlayerOverlay::comments_open(),
         |style| style.hidden(),
     );
-    if let Some(menu) = MainMenu::current() {
-        header = header.child(menu.trigger().flex_shrink_0());
-    }
     header
         .child(
             scroll().horizontal().flex_1().min_w_0().h_full().child(
                 view()
                     .min_w(percentage(1.0))
                     .h_full()
+                    .flex_row()
                     .items_center()
-                    .justify_center()
+                    .justify_start()
                     .child(channels),
             ),
         )
         .child(
-            ui::controls::surface(ui::ButtonVariant::Quiet)
+            ui::controls::surface_height(ui::ButtonVariant::Quiet, control_height_value())
                 .accessibility_label(move || tr("search.submit"))
+                .flex_shrink_0()
                 .size(control_height())
                 .min_h(control_height())
                 .p_0()
+                .text_color(move || {
+                    theme()
+                        .color("video-controls")
+                        .expect("video controls token")
+                })
                 .child(ui::icon(ui::Icon::Search).size_5())
                 .on_press(move || nav.push(Route::Browse)),
         )
@@ -73,14 +80,27 @@ pub(crate) fn mobile_channel_tab(
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .px_3()
+        .px_1()
         .py_0()
         .relative()
         .rounded(px(0.0))
         .bg(move || theme().background.opacity(0.0))
         .selected(selected)
-        .selected_style(ui::palette::selected_label)
-        .hover(ui::palette::highlighted_label)
+        .selected_style(|style| {
+            style.text_color(move || {
+                theme()
+                    .color("video-controls")
+                    .expect("video controls token")
+            })
+        })
+        .hover(|style| {
+            style.text_color(move || {
+                theme()
+                    .color("video-controls")
+                    .expect("video controls token")
+                    .opacity(0.88)
+            })
+        })
         .active(|style| style.opacity(0.75))
         .focus_visible(crate::ui::palette::keyboard_focus)
         .transition()
@@ -93,9 +113,14 @@ pub(crate) fn mobile_channel_tab(
         })
         .text_color(move || {
             if selected.get() {
-                theme().primary
+                theme()
+                    .color("video-controls")
+                    .expect("video controls token")
             } else {
-                theme().muted_foreground
+                theme()
+                    .color("video-controls")
+                    .expect("video controls token")
+                    .opacity(0.68)
             }
         })
         .child(
@@ -105,16 +130,19 @@ pub(crate) fn mobile_channel_tab(
                 .font_weight(FontWeight::MEDIUM)
                 .number_of_lines(1),
         )
-        .child(
+        .child(when(pending, move || {
             view()
                 .absolute()
                 .bottom_1()
                 .w_4()
                 .h(px(2.0))
                 .rounded_full()
-                .bg(move || theme().primary)
-                .style_when(pending, |style| style.animate_pulse())
+                .bg(move || {
+                    theme()
+                        .color("video-controls")
+                        .expect("video controls token")
+                })
                 .style_when(reduce_motion, |style| style.animate_none())
-                .style_when(move || !selected.get(), |style| style.hidden()),
-        )
+                .animate_pulse()
+        }))
 }

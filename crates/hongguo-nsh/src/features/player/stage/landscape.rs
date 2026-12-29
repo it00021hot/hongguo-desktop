@@ -4,6 +4,7 @@ use nsh_core::prelude::*;
 
 pub(super) fn active() -> bool {
     WindowModes::current().is_some_and(|modes| modes.state().landscape)
+        && window().width.0 > window().height.0
 }
 
 pub(super) fn row(

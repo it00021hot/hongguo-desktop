@@ -185,8 +185,8 @@ impl Picture {
         for matrix in &lists.lists[0] {
             bytes.extend_from_slice(&matrix[..16]);
         }
-        for size in 1..=2 {
-            for matrix in &lists.lists[size] {
+        for matrices in &lists.lists[1..=2] {
+            for matrix in matrices {
                 bytes.extend_from_slice(matrix);
             }
         }

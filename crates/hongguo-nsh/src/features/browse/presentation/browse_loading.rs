@@ -16,15 +16,19 @@ pub(crate) fn browse_loading() -> View {
                 || SKELETON_COUNT,
                 |_| {
                     view()
-                        .gap_2()
+                        .w_full()
+                        .overflow_hidden()
+                        .rounded(radii::card())
                         .child(
                             crate::ui::loading::skeleton()
                                 .w_full()
-                                .aspect_ratio(3.0 / 4.0)
-                                .rounded(radii::card()),
+                                .aspect_ratio(3.0 / 4.0),
                         )
-                        .child(crate::ui::loading::skeleton().h_4().w(percentage(0.75)))
-                        .child(crate::ui::loading::skeleton().h_3().w(percentage(0.5)))
+                        .child(
+                            view()
+                                .py_2()
+                                .child(crate::ui::loading::skeleton().h_4().w(percentage(0.75))),
+                        )
                 },
             )
             .viewport(nsh_core::ListViewport::Parent)
@@ -33,7 +37,7 @@ pub(crate) fn browse_loading() -> View {
             .row_gap(px(16.0))
             .estimated_item_size(move || {
                 let columns = columns.get() as f32;
-                px(((width.get() - (columns - 1.0) * 16.0) / columns).max(0.0) * 4.0 / 3.0 + 44.0)
+                px(((width.get() - (columns - 1.0) * 16.0) / columns).max(0.0) * 4.0 / 3.0 + 37.0)
             }),
         )
 }

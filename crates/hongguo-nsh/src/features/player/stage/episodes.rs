@@ -8,9 +8,10 @@ use nsh_core::{element::ImageSrc, prelude::*};
 pub(super) fn picker(
     state: MenuState,
     busy: Memo<bool>,
+    series: Signal<bool>,
+    group: Signal<usize>,
     action: impl Fn(MenuAction) + Copy + 'static,
 ) -> View {
-    let series = signal(false);
     view()
         .style_when(move || !is_desktop(), |style| style.flex_1().min_h_0())
         .gap_3()
@@ -73,12 +74,17 @@ pub(super) fn picker(
             if series.get() {
                 season_list(state, action)
             } else {
-                grid(state, busy, action)
+                grid(state, busy, group, action)
             }
         }))
 }
 
-fn grid(state: MenuState, busy: Memo<bool>, action: impl Fn(MenuAction) + Copy + 'static) -> View {
+fn grid(
+    state: MenuState,
+    busy: Memo<bool>,
+    group: Signal<usize>,
+    action: impl Fn(MenuAction) + Copy + 'static,
+) -> View {
     let width = signal(0.0_f32);
     let columns = computed(move || {
         if is_desktop() {
@@ -118,10 +124,6 @@ fn grid(state: MenuState, busy: Memo<bool>, action: impl Fn(MenuAction) + Copy +
             );
         }
     });
-    let group = signal(group_for(
-        &state.episodes.get_untracked(),
-        state.current_episode.get_untracked(),
-    ));
     effect(move || {
         group.set(group_for(
             &state.episodes.get(),

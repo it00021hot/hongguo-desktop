@@ -29,8 +29,11 @@ pub(crate) fn creator_chip(data: Memo<CreatorChip>) -> nsh_base::ButtonElement {
         .pr_3()
         .py_1()
         .min_h(px(0.0))
+        .hit_slop(if is_desktop() { 0.0 } else { 6.0 })
         .bg(move || theme().background.opacity(0.0))
         .hover(|style| style.bg(move || theme().accent))
+        .active(|style| style.opacity(0.8))
+        .disabled_style(|style| style.opacity(0.5))
         .focus_visible(crate::ui::palette::keyboard_focus)
         .transition()
         .duration(move || {

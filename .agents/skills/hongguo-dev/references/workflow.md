@@ -4,7 +4,7 @@ NSH 单壳的流程参考；接入与验证的技术细节以 `references/nsh.md
 
 ## 环境准备
 
-- Rust toolchain（MSRV 1.99，edition 2024）及仓库固定 NSH CLI；开发、检查、着色器维护、构建与打包均无需 Node.js/npm。
+- Rust toolchain（MSRV 1.101，edition 2024）及仓库固定 NSH CLI；开发、检查、着色器维护、构建与打包均无需 Node.js/npm。
 - 桌面数据根 `%APPDATA%/guava`（经 `paths::set_shell_data_root("guava")` 钉到
   与其他数据根平级的独立目录，互不嵌套）；移动端用 app 私有目录
   （`set_absolute_data_root`，漏掉这步开库即退）。

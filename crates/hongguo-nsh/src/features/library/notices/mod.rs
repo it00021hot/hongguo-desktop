@@ -162,7 +162,7 @@ pub(super) fn build(session: SessionHandle, nav: Navigation, logged_in: Memo<boo
         .flex_1()
         .min_h_0()
         .p_4()
-        .gap_4()
+        .gap(move || px(if is_desktop() { 16.0 } else { 12.0 }))
         .child(when(
             move || !logged_in.get(),
             move || {
@@ -251,7 +251,9 @@ pub(super) fn build(session: SessionHandle, nav: Navigation, logged_in: Memo<boo
 pub(super) fn tabs(active: Signal<bool>, unread: Memo<usize>) -> View {
     view()
         .flex_row()
-        .gap_2()
+        .items_center()
+        .gap(move || px(if is_desktop() { 8.0 } else { 20.0 }))
+        .style_when(move || !is_desktop(), |style| style.min_h(px(48.0)))
         .child(
             crate::features::library::presentation::personal_tab(move || tr("follow.tabFollows"))
                 .selected(move || !active.get())

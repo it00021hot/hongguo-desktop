@@ -61,8 +61,15 @@ const DESKTOP_SECTIONS: [(&str, Icon, Route); 4] = [
 ];
 
 pub(crate) fn page(nav: Navigation, title: impl IntoReactive<SharedString> + Clone) -> NavPage {
+    let header_extent = if is_desktop() {
+        28.0
+    } else if os() == nsh_core::platform::Os::Ios {
+        44.0
+    } else {
+        48.0
+    };
     let header = view()
-        .h_11()
+        .h(px(if is_desktop() { 44.0 } else { header_extent }))
         .flex_row()
         .items_center()
         .gap_3()
@@ -71,10 +78,10 @@ pub(crate) fn page(nav: Navigation, title: impl IntoReactive<SharedString> + Clo
         .child(when(
             move || nav.can_back(),
             move || {
-                crate::ui::controls::surface(ButtonVariant::Quiet)
+                crate::ui::controls::surface_height(ButtonVariant::Quiet, header_extent)
                     .accessibility_label(move || tr("nav.back"))
-                    .min_h(px(28.0))
-                    .size(px(28.0))
+                    .size(px(header_extent))
+                    .min_h(px(header_extent))
                     .p_0()
                     .child(icon(Icon::Back))
                     .on_press(move || nav.back())
@@ -83,6 +90,7 @@ pub(crate) fn page(nav: Navigation, title: impl IntoReactive<SharedString> + Clo
         .child(
             text(title.clone())
                 .text_sm()
+                .style_when(move || !is_desktop(), |style| style.text_lg())
                 .font_weight(FontWeight::MEDIUM),
         );
     let page = nsh_base::nav_page()
@@ -143,19 +151,45 @@ pub(crate) fn sections(nav: Navigation) -> View {
         os(),
         nsh_core::platform::Os::Ios | nsh_core::platform::Os::Android
     ) {
+        let overlay = computed(move || mobile_home_overlay(nav));
         return view()
             .flex_shrink_0()
-            .child(
-                crate::ui::tabs::mobile_navigation().children(MOBILE_SECTIONS.iter().map(|item| {
-                    let selected = item.route.clone();
-                    let destination = item.route.clone();
-                    crate::ui::tabs::mobile_navigation_item(move || tr(item.title))
-                        .selected(move || grouped::primary(nav.section()) == selected)
-                        .on_press(move || nav.push(destination.clone()))
-                })),
-            );
+            .style_when(overlay, |style| {
+                style.absolute().left_0().right_0().bottom_0().z_index(40)
+            })
+            .child(dynamic(move || mobile_sections_tabs(nav, overlay.get())));
     }
     sidebar(nav, sidebar_preferences::collapsed())
+}
+
+fn mobile_sections_tabs(nav: Navigation, immersive: bool) -> nsh_base::TabsElement {
+    let tabs = if immersive {
+        crate::ui::tabs::mobile_navigation_immersive()
+    } else {
+        crate::ui::tabs::mobile_navigation()
+    };
+    tabs.children(MOBILE_SECTIONS.iter().map(move |item| {
+        let selected = item.route.clone();
+        let destination = item.route.clone();
+        let tab = if immersive {
+            crate::ui::tabs::mobile_navigation_item_immersive(move || tr(item.title))
+        } else {
+            crate::ui::tabs::mobile_navigation_item(move || tr(item.title))
+        };
+        tab.selected(move || grouped::primary(nav.section()) == selected)
+            .on_press(move || nav.push(destination.clone()))
+    }))
+}
+
+fn mobile_home_overlay(nav: Navigation) -> bool {
+    !is_desktop()
+        && matches!(
+            os(),
+            nsh_core::platform::Os::Ios | nsh_core::platform::Os::Android
+        )
+        && nav
+            .routes()
+            .with(|routes| routes.last() == Some(&Route::Catalog))
 }
 
 pub(crate) fn shell_with_theme(
@@ -174,6 +208,7 @@ pub(crate) fn shell_with_theme(
         provide_context(preferences);
         return view()
             .flex_1()
+            .relative()
             .pb(move || {
                 if mobile_tabs_visible(nav) {
                     px(0.0)
@@ -483,7 +518,7 @@ fn portrait_mode(nav: Navigation) -> bool {
         && crate::window_modes::WindowModes::current()
             .is_some_and(|modes| modes.state().mode == crate::window_modes::Mode::Portrait)
 }
-fn chrome_hidden(nav: Navigation) -> bool {
+pub(crate) fn chrome_hidden(nav: Navigation) -> bool {
     player_surface(nav)
         && crate::window_modes::WindowModes::current().is_some_and(|modes| {
             let state = modes.state();

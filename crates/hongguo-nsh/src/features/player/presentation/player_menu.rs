@@ -191,6 +191,7 @@ pub(crate) fn player_episode_sheet(
     open: impl IntoReactive<bool>,
     change: impl Fn(bool) + 'static,
     return_focus: ElementRef,
+    height: Memo<f32>,
     content: impl Fn() -> View + 'static,
 ) -> View {
     let open = open.into_reactive();
@@ -201,6 +202,26 @@ pub(crate) fn player_episode_sheet(
         change,
         computed(move || crate::i18n::tr("player.episodes")),
         return_focus,
+        Some(height),
+        content,
+    )
+}
+
+pub(crate) fn player_enhancement_sheet(
+    open: impl IntoReactive<bool>,
+    change: impl Fn(bool) + 'static,
+    return_focus: ElementRef,
+    content: impl Fn() -> View + 'static,
+) -> View {
+    let open = open.into_reactive();
+    let open = computed(move || open.get());
+    let change = stored(Box::new(change) as Box<dyn Fn(bool)>);
+    bottom_panel(
+        open,
+        change,
+        computed(move || crate::i18n::tr("player.enhanceSettings")),
+        return_focus,
+        None,
         content,
     )
 }
@@ -306,7 +327,14 @@ fn panel(
                 .element_ref(&trigger_ref)
                 .on_press(move || change.with(|change| change(true))),
         )
-        .child(bottom_panel(open, change, title, trigger_ref, content))
+        .child(bottom_panel(
+            open,
+            change,
+            title,
+            trigger_ref,
+            None,
+            content,
+        ))
 }
 
 fn bottom_panel(
@@ -314,6 +342,7 @@ fn bottom_panel(
     change: Stored<Box<dyn Fn(bool)>>,
     title: Memo<SharedString>,
     return_focus: ElementRef,
+    height: Option<Memo<f32>>,
     content: impl Fn() -> View + 'static,
 ) -> View {
     view().flex_shrink_0().child(
@@ -331,14 +360,16 @@ fn bottom_panel(
             .popup_style(|style| {
                 player_popup::surface(style)
                     .w(move || window().width)
-                    .h(move || px(window().height.0 * 0.72))
+                    .h(move || px(height.map_or(window().height.0 * 0.72, |height| height.get())))
                     .rounded(radii::card())
             })
             .child(dynamic(move || {
                 view()
                     .flex_1()
                     .gap_3()
-                    .p_4()
+                    .pt_4()
+                    .pl_safe_area_plus(px(16.0))
+                    .pr_safe_area_plus(px(16.0))
                     .pb_safe_area_plus(px(16.0))
                     .child(
                         view()
@@ -348,6 +379,7 @@ fn bottom_panel(
                             .child(
                                 text(move || title.get())
                                     .text_sm()
+                                    .style_when(move || !is_desktop(), |style| style.text_base())
                                     .font_weight(FontWeight::SEMIBOLD),
                             )
                             .child(

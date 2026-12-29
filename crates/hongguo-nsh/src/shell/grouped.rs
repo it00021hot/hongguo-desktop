@@ -90,6 +90,7 @@ pub(crate) fn header(nav: Navigation) -> View {
                                 )
                                 .accessibility_label(move || tr("nav.settings.title"))
                                 .style_when(move || !is_desktop(), |style| style.size_12().p_0())
+                                .hit_slop(EdgeInsets::default())
                                 .child(when(move || !is_desktop(), || ui::icon(ui::Icon::Settings)))
                                 .on_press(move || nav.push(Route::Settings)),
                             ),

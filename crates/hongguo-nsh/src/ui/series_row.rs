@@ -24,6 +24,7 @@ pub(crate) fn series_row(
         .items_center()
         .gap_4()
         .p_3()
+        .style_when(move || !is_desktop(), |style| style.gap_3().p(px(10.0)))
         .rounded(radii::card())
         .border_1()
         .border_color(move || theme().border)
@@ -43,7 +44,7 @@ pub(crate) fn series_row(
         .child(
             view()
                 .relative()
-                .w_20()
+                .w(move || px(if is_desktop() { 80.0 } else { 72.0 }))
                 .flex_shrink_0()
                 .aspect_ratio(3.0 / 4.0)
                 .rounded(move || theme().radius)

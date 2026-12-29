@@ -32,10 +32,20 @@ final class PixelOutput {
     private final PixelPresentationGate presentation = new PixelPresentationGate();
     private final Runnable presentationDeadline = this::presentationTimedOut;
     private void presentationTimedOut() {
-        if (presentation.pending()) {
-            presentation.clear();
-            playback.error("gpuFailed", "The output surface did not confirm its exact presentation token");
+        if (!presentation.pending()) return;
+        if (frames != null && frames.getSurfaceTexture() != null)
+            acknowledge(frames.getSurfaceTexture());
+        if (!presentation.pending()) return;
+        if (playback.active() && hdr != null) {
+            // HDR 输出未在期限内得到确认：退回 SDR TextureView 并重新驱动播放，避免有声无画。
+            useSdr();
+            playback.reapplyControls();
+            return;
         }
+        presentation.clear();
+        // A covered/inactive page no longer presents frames; its stale token is not a playback failure.
+        if (playback.active())
+            playback.error("gpuFailed", "The output surface did not confirm its exact presentation token");
     }
 
     PixelOutput(PixelPlayback playback) {
@@ -79,12 +89,16 @@ final class PixelOutput {
             }
             return;
         }
-        floatingRequested = capabilityPeak() > 0f;
-        float peak = hdrPeak();
-        if (peak > 0f) { prepareHdr(peak); return; }
+        // 默认走 SDR TextureView；HDR SurfaceView 只在源帧确认为 HDR 后升级，
+        // 避免仅有 HDR 能力的机型把 SDR 片源送进线性 HDR 输出造成有声音无画面。
+        floatingRequested = false;
         prepareSdr();
     }
     private float hdrPeak() {
+        // 官方 7.5.1.32 的 TTMediaPlayer 依据解码帧 color transfer/primaries/range 设置
+        // Surface/Texture 的 data space（native 日志 convert dataSpace ...），并对
+        // SDR2HDR/HDR2SDR 分路处理；不是看到 HDR 屏就把所有片源送入 HDR 输出。
+        // 这里同样先走 SDR，只有 Rust 根据实际帧元数据回报 source_hdr=true 才升级。
         return SurfaceComposition.supports(root) ? capabilityPeak() : 0f;
     }
     private float capabilityPeak() {
@@ -136,6 +150,7 @@ final class PixelOutput {
             frames = null;
             root.removeView(previous);
         }
+        floatingRequested = true;
         prepareHdr(peak);
     }
     private void useSdr(boolean permanent) {
@@ -189,6 +204,7 @@ final class PixelOutput {
     }
     private void viewport(Surface surface, int width, int height, float peak) {
         surfaceVersion = playback.owner.viewport(surface, width, height, peak, floatingRequested);
+        playback.handler.removeCallbacks(presentationDeadline);
         presentation.surfaceChanged(surfaceVersion);
     }
     void submitted(long outputVersion, long token, boolean swapSucceeded, Runnable presented) {
@@ -199,7 +215,10 @@ final class PixelOutput {
                 && playback.active() && presentation.windowSubmitted(playback.generation, token, swapSucceeded)) return;
         SurfaceTexture texture = frames == null ? null : frames.getSurfaceTexture();
         if (texture != null) acknowledge(texture);
-        if (presentation.pending()) playback.handler.postDelayed(presentationDeadline, 3_000);
+        if (presentation.pending()) {
+            playback.handler.postDelayed(presentationDeadline, 3_000);
+            playback.ensurePresentationPulse();
+        }
     }
     private void acknowledge(SurfaceTexture texture) {
         if (presentation.updated(playback.generation, texture.getTimestamp()))
@@ -212,6 +231,7 @@ final class PixelOutput {
         if (presentation.pending() && frames != null && frames.getSurfaceTexture() != null)
             acknowledge(frames.getSurfaceTexture());
     }
+    boolean presentationPending() { return presentation.pending(); }
     private void reconcileComposition() {
         if (released || !playback.prepared) return;
         if (hdr != null && !SurfaceComposition.supports(root)) { useSdr(false); return; }

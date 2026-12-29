@@ -117,6 +117,14 @@ impl Kind {
             Self::Reservations => "reservation.empty",
         }
     }
+    fn login_required(self) -> &'static str {
+        match self {
+            Self::Follows => "follow.loginRequired",
+            Self::Collections => "collections.loginRequired",
+            Self::Liked => "liked.loginRequired",
+            Self::Reservations => "reservation.loginRequired",
+        }
+    }
 }
 
 pub(crate) fn page(session: SessionHandle, nav: Navigation, kind: Kind) -> View {
@@ -145,7 +153,8 @@ pub(crate) fn page(session: SessionHandle, nav: Navigation, kind: Kind) -> View 
                 view()
                     .p_4()
                     .gap_3()
-                    .child(ui::status(move || tr("settings.loginPrompt")))
+                    .style_when(move || !is_desktop(), |style| style.items_center().py_12())
+                    .child(ui::status(move || tr(kind.login_required())))
                     .child(
                         ui::button(move || tr("settings.loginAction"), ButtonVariant::Primary)
                             .on_press(move || nav.push(Route::Account)),
@@ -369,11 +378,13 @@ fn content(
                 .flex_1()
                 .min_h_0()
                 .gap(move || {
-                    px(if matches!(kind, Kind::Collections | Kind::Liked) {
-                        12.0
-                    } else {
-                        16.0
-                    })
+                    px(
+                        if !is_desktop() || matches!(kind, Kind::Collections | Kind::Liked) {
+                            12.0
+                        } else {
+                            16.0
+                        },
+                    )
                 })
                 .child(dynamic(move || {
                     let CollectionFolder::Official(id) = collection_folder.get() else {

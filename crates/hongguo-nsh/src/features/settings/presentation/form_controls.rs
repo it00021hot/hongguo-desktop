@@ -93,8 +93,8 @@ pub(crate) fn form_card(title: impl IntoReactive<SharedString>) -> View {
 
 pub(crate) fn form_surface(header: impl IntoElement) -> View {
     view()
-        .gap_6()
-        .p_6()
+        .gap(move || px(if is_desktop() { 24.0 } else { 16.0 }))
+        .p(move || px(if is_desktop() { 24.0 } else { 16.0 }))
         .bg(move || theme().card)
         .rounded(radii::card)
         .border_1()

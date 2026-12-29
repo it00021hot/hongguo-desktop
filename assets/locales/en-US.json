@@ -89,6 +89,7 @@
     "searchFailed": "Search failed",
     "downloadedBadge": "{count} downloaded",
     "totalCount": "{total} titles",
+    "loadedCount": "{count} loaded",
     "loadMore": "Page {page} / {total}",
     "fGenre": "Genre",
     "fTheme": "Theme",
@@ -831,6 +832,9 @@
     "empty": "The feed is empty right now",
     "tabFeed": "For You",
     "tabFollowing": "Following",
+    "followLogin": "Sign in to see the series you follow",
+    "expand": "Expand",
+    "collapse": "Collapse",
     "tabComic": "Anime",
     "tabHuman": "Live-action"
   },
@@ -888,6 +892,7 @@
     "batchRemoveTitle": "Remove selected from bookshelf?"
   },
   "liked": {
+    "loginRequired": "Sign in to view your likes (synced with the official app)",
     "loadFailed": "Failed to load likes",
     "empty": "No likes yet",
     "emptyHint": "Videos you ❤ in the feed will show up here",

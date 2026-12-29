@@ -2,9 +2,9 @@
 
 Source: https://github.com/longbridge/nsh
 
-Release: v0.11.0
+Release: v0.11.1
 
-Commit: 02c8f4fbae450c705340178e1ce34e49a44961c8
+Commit: 9b9260cd8ce04e797729e424c6188f79715bce85
 
 The source snapshot keeps all upstream crates, workspace metadata and licenses,
 compile-time fixtures, and workspace member examples. The website and unrelated
@@ -68,13 +68,9 @@ that message is retained. The local `ComponentContext::window_hwnd` also
 continues to expose the hosting app window to nonvisual components without
 requiring `placed()` reparenting.
 
-On Android API 26–29, the bottom safe-area and native tab-bar insets are capped by the stable system-bar
-inset. The legacy system-window inset also includes the IME during `adjustResize`;
-using it as a safe area gives the native tab bar a keyboard-sized bottom padding.
-The legacy system-window inset above the stable bottom inset also supplies the IME height.
-Keyboard overlap is reduced by the space below the embedded view, so resized windows do not
-receive duplicate keyboard padding, while fullscreen windows can use the same keyboard
-environment and padding APIs as Android 11+. Remove this patch when upstream reports legacy IME overlap.
+On Android API 26–29, legacy navigation-bar and IME inset handling now comes from upstream v0.11.1
+(`SafeInsets.navigationBar`, `SafeInsets.keyboard`, and `SafeInsets.from(View, WindowInsets)`),
+so the local Android inset patch is retired.
 
 The pinned CLI supports an embedding application's `nativeHost` configuration:
 `build` and `stage` are argument arrays, and `hosts` maps a target to its native
@@ -83,7 +79,7 @@ directory; staging runs before desktop archives or Apple signing. Android uses
 the supplied dex/library directory and its optional manifest/resources/assets, while
 NSH still assembles, aligns and signs APK/AAB output. `android.activity` selects
 the embedding activity. Missing outputs or ABIs are fatal. This project-specific
-extension is not part of upstream 0.11.0; users must build this CLI. It preserves
+extension is not part of upstream 0.11.1; users must build this CLI. It preserves
 custom JNI components and static-codec relinking without maintaining a second
 packager or production signing pipeline. `android.abis` supplies the default ABI
 list and `nativeHost.displayNames` holds localized product names; UI catalogs and
@@ -107,3 +103,10 @@ Windows pointer presses release a control's keyboard focus when they land on
 plain content outside it and clear the focus recorded for that window. Text
 selection and hosted editors retain their pointer handling. The macOS focus
 patch is retired in favor of NSH 0.11's selection and focus handling.
+
+The custom Android standalone host uses public entry points for NSH's own
+`AppActivity` system-bar setup: `DevActivity::{edgeToEdge, systemBars}` and
+`NshView::{useStandaloneLimits, ownSystemBars, refreshSystemBars}`. This keeps
+in-app and system appearance changes in sync for the status and navigation bars
+while retaining the app's custom Android components. Remove these bridges when
+upstream exposes equivalent public hooks for a custom standalone host.

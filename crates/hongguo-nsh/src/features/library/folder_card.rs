@@ -54,6 +54,8 @@ pub(super) fn card(
                                 })
                             })
                             .font_weight(FontWeight::SEMIBOLD)
+                            .flex_1()
+                            .min_w(px(0.0))
                             .number_of_lines(1),
                         )
                         .child(
@@ -61,6 +63,7 @@ pub(super) fn card(
                                 folder.with(|f| f.as_ref().map(summary).unwrap_or_default())
                             })
                             .text_xs()
+                            .flex_shrink_0()
                             .text_color(move || theme().muted_foreground),
                         ),
                 )

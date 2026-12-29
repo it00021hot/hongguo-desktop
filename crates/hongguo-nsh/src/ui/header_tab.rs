@@ -2,10 +2,18 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 pub(crate) fn header_tab(label: impl IntoReactive<SharedString>) -> nsh_base::ButtonElement {
+    let height = move || {
+        px(if is_desktop() {
+            24.0
+        } else if os() == nsh_core::platform::Os::Ios {
+            44.0
+        } else {
+            48.0
+        })
+    };
     nsh_base::button()
-        .min_h(px(24.0))
-        .h_6()
-        .px_3()
+        .min_h(height)
+        .px(move || px(if is_desktop() { 12.0 } else { 16.0 }))
         .py_1()
         .rounded_full()
         .items_center()
@@ -27,7 +35,8 @@ pub(crate) fn header_tab(label: impl IntoReactive<SharedString>) -> nsh_base::Bu
         .child(
             text(label)
                 .text_xs()
-                .line_height(px(16.0))
+                .style_when(move || !is_desktop(), |style| style.text_base())
+                .line_height(move || px(if is_desktop() { 16.0 } else { 20.0 }))
                 .font_weight(FontWeight::NORMAL),
         )
 }

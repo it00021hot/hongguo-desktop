@@ -99,6 +99,24 @@ pub(crate) fn recommend_feed_entry(raw: &Value) -> Option<crate::discover::FeedI
             })
         })
         .unwrap_or_default();
+    let description = [det, video, Some(raw)]
+        .into_iter()
+        .flatten()
+        .find_map(|source| {
+            ["series_intro", "video_desc", "abstract"]
+                .into_iter()
+                .find_map(|key| {
+                    source
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(|text| {
+                            text.trim_matches(|ch: char| ch == '\u{feff}' || ch.is_whitespace())
+                        })
+                        .filter(|text| !text.is_empty())
+                })
+        })
+        .unwrap_or("")
+        .to_string();
     Some(crate::discover::FeedItem {
         series_id,
         highlight,
@@ -170,6 +188,7 @@ pub(crate) fn recommend_feed_entry(raw: &Value) -> Option<crate::discover::FeedI
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
+        description,
         content_type: det
             .and_then(|d| d.get("content_type"))
             .and_then(Value::as_i64)

@@ -38,7 +38,7 @@ pub(crate) fn follow_notices(
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap(move || px(if is_desktop() { 8.0 } else { 20.0 }))
                 .child(tabs)
                 .child(
                     view()
@@ -46,7 +46,7 @@ pub(crate) fn follow_notices(
                         .flex_wrap()
                         .items_center()
                         .justify_end()
-                        .gap_2()
+                        .gap(move || px(if is_desktop() { 8.0 } else { 16.0 }))
                         .ml(auto())
                         .child(
                             crate::features::library::presentation::library_check(

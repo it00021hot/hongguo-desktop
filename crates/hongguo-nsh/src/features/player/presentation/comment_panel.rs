@@ -86,8 +86,11 @@ pub(crate) fn comment_panel(
                 .backdrop_style(|style| style.bg(move || theme().background.opacity(0.0)))
                 .popup_style(|style| {
                     style
+                        .w(move || window().width)
                         .h(move || px(window().height.0 * MOBILE_HEIGHT_RATIO))
+                        .rounded_t(px(16.0))
                         .bg(move || theme().card)
+                        .text_color(move || theme().foreground)
                 })
             },
         ))

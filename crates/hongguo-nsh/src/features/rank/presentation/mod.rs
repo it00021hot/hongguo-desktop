@@ -98,34 +98,93 @@ pub(super) fn content(
                         .min_w(px(0.0))
                         .min_h(px(0.0))
                         .gap_2()
+                        .child(dynamic(move || {
+                            if !is_desktop() {
+                                view()
+                                    .flex_shrink_0()
+                                    .px_4()
+                                    .pt_2()
+                                    .gap_2()
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w(px(0.0))
+                                            .child(
+                                                text(move || {
+                                                    current
+                                                        .get()
+                                                        .map(|sub| sub.name)
+                                                        .unwrap_or_default()
+                                                })
+                                                .text_sm()
+                                                .font_weight(FontWeight::NORMAL)
+                                                .flex_shrink_0(),
+                                            )
+                                            .child(
+                                                text(move || {
+                                                    current
+                                                        .get()
+                                                        .map(|sub| sub.description)
+                                                        .unwrap_or_default()
+                                                })
+                                                .text_xs()
+                                                .font_weight(FontWeight::NORMAL)
+                                                .text_color(move || {
+                                                    nsh_base::theme().muted_foreground
+                                                })
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .number_of_lines(1),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(control(current, query, Kind::Month))
+                                            .child(control(current, query, Kind::Total)),
+                                    )
+                            } else {
+                                view()
+                                    .h_8()
+                                    .flex_shrink_0()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        text(move || {
+                                            current.get().map(|sub| sub.name).unwrap_or_default()
+                                        })
+                                        .text_sm()
+                                        .font_weight(FontWeight::NORMAL),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            current
+                                                .get()
+                                                .map(|sub| sub.description)
+                                                .unwrap_or_default()
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_color(move || nsh_base::theme().muted_foreground)
+                                        .flex_1()
+                                        .number_of_lines(1),
+                                    )
+                                    .child(control(current, query, Kind::Month))
+                                    .child(control(current, query, Kind::Total))
+                            }
+                        }))
                         .child(
                             view()
-                                .h_8()
-                                .flex_shrink_0()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    text(move || {
-                                        current.get().map(|sub| sub.name).unwrap_or_default()
-                                    })
-                                    .text_sm()
-                                    .font_weight(FontWeight::NORMAL),
-                                )
-                                .child(
-                                    text(move || {
-                                        current.get().map(|sub| sub.description).unwrap_or_default()
-                                    })
-                                    .text_xs()
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_color(move || nsh_base::theme().muted_foreground)
-                                    .flex_1()
-                                    .number_of_lines(1),
-                                )
-                                .child(control(current, query, Kind::Month))
-                                .child(control(current, query, Kind::Total)),
-                        )
-                        .child(rows),
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .style_when(move || !is_desktop(), |style| style.px_4())
+                                .child(rows),
+                        ),
                 ),
         )
 }
@@ -160,9 +219,12 @@ fn sub_lists(tabs: Memo<Vec<RankTab>>, query: Signal<Query>, compact: bool) -> S
         viewport = viewport
             .horizontal()
             .w_full()
-            .h(px(if is_desktop() { 40.0 } else { 52.0 }))
+            .h(px(if is_desktop() { 40.0 } else { 60.0 }))
             .pb_1();
         content = content.flex_row();
+        if !is_desktop() {
+            content = content.h(px(56.0)).items_center().px_4();
+        }
     } else {
         viewport = viewport.w(px(144.0)).h_full();
         content = content.w_full();
@@ -201,6 +263,43 @@ fn sub_lists(tabs: Memo<Vec<RankTab>>, query: Signal<Query>, compact: bool) -> S
 }
 
 fn content_tabs(tabs: Memo<Vec<RankTab>>, query: Signal<Query>) -> View {
+    if !is_desktop() {
+        return view().flex_shrink_0().w_full().child(
+            scroll().horizontal().w_full().h(px(48.0)).child(
+                view()
+                    .px_4()
+                    .h(px(48.0))
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(each(
+                        move || tabs.get(),
+                        |tab: &RankTab| tab.id.clone(),
+                        move |tab, _| {
+                            ui::header_tab(move || SharedString::from(tab.get().name))
+                                .selected(move || {
+                                    query.with(|q| q.tab == tab.with(|tab| tab.id.clone()))
+                                })
+                                .flex_shrink_0()
+                                .on_press(move || {
+                                    let tab = tab.get_untracked();
+                                    query.update(|q| {
+                                        q.tab = tab.id;
+                                        q.sub = tab
+                                            .subs
+                                            .first()
+                                            .map(|sub| sub.id.clone())
+                                            .unwrap_or_default();
+                                        q.panel.clear();
+                                        q.background.clear();
+                                        q.reset_paging();
+                                    });
+                                })
+                        },
+                    )),
+            ),
+        );
+    }
     view()
         .flex_row()
         .items_center()

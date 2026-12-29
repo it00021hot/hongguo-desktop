@@ -95,6 +95,16 @@ fn presenter(
                 selected.set(parsed.into_iter().collect());
             }
         };
+        let presets = || {
+            vec![
+                ("download.selectAll", range::Preset::All, true),
+                ("download.invert", range::Preset::Invert, true),
+                ("download.clear", range::Preset::Clear, true),
+                ("download.first10", range::Preset::FirstTen, false),
+                ("download.first30", range::Preset::FirstThirty, false),
+                ("download.last30", range::Preset::LastThirty, false),
+            ]
+        };
         view()
             .gap_4()
             .child(
@@ -112,38 +122,65 @@ fn presenter(
                                 move || selected.with(BTreeSet::len),
                             )),
                     )
-                    .child(view().flex_row().flex_wrap().gap_2().child(each(
-                        || {
-                            vec![
-                                ("download.selectAll", range::Preset::All, true),
-                                ("download.invert", range::Preset::Invert, true),
-                                ("download.clear", range::Preset::Clear, true),
-                                ("download.first10", range::Preset::FirstTen, false),
-                                ("download.first30", range::Preset::FirstThirty, false),
-                                ("download.last30", range::Preset::LastThirty, false),
-                            ]
-                        },
-                        |item| item.0,
-                        move |item, _| {
-                            let (label, preset, outline) = item.get_untracked();
-                            crate::features::player::presentation::download_quick(
-                                move || tr(label),
-                                outline,
-                            )
-                            .disabled(busy)
-                            .on_press(move || {
-                                target.with(|target| {
-                                    if let Some(target) = target {
-                                        selected.set(range::preset(
-                                            preset,
-                                            &target.indices,
-                                            &selected.get_untracked(),
-                                        ));
-                                    }
+                    .child(when(is_desktop, move || {
+                        view().flex_row().flex_wrap().gap_2().child(each(
+                            presets,
+                            |item| item.0,
+                            move |item, _| {
+                                let (label, preset, outline) = item.get_untracked();
+                                crate::features::player::presentation::download_quick(
+                                    move || tr(label),
+                                    outline,
+                                )
+                                .disabled(busy)
+                                .on_press(move || {
+                                    target.with(|target| {
+                                        if let Some(target) = target {
+                                            selected.set(range::preset(
+                                                preset,
+                                                &target.indices,
+                                                &selected.get_untracked(),
+                                            ));
+                                        }
+                                    })
                                 })
-                            })
+                            },
+                        ))
+                    }))
+                    .child(when(
+                        move || !is_desktop(),
+                        move || {
+                            scroll()
+                                .horizontal()
+                                .child(view().flex_row().gap_2().child(each(
+                                    presets,
+                                    |item| item.0,
+                                    move |item, _| {
+                                        let (label, preset, outline) = item.get_untracked();
+                                        view().flex_shrink_0().child(
+                                            crate::features::player::presentation::download_quick(
+                                                move || tr(label),
+                                                outline,
+                                            )
+                                            .disabled(busy)
+                                            .on_press(
+                                                move || {
+                                                    target.with(|target| {
+                                                        if let Some(target) = target {
+                                                            selected.set(range::preset(
+                                                                preset,
+                                                                &target.indices,
+                                                                &selected.get_untracked(),
+                                                            ));
+                                                        }
+                                                    })
+                                                },
+                                            ),
+                                        )
+                                    },
+                                )))
                         },
-                    )))
+                    ))
                     .child(
                         view()
                             .gap_1p5()
@@ -197,32 +234,47 @@ fn presenter(
                     )
                     .child(
                         crate::features::player::presentation::download_grid().child(
-                            view().grid().grid_cols(8_u16).gap_1().child(each(
-                                move || {
-                                    target.with(|target| {
-                                        target
-                                            .as_ref()
-                                            .map(|target| target.indices.clone())
-                                            .unwrap_or_default()
-                                    })
-                                },
-                                |index| *index,
-                                move |index, _| {
-                                    let index = index.get_untracked();
-                                    crate::features::player::presentation::download_episode(
-                                        index,
-                                        move || selected.with(|selected| selected.contains(&index)),
-                                    )
-                                    .disabled(busy)
-                                    .on_press(move || {
-                                        selected.update(|selected| {
-                                            if !selected.remove(&index) {
-                                                selected.insert(index);
-                                            }
+                            view()
+                                .grid()
+                                .grid_cols(move || {
+                                    if is_desktop() {
+                                        8_u16
+                                    } else {
+                                        let inner = (window().width.0 - 50.0).max(0.0);
+                                        (((inner + 8.0) / 56.0).floor().clamp(1.0, 8.0)) as u16
+                                    }
+                                })
+                                .gap(move || px(if is_desktop() { 4.0 } else { 8.0 }))
+                                .child(each(
+                                    move || {
+                                        target.with(|target| {
+                                            target
+                                                .as_ref()
+                                                .map(|target| target.indices.clone())
+                                                .unwrap_or_default()
                                         })
-                                    })
-                                },
-                            )),
+                                    },
+                                    |index| *index,
+                                    move |index, _| {
+                                        let index = index.get_untracked();
+                                        crate::features::player::presentation::download_episode(
+                                            index,
+                                            move || {
+                                                selected.with(|selected| selected.contains(&index))
+                                            },
+                                        )
+                                        .disabled(busy)
+                                        .on_press(
+                                            move || {
+                                                selected.update(|selected| {
+                                                    if !selected.remove(&index) {
+                                                        selected.insert(index);
+                                                    }
+                                                })
+                                            },
+                                        )
+                                    },
+                                )),
                         ),
                     ),
             )
