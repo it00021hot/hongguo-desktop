@@ -23,26 +23,46 @@ pub(super) fn form(state: State, dispatch: impl Fn(Action) + Copy + 'static) -> 
                         view()
                             .gap_3()
                             .child(label("settings.loginAreaLabel"))
-                            .child(scroll().horizontal().flex_row().gap_2().child(
-                                view().flex_row().gap_2().children(
-                                    model::REGIONS.into_iter().enumerate().map(
-                                        |(index, (code, _))| {
-                                            ui::controls::compact_button(
-                                                SharedString::from(format!("+{code}")),
-                                                ui::ButtonVariant::Secondary,
-                                            )
-                                            .selected(move || state.region.get() == index)
-                                            .on_press(
-                                                move || {
-                                                    state.region.set(index);
-                                                    state.code.set(String::new());
-                                                    state.feedback.set(SharedString::default());
-                                                },
-                                            )
-                                        },
-                                    ),
+                            .child(
+                                ui::select(
+                                    move || tr("settings.loginAreaLabel"),
+                                    || {
+                                        model::regions()
+                                            .iter()
+                                            .map(|region| {
+                                                let label = SharedString::from(format!(
+                                                    "+{} {}",
+                                                    region.code, region.name
+                                                ));
+                                                ui::SelectOption::new(label.clone(), label)
+                                            })
+                                            .collect::<Vec<_>>()
+                                    },
+                                    move || {
+                                        model::regions().get(state.region.get()).map(|region| {
+                                            SharedString::from(format!(
+                                                "+{} {}",
+                                                region.code, region.name
+                                            ))
+                                        })
+                                    },
+                                )
+                                .on_change(
+                                    move |value: &Option<SharedString>| {
+                                        if let Some(value) = value
+                                            && let Some(index) =
+                                                model::regions().iter().position(|region| {
+                                                    format!("+{} {}", region.code, region.name)
+                                                        == value.as_ref()
+                                                })
+                                        {
+                                            state.region.set(index);
+                                            state.code.set(String::new());
+                                            state.feedback.set(SharedString::default());
+                                        }
+                                    },
                                 ),
-                            ))
+                            )
                             .child(label("settings.loginMobilePlaceholder"))
                             .child(
                                 crate::features::settings::presentation::login_input(move || {

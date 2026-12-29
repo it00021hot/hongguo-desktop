@@ -26,10 +26,15 @@ pub(crate) fn mobile_catalog_header(nav: Navigation, channels: impl IntoElement)
         .flex_shrink_0()
         .flex_row()
         .items_center()
-        .pl(px(18.0))
+        // 与右侧「搜索按钮 48dp + 右边距 12dp」对称，频道组才真正按整屏中线居中。
+        .pl(px(60.0))
         .pr_3();
     header = header.style_when(
-        move || super::chrome_hidden(nav) || super::PlayerOverlay::comments_open(),
+        move || {
+            super::chrome_hidden(nav)
+                || super::PlayerOverlay::comments_open()
+                || super::PlayerOverlay::binge()
+        },
         |style| style.hidden(),
     );
     header

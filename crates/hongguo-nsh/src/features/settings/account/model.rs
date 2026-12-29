@@ -1,13 +1,66 @@
 use std::collections::BTreeMap;
 
 pub(super) const MOBILE_LENGTH: usize = 11;
-/// 官方 `account_x_area_code.json` 的 Common 区号列表。
-pub(super) const REGIONS: [(&str, &str); 4] = [
-    ("86", "中国大陆"),
-    ("852", "中国香港"),
-    ("853", "中国澳门"),
-    ("886", "中国台湾"),
-];
+#[derive(Clone, Debug)]
+pub(super) struct Region {
+    pub(super) code: String,
+    pub(super) name: String,
+}
+
+/// 官方 7.5.1.32 APK 的 `assets/account_x_area_code.json`，Common 优先、其余按中文拼音排序。
+pub(super) fn regions() -> &'static [Region] {
+    static REGIONS: std::sync::OnceLock<Vec<Region>> = std::sync::OnceLock::new();
+    REGIONS.get_or_init(|| {
+        let value: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/account_x_area_code.json"
+        )))
+        .unwrap_or_default();
+        let mut out = Vec::new();
+        if let Some(common) = value.get("Common").and_then(serde_json::Value::as_array) {
+            for item in common {
+                if let (Some(code), Some(name)) = (
+                    item.get("Num").and_then(serde_json::Value::as_str),
+                    item.get("CNName").and_then(serde_json::Value::as_str),
+                ) {
+                    out.push(Region {
+                        code: code.to_owned(),
+                        name: name.to_owned(),
+                    });
+                }
+            }
+        }
+        if let Some(all) = value.get("All").and_then(serde_json::Value::as_array) {
+            let mut rest: Vec<(String, Region)> = Vec::new();
+            for item in all {
+                let Some(code) = item.get("Num").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let Some(name) = item.get("CNName").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                if out.iter().any(|region: &Region| region.code == code) {
+                    continue;
+                }
+                let pinyin = item
+                    .get("Pinyin")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(name)
+                    .to_owned();
+                rest.push((
+                    pinyin,
+                    Region {
+                        code: code.to_owned(),
+                        name: name.to_owned(),
+                    },
+                ));
+            }
+            rest.sort_by(|a, b| a.0.cmp(&b.0));
+            out.extend(rest.into_iter().map(|(_, region)| region));
+        }
+        out
+    })
+}
 pub(super) const CODE_LENGTH: usize = 6;
 const RETRY_DEFAULT_SECONDS: u32 = 60;
 const MILLIS_PER_SECOND: i64 = 1_000;

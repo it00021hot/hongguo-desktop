@@ -537,6 +537,7 @@ fn content(
     )
     .on_activity(move || chrome.wake());
     let in_binge = gestures.in_binge();
+    crate::shell::PlayerOverlay::bind_binge(computed(move || routed.get() && in_binge.get()));
     nav.on_back(
         computed(move || routed.get() && in_binge.get()),
         move || {

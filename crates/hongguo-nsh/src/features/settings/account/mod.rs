@@ -52,8 +52,11 @@ impl State {
         }
     }
     fn area_code(self) -> &'static str {
-        let index = self.region.get().min(model::REGIONS.len() - 1);
-        model::REGIONS[index].0
+        let regions = model::regions();
+        let index = self.region.get().min(regions.len().saturating_sub(1));
+        regions
+            .get(index)
+            .map_or("86", |region| region.code.as_str())
     }
     fn full_mobile(self) -> String {
         format!("+{}{}", self.area_code(), self.mobile.get_untracked())
