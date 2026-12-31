@@ -66,6 +66,48 @@ pub fn x_gorgon_v5(
     )
 }
 
+/// `hongguo-player` v1.2.4 非大陆登录使用的 mode 4 Gorgon：标准 RC4 交换，
+/// 其余逐字节变换与 full 模式一致。参考 aston314/hongguo-tv
+/// `passport_international.go` 的指令级还原。
+pub fn x_gorgon_international(
+    query: &str,
+    body: Option<&[u8]>,
+    khronos: u32,
+    random: u16,
+) -> String {
+    assemble_with_cipher(
+        query,
+        body,
+        khronos,
+        u32::from(random),
+        [0x40, 0x01],
+        GORGON_SDK_VERSION,
+        rc4_standard,
+    )
+}
+
+fn rc4_standard(data: &[u8], key: &[u8]) -> Vec<u8> {
+    let mut s: [u8; 256] = [0; 256];
+    for (i, item) in s.iter_mut().enumerate() {
+        *item = i as u8;
+    }
+    let mut j: usize = 0;
+    for i in 0..256usize {
+        j = (j + s[i] as usize + key[i % key.len()] as usize) & 255;
+        s.swap(i, j);
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    for &value in data {
+        i = (i + 1) & 255;
+        j = (j + s[i] as usize) & 255;
+        s.swap(i, j);
+        out.push(value ^ s[(s[i] as usize + s[j] as usize) & 255]);
+    }
+    out
+}
+
 fn assemble(
     query: &str,
     body: Option<&[u8]>,
@@ -73,6 +115,18 @@ fn assemble(
     random: u32,
     frame: [u8; 2],
     sdk_version: u32,
+) -> String {
+    assemble_with_cipher(query, body, khronos, random, frame, sdk_version, rc4_gorgon)
+}
+
+fn assemble_with_cipher(
+    query: &str,
+    body: Option<&[u8]>,
+    khronos: u32,
+    random: u32,
+    frame: [u8; 2],
+    sdk_version: u32,
+    cipher: fn(&[u8], &[u8]) -> Vec<u8>,
 ) -> String {
     let sdk = sdk_version.to_le_bytes();
 
@@ -96,7 +150,7 @@ fn assemble(
         frame[1],
         (random & 255) as u8,
     ];
-    let mut out = rc4_gorgon(&input, &key);
+    let mut out = cipher(&input, &key);
 
     // 逐字节变换：nibble 交换 → 与下一字节异或（末尾回绕到 out[0]）→ 反转比特 → 取反
     let n = out.len();
@@ -114,4 +168,42 @@ fn assemble(
     result.extend_from_slice(&frame);
     result.extend_from_slice(&out);
     hex::encode(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::x_gorgon_international;
+
+    #[test]
+    fn international_gorgon_matches_player_v124_vectors() {
+        let vectors = [
+            (
+                "aid=8662&_rticket=1700000000123",
+                Some("mobile=2e3d3037333437362531303332&mix_mode=1"),
+                1_700_000_000,
+                17_767,
+                "84046745400107befaaa090287763014e58993aa0d31128cabba",
+            ),
+            (
+                "aid=8662&device_id=7000000000000000001",
+                None,
+                1_700_000_001,
+                4_660,
+                "840434124001cc6c74159676b409faaf9a63085f75ace5d17743",
+            ),
+            (
+                "aid=8662&iid=7000000000000000002",
+                Some("code=343736313033&mobile=2e3d333334373625313033323d"),
+                1_791_994_999,
+                65_535,
+                "8404ffff4001c2bd97403d84840808fb85d22a58a82f5df7c697",
+            ),
+        ];
+        for (query, body, ts, nonce, expected) in vectors {
+            assert_eq!(
+                x_gorgon_international(query, body.map(str::as_bytes), ts, nonce),
+                expected
+            );
+        }
+    }
 }

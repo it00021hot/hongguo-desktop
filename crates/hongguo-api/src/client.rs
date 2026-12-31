@@ -72,6 +72,33 @@ fn build_client_uncached(
         .map_err(|e| AppError::Network(format!("构造 HTTP client 失败: {e}")))
 }
 
+/// passport 登录域专用 client：参考实现走 Node axios，实际线上是 HTTP/1.1、
+/// 不跟随 redirect、固定 15s 超时，并显式发送 axios 同形态的压缩协商头。
+/// 不复用业务 client 的 HTTP/2 ALPN 与默认 UA，避免给 passport 风控引入额外指纹差异；
+/// gzip/deflate/brotli 解码仍由 reqwest 按响应 Content-Encoding 自动处理。
+pub fn build_passport_client(
+    config: &hongguo_common::model::ProxyConfig,
+) -> AppResult<reqwest::Client> {
+    let builder = reqwest::Client::builder()
+        .http1_only()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(10));
+    #[cfg(target_os = "android")]
+    let builder = builder.use_preconfigured_tls(hongguo_common::utils::tls::webpki_tls_config()?);
+    let builder = match config.resolved() {
+        Some(url) => {
+            let proxy =
+                Proxy::all(&url).map_err(|e| AppError::Network(format!("代理地址无效: {e}")))?;
+            builder.proxy(proxy)
+        }
+        None => builder.no_proxy(),
+    };
+    builder
+        .build()
+        .map_err(|e| AppError::Network(format!("构造 passport HTTP client 失败: {e}")))
+}
+
 /// 一次官方 API 调用的全部环境（从 `AppState` 快照，以值传递防半新半旧）。
 #[derive(Debug, Clone)]
 pub struct ApiEnv {

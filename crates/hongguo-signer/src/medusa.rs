@@ -83,7 +83,7 @@ pub(crate) fn rand32() -> u32 {
 /// Medusa 需要的一次性随机量。
 /// 全部集中在这里（而非散在 `build_medusa` 里）是为了让整条流水线在测试里喂固定值、与现版 JS 输出逐字节对齐。
 #[derive(Debug, Clone, Copy)]
-struct Entropy {
+pub struct MedusaEntropy {
     /// 进程启动次数
     pub env_launch: i64,
     /// 进程 pid
@@ -98,9 +98,9 @@ struct Entropy {
     pub packed_random: u32,
 }
 
-impl Entropy {
+impl MedusaEntropy {
     /// 按调用顺序抽取一次完整随机量（顺序与 JS 版一致：envLaunch → envPid → message[3] → random → packed[1..4]）。
-    fn draw() -> Self {
+    pub fn draw() -> Self {
         let mut rng = rand::rng();
         Self {
             env_launch: rng.random_range(100..=120),
@@ -130,7 +130,31 @@ pub fn build_medusa(
         cdid,
         device_id,
         version_name,
-        Entropy::draw(),
+        MedusaEntropy::draw(),
+    )
+}
+
+/// 指定设备 proto 的 Medusa 构造（passport 登录域使用固定 DEFAULT_PROFILE，
+/// 不使用注册身份 cdid 派生机型）。
+pub fn build_medusa_with_proto(
+    url: &str,
+    body: Option<&[u8]>,
+    khronos: u32,
+    device_id: &str,
+    version_name: &str,
+    device_proto: Vec<u8>,
+    nonce: &str,
+    entropy: MedusaEntropy,
+) -> String {
+    assemble_with_proto(
+        url,
+        body,
+        khronos,
+        device_id,
+        version_name,
+        device_proto,
+        nonce,
+        entropy,
     )
 }
 
@@ -141,7 +165,7 @@ fn assemble_medusa(
     cdid: &str,
     device_id: &str,
     version_name: &str,
-    entropy: Entropy,
+    entropy: MedusaEntropy,
 ) -> String {
     assemble_with_proto(
         url,
@@ -150,6 +174,7 @@ fn assemble_medusa(
         device_id,
         version_name,
         device_proto(cdid, device_id),
+        "AXYQOS6n2m60x1fVZHIrH3iol",
         entropy,
     )
 }
@@ -161,7 +186,8 @@ fn assemble_with_proto(
     device_id: &str,
     version_name: &str,
     device_proto_bytes: Vec<u8>,
-    entropy: Entropy,
+    process_nonce: &str,
+    entropy: MedusaEntropy,
 ) -> String {
     let body_md5 = body.map(md5_raw).unwrap_or([0u8; 16]);
     let query_raw = url.split('?').nth(1).unwrap_or("");
@@ -244,7 +270,7 @@ fn assemble_with_proto(
         (13, FieldValue::Bytes(query_body_ts), FieldType::Bytes),
         (14, FieldValue::Bytes(query_sm3[0..6].to_vec()), FieldType::Bytes),
         (15, FieldValue::Bytes(nested), FieldType::Message),
-        (16, FieldValue::Str("AXYQOS6n2m60x1fVZHIrH3iol".into()), FieldType::Str),
+        (16, FieldValue::Str(process_nonce.to_string()), FieldType::Str),
         (17, FieldValue::SInt(khronos as i64), FieldType::SInt),
         (19, FieldValue::Bytes(query_hash.to_vec()), FieldType::Bytes),
         (20, FieldValue::Str("none".into()), FieldType::Str),
