@@ -304,20 +304,6 @@ fn homepage_next_episode_due(position: f64, duration: f64, interval: u64) -> boo
             <= Duration::from_secs(interval).as_millis()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::homepage_next_episode_due;
-
-    #[test]
-    fn homepage_next_episode_prefetch_follows_configured_tail_window() {
-        assert!(!homepage_next_episode_due(0.0, 120.0, 8));
-        assert!(!homepage_next_episode_due(111.9, 120.0, 8));
-        assert!(homepage_next_episode_due(112.0, 120.0, 8));
-        assert!(homepage_next_episode_due(119.0, 120.0, 8));
-        assert!(!homepage_next_episode_due(10.0, 0.0, 8));
-    }
-}
-
 async fn prepare_staged(
     context: Context,
     staging: Staging,
@@ -374,4 +360,18 @@ fn bind_handoff(context: Context, staging: Staging, auto_next: impl Fn() + 'stat
             auto_next();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::homepage_next_episode_due;
+
+    #[test]
+    fn homepage_next_episode_prefetch_follows_configured_tail_window() {
+        assert!(!homepage_next_episode_due(0.0, 120.0, 8));
+        assert!(!homepage_next_episode_due(111.9, 120.0, 8));
+        assert!(homepage_next_episode_due(112.0, 120.0, 8));
+        assert!(homepage_next_episode_due(119.0, 120.0, 8));
+        assert!(!homepage_next_episode_due(10.0, 0.0, 8));
+    }
 }
