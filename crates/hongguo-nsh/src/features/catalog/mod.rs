@@ -27,13 +27,13 @@ fn content(session: SessionHandle, nav: Navigation) -> View {
     }));
     let channels = signal(HashMap::<String, Channel>::new());
     let manual = signal(false);
-    let identity = stored(session.identity());
+    let account_identity = stored(session.account_identity());
     effect(move || {
-        let next = session.identity();
-        if identity.get() == next {
+        let next = session.account_identity();
+        if account_identity.get() == next {
             return;
         }
-        identity.replace(next);
+        account_identity.replace(next);
         let signed_in = session.with(|session| session.state.settings().account.is_some());
         let next_channel = if !signed_in && channel.get_untracked() == FOLLOWING_CHANNEL {
             DEFAULT_CHANNEL.to_owned()

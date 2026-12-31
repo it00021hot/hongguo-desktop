@@ -114,6 +114,14 @@ pub(super) async fn fill(
                 .await
                 {
                     Ok(()) => {
+                        if !prefetch && sparse.downloaded() < sparse.len() {
+                            log::info!(
+                                "[Online] {vid} 档位 {definition} 填充中止（未完成 {}/{}，等待续填）",
+                                sparse.downloaded(),
+                                sparse.len()
+                            );
+                            return Ok(());
+                        }
                         last_err = None;
                         break;
                     }
@@ -199,7 +207,14 @@ enum FillBudget {
 
 pub fn resume_fill(state: &AppState, vid: &str, definition: u32, progress_key: &str) {
     if let Some((generation, _)) = cache().open_ready_stream(vid, definition) {
-        resume_generation(state, generation, vid, progress_key);
+        resume_generation(state, generation, vid, progress_key, false);
+    }
+}
+
+/// 修复器专用：当前流已经切换，但保留条目仍有播放器读者在等数据。
+pub fn resume_stalled_fill(state: &AppState, vid: &str, definition: u32, progress_key: &str) {
+    if let Some((generation, _)) = cache().open_ready_stream(vid, definition) {
+        resume_generation(state, generation, vid, progress_key, true);
     }
 }
 
@@ -210,7 +225,7 @@ pub(super) fn finish_fill(
     progress_key: &str,
 ) {
     if cache().end_fetch(&generation) {
-        resume_generation(state, generation, vid, progress_key);
+        resume_generation(state, generation, vid, progress_key, false);
     }
 }
 
@@ -219,9 +234,15 @@ fn resume_generation(
     generation: StreamGeneration,
     vid: &str,
     progress_key: &str,
+    allow_non_current_readers: bool,
 ) {
     let c = cache();
-    let Some(prog) = c.request_resume(&generation) else {
+    let stream = if allow_non_current_readers {
+        c.request_resume_for_readers(&generation)
+    } else {
+        c.request_resume(&generation)
+    };
+    let Some(prog) = stream else {
         return;
     };
     let state = state.clone();
@@ -234,6 +255,10 @@ fn resume_generation(
             url: &prog.cdn_url,
             disk: disk.as_ref(),
         };
+        let cancel = || {
+            !c.is_current_generation(&generation)
+                || (c.current() != owned && !prog.demand.has_waiters())
+        };
         let result = match hongguo_api::client::build_client(&prog.proxy) {
             Ok(client) => {
                 fill_remaining_with_client(
@@ -242,7 +267,7 @@ fn resume_generation(
                     &prog,
                     &source,
                     &reporter,
-                    &|| !c.is_current_generation(&generation) || c.current() != owned,
+                    &cancel,
                     &|| FillBudget::Unbounded,
                 )
                 .await
@@ -251,6 +276,11 @@ fn resume_generation(
         };
         finish_fill(&state, generation, &owned, &owned_key);
         match result {
+            Ok(()) if prog.sparse.downloaded() < prog.sparse.len() => log::info!(
+                "[Online] {owned} 续填中止（未完成 {}/{}）",
+                prog.sparse.downloaded(),
+                prog.sparse.len()
+            ),
             Ok(()) => log::info!("[Online] {owned} 续填完成"),
             Err(e) => log::warn!("[Online] {owned} 续填中断（条目保留，可播已填部分）: {e}"),
         }

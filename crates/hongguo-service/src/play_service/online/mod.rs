@@ -12,7 +12,7 @@ mod progress;
 mod segmented;
 pub use segmented::{PlaybackWindow, SegmentedEpisode};
 
-pub use fill::resume_fill;
+pub use fill::{resume_fill, resume_stalled_fill};
 pub use plain::fetch_plain_with;
 pub(crate) use prepare::fetch_with_registry;
 pub(super) use prepare::{ModelRequest, prepare};

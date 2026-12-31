@@ -75,9 +75,7 @@ pub async fn resolve_play(
             (Some(budget.bytes), origin)
         }
     };
-    let device_generation = state.device_generation();
     let mut archive_is_stale = cached_archive;
-    let mut rotated_identity = false;
     let prepared = loop {
         let error = match online::prepare(
             state,
@@ -125,24 +123,9 @@ pub async fn resolve_play(
                 }
             }
         }
-        // Background next-episode prefetch shares this resolver, but its failure
-        // must not rotate the identity playing the current episode. The server
-        // can transiently miss one staged model; switching identities also
-        // invalidates caches and can disturb in-flight progressive fills.
-        // Only a foreground start or reload is evidence that playback itself
-        // cannot proceed with this identity.
-        let foreground = !matches!(intent, PlaybackIntent::StageNext(_));
-        if foreground && !rotated_identity && playback_identity_may_be_rejected(&error) {
-            rotated_identity = true;
-            if crate::device::recover_playback_identity(state, device_generation).await {
-                log::info!(
-                    "[Play] 第 {} 集已换用新设备身份重试（vid={}）",
-                    request.vid_index,
-                    episode.vid
-                );
-                continue;
-            }
-        }
+        // 官方在线取流遇到空响应时原样失败并保留当前设备身份，不在播放中
+        // 自行重新注册。这里只保留分集档案刷新重试，不再因为空响应换档；
+        // 否则换档事件会扰动缓存、预取和正在播放的剧集。
         return Err(error);
     };
     let direct = crate::capability_service::plays_direct(&prepared.codec);
@@ -207,13 +190,6 @@ fn archive_may_be_stale(error: &AppError) -> bool {
 }
 
 /// 所有取流通道均未给出可播流时，当前匿名设备可能已被官方静默拒绝。
-fn playback_identity_may_be_rejected(error: &AppError) -> bool {
-    matches!(
-        error,
-        AppError::EmptyResponse(_) | AppError::StreamMiss(_) | AppError::Media(_)
-    )
-}
-
 async fn resolve_episode_archive(
     state: &AppState,
     request: &PlayRequest,
@@ -287,7 +263,19 @@ pub async fn prefetch_homepage_next_model(
         &state.api_env(),
     )
     .await?;
-    Ok(hongguo_api::play_url::cached_play(&next.vid, None, cap).is_some())
+    let hit = hongguo_api::play_url::cached_play(&next.vid, None, cap).is_some();
+    if hit {
+        log::info!(
+            "[Player][prefetch] 下一集模型预热成功 series={series_id} current={current_index} next={next_index} vid={}",
+            next.vid
+        );
+    } else {
+        log::warn!(
+            "[Player][prefetch] 下一集模型预热未命中 series={series_id} current={current_index} next={next_index} vid={}",
+            next.vid
+        );
+    }
+    Ok(hit)
 }
 
 /// An already warmed stream gains foreground priority only when selected.

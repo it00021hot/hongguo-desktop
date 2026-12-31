@@ -392,36 +392,66 @@ impl StreamCache {
             })
     }
 
-    /// A current progressive stream with a blocked reader but no writer.
-    /// The prefetch-to-playback handoff can lose its resume signal when the
-    /// stream is activated while its bounded prefetch is finishing. Readers
-    /// must not depend on that one-shot signal to make progress.
-    pub fn stalled_current(&self) -> Option<(String, u32)> {
+    /// A progressive stream with a blocked reader but no writer. Prefer the
+    /// current stream, then inspect active readers on retained entries: a
+    /// concurrent source switch can stop a fill while the retained player is
+    /// still reading it. Readers must not depend on the fill ownership of the
+    /// moment to make progress.
+    pub fn stalled_with_readers(&self) -> Option<(String, u32)> {
         let current = self.current();
         if current.is_empty() {
             return None;
         }
         let entries = self.entries.lock();
-        entries.iter().find_map(|(key, entry)| {
-            if key.vid != current {
-                return None;
-            }
-            let prog = entry.progressive.lock().clone()?;
+        let mut fallback = None;
+        for (key, entry) in entries.iter() {
+            let Some(prog) = entry.progressive.lock().clone() else {
+                continue;
+            };
             if !prog.demand.has_waiters() || prog.sparse.downloaded() >= prog.sparse.len() {
-                return None;
+                continue;
             }
-            (*entry.fetch.lock() == FetchState::Idle).then(|| (key.vid.clone(), key.definition))
-        })
+            if *entry.fetch.lock() != FetchState::Idle {
+                continue;
+            }
+            let candidate = (key.vid.clone(), key.definition);
+            if key.vid == current {
+                return Some(candidate);
+            }
+            fallback.get_or_insert(candidate);
+        }
+        fallback
     }
 
     /// 只续填前台的同代渐进流。已有写入方时，由它在退出时交接。
     pub fn request_resume(&self, generation: &StreamGeneration) -> Option<Arc<ProgressiveStream>> {
-        if *self.current.lock() != generation.key.vid {
+        self.claim_resume(generation, false)
+    }
+
+    /// 恢复一个仍有活跃读者等待的非当前流。普通预取转正仍走
+    /// [`request_resume`](Self::request_resume)，必须已经是当前流。
+    pub fn request_resume_for_readers(
+        &self,
+        generation: &StreamGeneration,
+    ) -> Option<Arc<ProgressiveStream>> {
+        self.claim_resume(generation, true)
+    }
+
+    fn claim_resume(
+        &self,
+        generation: &StreamGeneration,
+        allow_non_current_readers: bool,
+    ) -> Option<Arc<ProgressiveStream>> {
+        let is_current = *self.current.lock() == generation.key.vid;
+        if !is_current && !allow_non_current_readers {
             return None;
         }
         let entry = self.entry_for_generation(generation)?;
         let mut fetch = entry.fetch.lock();
         let stream = entry.progressive.lock().clone()?;
+        if !is_current && !stream.demand.has_waiters() {
+            return None;
+        }
         if stream.sparse.downloaded() >= stream.sparse.len() {
             return None;
         }
@@ -539,14 +569,26 @@ mod tests {
         assert!(cache.set_progressive(&writer, progress.clone()));
         cache.set_current(vid);
         let ticket = progress.demand.register(&[(8, 16)]);
-        assert_eq!(cache.stalled_current(), None, "writer still owns the fill");
+        assert_eq!(
+            cache.stalled_with_readers(),
+            None,
+            "writer still owns the fill"
+        );
         assert!(!cache.end_fetch(&writer), "the handoff signal was lost");
-        assert_eq!(cache.stalled_current(), Some((vid.to_owned(), definition)));
-        assert!(cache.request_resume(&writer).is_some());
-        assert_eq!(cache.stalled_current(), None);
+        cache.set_current("different-episode");
+        assert_eq!(
+            cache.stalled_with_readers(),
+            Some((vid.to_owned(), definition))
+        );
+        assert!(
+            cache.request_resume(&writer).is_none(),
+            "normal promotion still requires the current stream"
+        );
+        assert!(cache.request_resume_for_readers(&writer).is_some());
+        assert_eq!(cache.stalled_with_readers(), None);
         sparse.write(8, &[0; 8]);
         progress.demand.unregister(ticket);
-        assert_eq!(cache.stalled_current(), None);
+        assert_eq!(cache.stalled_with_readers(), None);
         assert!(!cache.end_fetch(&writer));
     }
 }

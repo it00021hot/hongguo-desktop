@@ -111,13 +111,13 @@ pub fn start_play_strategy_poller(state: &AppState) {
         crate::runtime::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                let Some((vid, definition)) = hongguo_stream::cache().stalled_current() else {
+                let Some((vid, definition)) = hongguo_stream::cache().stalled_with_readers() else {
                     continue;
                 };
                 log::warn!(
                     "[Online] 当前集读者受阻且无填充任务，恢复续填 vid={vid} definition={definition}"
                 );
-                online::resume_fill(&state, &vid, definition, &format!("repair:{vid}"));
+                online::resume_stalled_fill(&state, &vid, definition, &format!("repair:{vid}"));
             }
         });
     }

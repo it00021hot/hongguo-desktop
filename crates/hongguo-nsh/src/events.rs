@@ -9,6 +9,7 @@ use tokio::sync::broadcast::error::RecvError;
 pub(crate) struct SessionHandle {
     session: Stored<Arc<Session>>,
     identity: Signal<u64>,
+    account_identity: Signal<u64>,
     settings_revision: Signal<u64>,
     account_profile: Signal<u64>,
     downloads: Signal<u64>,
@@ -32,6 +33,7 @@ impl SessionHandle {
         let handle = Self {
             session: stored(session),
             identity: signal(0),
+            account_identity: signal(0),
             settings_revision: signal(0),
             account_profile: signal(0),
             downloads: signal(0),
@@ -139,6 +141,11 @@ impl SessionHandle {
     pub(crate) fn identity(self) -> u64 {
         self.identity.get()
     }
+    /// 账号身份版本：只在登录、登出或账号切换时递增。播放身份换档沿用
+    /// `identity` 刷新设备数据，但不应清空账号相关的首页频道与当前播放位置。
+    pub(crate) fn account_identity(self) -> u64 {
+        self.account_identity.get()
+    }
     pub(crate) fn settings_revision(self) -> u64 {
         self.settings_revision.get()
     }
@@ -193,6 +200,7 @@ impl SessionHandle {
     }
     pub(crate) fn notify_identity(self) {
         self.identity.update(|version| *version += 1);
+        self.account_identity.update(|version| *version += 1);
     }
     pub(crate) fn notify_library(self) {
         self.library.update(|version| *version += 1);
