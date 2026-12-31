@@ -217,8 +217,8 @@ pub struct Settings {
     /// 播完自动下一集
     #[serde(default = "default_true")]
     pub auto_next_episode: bool,
-    /// 最小化自动暂停，恢复窗口后继续播。
-    #[serde(default = "default_true")]
+    /// 窗口不在最前或最小化时自动暂停；默认关闭，由用户按需开启。
+    #[serde(default)]
     pub pause_on_minimize: bool,
     /// 老板键全局快捷键（accelerator 形态，如 "CommandOrControl+Alt+H"；
     /// 空 = 未启用）。注册在壳侧（issue #4：隐藏/显示主窗口）
@@ -260,7 +260,7 @@ impl Default for Settings {
             proxy: ProxyConfig::default(),
             auto_delete_after_play: false,
             auto_next_episode: true,
-            pause_on_minimize: true,
+            pause_on_minimize: false,
             boss_key: String::new(),
             startup_mode: StartupMode::default(),
             startup_page: StartupPage::default(),
@@ -322,4 +322,30 @@ pub struct ProxyTestResult {
     pub elapsed_ms: u128,
     #[serde(default)]
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn pause_on_minimize_defaults_to_off() {
+        assert!(!Settings::default().pause_on_minimize);
+
+        let mut legacy = serde_json::to_value(Settings::default()).expect("serialize settings");
+        legacy
+            .as_object_mut()
+            .expect("settings object")
+            .remove("pauseOnMinimize");
+        let restored: Settings = serde_json::from_value(legacy).expect("deserialize settings");
+        assert!(!restored.pause_on_minimize);
+    }
+
+    #[test]
+    fn pause_on_minimize_keeps_explicit_user_choice() {
+        let mut value = serde_json::to_value(Settings::default()).expect("serialize settings");
+        value["pauseOnMinimize"] = serde_json::Value::Bool(true);
+        let restored: Settings = serde_json::from_value(value).expect("deserialize settings");
+        assert!(restored.pause_on_minimize);
+    }
 }
