@@ -223,24 +223,35 @@ fn content(session: SessionHandle, nav: Navigation) -> View {
                 .unwrap_or_default()
         })
     });
-    resource(
-        move || {
-            let ids = ahead.get();
-            (!ids.is_empty()).then(|| (ids, session.identity()))
-        },
-        move |(ids, _), _| {
-            let session = session.with(|session| session.clone());
-            bridge::request(async move {
-                let personal = session.personal.recent(&session.state)?;
-                hongguo_service::play_service::feed::prefetch(
-                    &session.state,
-                    ids,
-                    personal.history.clone(),
-                )
-                .await
+    let prefetched = stored(None::<(String, Vec<String>)>);
+    effect(move || {
+        let ids = ahead.get();
+        if ids.is_empty() {
+            return;
+        }
+        let key = (channel.get(), ids.clone());
+        if prefetched.with(|last| {
+            last.as_ref().is_some_and(|(channel, previous)| {
+                channel == &key.0 && previous.as_slice() == key.1.as_slice()
             })
-        },
-    );
+        }) {
+            return;
+        }
+        prefetched.replace(Some(key));
+        let session = session.with(|session| session.clone());
+        // Do not tie this task to the Resource keyed by `ahead`: the next
+        // swipe changes that key and dropping Request would abort the warm
+        // stream exactly when the user starts watching that item.
+        bridge::detach(async move {
+            let personal = session.personal.recent(&session.state)?;
+            hongguo_service::play_service::feed::prefetch(
+                &session.state,
+                ids,
+                personal.history.clone(),
+            )
+            .await
+        });
+    });
     let explicit = signal(None::<(String, u32)>);
     effect(move || {
         if let Some((id, _)) = explicit.get()

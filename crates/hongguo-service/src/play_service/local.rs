@@ -145,13 +145,6 @@ pub async fn resolve_play(
         }
         return Err(error);
     };
-    if matches!(
-        intent,
-        PlaybackIntent::Active(PlaybackOrigin::Player)
-            | PlaybackIntent::Reload(PlaybackOrigin::Player)
-    ) {
-        super::schedule_following_episodes(state, &request.series_id, request.vid_index);
-    }
     let direct = crate::capability_service::plays_direct(&prepared.codec);
     Ok(PlayResponse {
         url: prepared.url,
@@ -401,34 +394,7 @@ pub(super) async fn prefetch_episode_models(
     episodes: std::ops::RangeInclusive<u32>,
     origin: PlaybackOrigin,
 ) {
-    let Ok(Some(mut series)) = crate::series_service::registry::cached(state, series_id).await
-    else {
-        return;
-    };
-    if let Err(error) = crate::cold_start::wait(state).await {
-        log::warn!("[Play] 模型预取等待设备身份失败: {error}");
-        return;
-    }
-    if series
-        .episodes
-        .iter()
-        .any(|episode| episodes.contains(&episode.vid_index) && episode.playback.is_none())
-    {
-        match refresh_playback_archive(state, series_id).await {
-            Ok(updated) => series = updated,
-            Err(error) => log::warn!("[Play] 预取更新分集档案失败: {error}"),
-        }
-    }
-    let candidates: Vec<_> = series
-        .episodes
-        .into_iter()
-        .filter(|ep| episodes.contains(&ep.vid_index))
-        .filter_map(|ep| {
-            ep.playback
-                .filter(|metadata| !metadata.disable_play)
-                .map(|metadata| (metadata.content_type.unwrap_or(1), ep.vid))
-        })
-        .collect();
+    let candidates = collect_prefetch_candidates(state, series_id, episodes, origin).await;
     if candidates.is_empty() {
         return;
     }
@@ -448,6 +414,42 @@ pub(super) async fn prefetch_episode_models(
     {
         log::warn!("[Play] {scene:?} 模型预取失败: {error}");
     }
+}
+
+pub(super) async fn collect_prefetch_candidates(
+    state: &AppState,
+    series_id: &str,
+    episodes: std::ops::RangeInclusive<u32>,
+    _origin: PlaybackOrigin,
+) -> Vec<(i64, String)> {
+    let Ok(Some(mut series)) = crate::series_service::registry::cached(state, series_id).await
+    else {
+        return Vec::new();
+    };
+    if let Err(error) = crate::cold_start::wait(state).await {
+        log::warn!("[Play] 模型预取等待设备身份失败: {error}");
+        return Vec::new();
+    }
+    if series
+        .episodes
+        .iter()
+        .any(|episode| episodes.contains(&episode.vid_index) && episode.playback.is_none())
+    {
+        match refresh_playback_archive(state, series_id).await {
+            Ok(updated) => series = updated,
+            Err(error) => log::warn!("[Play] 预取更新分集档案失败: {error}"),
+        }
+    }
+    series
+        .episodes
+        .into_iter()
+        .filter(|ep| episodes.contains(&ep.vid_index))
+        .filter_map(|ep| {
+            ep.playback
+                .filter(|metadata| !metadata.disable_play)
+                .map(|metadata| (metadata.content_type.unwrap_or(1), ep.vid))
+        })
+        .collect()
 }
 
 /// 未下载集的 vid 也来自剧集档案。

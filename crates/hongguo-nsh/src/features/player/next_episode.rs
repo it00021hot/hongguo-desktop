@@ -8,6 +8,8 @@ use std::{sync::Arc, time::Duration};
 
 type EpisodeKey = (String, u32);
 
+/// 官方同剧下一集预取只在片尾窗口触发；首页剧间候选预取另由
+/// catalog → play_service::feed 在列表到达后提前批量完成。
 const PREFETCH_RECHECK_REMAINING_SECS: f64 = 15.0;
 
 struct StagedEpisode {
@@ -175,6 +177,13 @@ fn bind_homepage_prefetch(context: Context) -> Signal<Option<EpisodeKey>> {
         if !due {
             return;
         }
+        log::info!(
+            "[Player] prefetchNext series={} current={} next={} remaining={:.2}s origin=feed",
+            origin.0,
+            origin.1,
+            next,
+            duration - at
+        );
         requested.replace(Some(target.clone()));
         ready.set(None);
         if let Some(task) = preparing.replace(None) {
@@ -224,6 +233,13 @@ fn bind_prefetch(context: Context) {
             return;
         }
         armed.replace(Some(key));
+        log::info!(
+            "[Player] prefetchNext series={} current={} next={} remaining={:.2}s origin=player",
+            series,
+            episode,
+            next,
+            duration - at
+        );
         let state = context.session.with(|session| session.state.clone());
         hongguo_service::play_service::schedule_following_episodes(&state, &series, episode);
     });
@@ -249,10 +265,8 @@ fn bind_preparation(
         };
         let target = (origin.0.clone(), next_episode);
         let already = armed.with(|slot| slot.as_ref() == Some(&target));
-        let should_stage = homepage_model.map_or_else(
-            || transport::should_stage_next(remaining, true, already),
-            |ready| !already && ready.with(|slot| slot.as_ref() == Some(&target)),
-        );
+        let should_stage = transport::should_stage_next(remaining, true, already)
+            && homepage_model.is_none_or(|ready| ready.with(|slot| slot.as_ref() == Some(&target)));
         if !should_stage {
             return;
         }
@@ -288,6 +302,20 @@ fn homepage_next_episode_due(position: f64, duration: f64, interval: u64) -> boo
     duration_ms != 0
         && duration_ms.saturating_sub(position.as_millis())
             <= Duration::from_secs(interval).as_millis()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::homepage_next_episode_due;
+
+    #[test]
+    fn homepage_next_episode_prefetch_follows_configured_tail_window() {
+        assert!(!homepage_next_episode_due(0.0, 120.0, 8));
+        assert!(!homepage_next_episode_due(111.9, 120.0, 8));
+        assert!(homepage_next_episode_due(112.0, 120.0, 8));
+        assert!(homepage_next_episode_due(119.0, 120.0, 8));
+        assert!(!homepage_next_episode_due(10.0, 0.0, 8));
+    }
 }
 
 async fn prepare_staged(

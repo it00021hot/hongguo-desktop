@@ -60,6 +60,21 @@ where
     Request(hongguo_service::runtime::spawn(future))
 }
 
+/// Fire-and-forget background work whose lifetime is independent from the
+/// calling view. Dropping the returned JoinHandle detaches the task; unlike
+/// [`request`], a view rebuild does not abort it.
+pub(crate) fn detach<T, F>(future: F)
+where
+    T: Send + 'static,
+    F: Future<Output = AppResult<T>> + Send + 'static,
+{
+    drop(hongguo_service::runtime::spawn(async move {
+        if let Err(error) = future.await {
+            log::warn!("[NSH background] {error}");
+        }
+    }));
+}
+
 /// Mutation that keeps running if the UI future is dropped; [`request`] aborts.
 pub(crate) async fn submit<T, F>(future: F) -> Result<T, Failure>
 where
