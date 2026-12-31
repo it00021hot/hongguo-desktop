@@ -225,10 +225,10 @@ fn label(key: &'static str) -> Text {
 }
 
 fn masked(mobile: &str) -> String {
-    if let Some(digits) = mobile.strip_prefix('+') {
-        if digits.len() >= 8 {
-            return format!("+{}****{}", &digits[..2], &digits[digits.len() - 4..]);
-        }
+    if let Some(digits) = mobile.strip_prefix('+')
+        && digits.len() >= 8
+    {
+        return format!("+{}****{}", &digits[..2], &digits[digits.len() - 4..]);
     }
     if mobile.len() == 11 && mobile.bytes().all(|byte| byte.is_ascii_digit()) {
         format!("{}****{}", &mobile[..3], &mobile[7..])

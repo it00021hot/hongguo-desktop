@@ -79,7 +79,8 @@ pub(crate) fn mobile_channel_tab(
     let pending = computed(move || pending.get());
     nsh_base::button()
         .accessibility_label(move || label.get())
-        .min_w(control_height())
+        .min_w(px(42.0))
+        .hit_slop(move || EdgeInsets::all(px(3.0)))
         .h(control_height())
         .min_h(control_height())
         .flex_shrink_0()

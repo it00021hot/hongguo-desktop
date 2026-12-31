@@ -207,10 +207,45 @@ pub(crate) fn controls<E: IntoElement>(
         }))
         .child(when(
             move || !is_desktop() && state.in_binge.get() && !super::landscape::active(),
-            move || view().absolute().top_3().left_3().child(
-                crate::features::player::presentation::player_icon_button(Icon::Back, move || tr("nav.back"))
-                    .on_press(move || action.with(|action| action(ControlAction::ExitBinge)))
-            ),
+            move || {
+                view()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .z_index(30)
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .pt_2()
+                    .pb_6()
+                    .bg_linear_to_b()
+                    .gradient_from(move || {
+                        nsh_base::theme()
+                            .color("video-surface")
+                            .expect("video surface token")
+                            .opacity(0.55)
+                    })
+                    .gradient_to(AdaptiveColor::TRANSPARENT)
+                    .child(
+                        crate::features::player::presentation::player_icon_button(
+                            Icon::Back,
+                            move || tr("nav.back"),
+                        )
+                        .on_press(move || action.with(|action| action(ControlAction::ExitBinge))),
+                    )
+                    .child(
+                        text(move || {
+                            tr("player.episodeNo").replace(
+                                "{index}",
+                                &state.caption.get().episode.to_string(),
+                            )
+                        })
+                        .text_base()
+                        .font_weight(FontWeight::MEDIUM),
+                    )
+            },
         ))
         .child(when(
             move || compact() && !state.geometry.feed_overlay,
