@@ -109,6 +109,25 @@ pub fn build(args: &[String]) -> Result<()> {
     if target == "macos" {
         // NSH 0.11 ships declared app assets inside the signed bundle.
         media::stage_macos_asset(&prefix, &triple)?;
+        // 开发宿主 rpath 指向 `target/nsh-native/native-media/<triple>/...`：
+        // `nsh run` 直接执行 `target/nsh-native/macos/<profile>/host`，缺这条链接会
+        // 在 dyld 阶段找不到 libde265 而 SIGABRT。
+        let link = Path::new("target/nsh-native/native-media");
+        let target_dir = Path::new("../native-media");
+        match fs::symlink_metadata(link) {
+            Ok(meta) if meta.is_symlink() && fs::read_link(link)? == target_dir => {}
+            Ok(_) => {
+                remove(link)?;
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(target_dir, link)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(link.parent().context("native-media link parent")?)?;
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(target_dir, link)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
     if mobile {
         relink::finish(&built, &triple, &relink)?;
