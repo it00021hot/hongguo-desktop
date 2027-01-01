@@ -422,6 +422,15 @@ pub async fn fetch_play_url(
         Err(error) => {
             if matches!(error, AppError::EmptyResponse(_)) {
                 log::warn!("[PlayUrl] 单集空响应请求体 vid={vid} {request_body}");
+                if let Some(play) =
+                    fallback_unscoped_batch(vid, ct, definition, cap, env, request_epoch).await
+                {
+                    log::info!(
+                        "[PlayUrl] {vid} 单集空响应，无场景批量通道命中（ct={ct}，定义 {}）",
+                        play.definition
+                    );
+                    return Ok(play);
+                }
             }
             return Err(error);
         }
@@ -443,6 +452,50 @@ pub async fn fetch_play_url(
         play.definition
     );
     Ok(play)
+}
+
+/// 单集端点空响应后的兜底：无场景批量端点（`multi_video_model/v1/`，`video_id` 逗号串）。
+///
+/// 实测（新注册匿名设备，30s 间隔）：单集与 scoped 批量在注册后约 600s 起全部返回
+/// HTTP 200 + 0 字节，而无场景批量在 1117s 仍稳定发货（`stored=1`）。匿名配额判定
+/// 按请求通道/形态区分，这条通道是官方播放链路里未被 scoped 路由覆盖的旧通道。
+async fn fallback_unscoped_batch(
+    vid: &str,
+    content_type: i64,
+    definition: Option<u32>,
+    cap: super::stream_pick::DecoderCapability,
+    env: &super::client::ApiEnv,
+    request_epoch: u64,
+) -> Option<PlayInfo> {
+    // 请求体与实测成功的形态一字不差：默认策略（无场景、无分组、video_id 逗号串，
+    // 不携带 AB 下发的 cold_start_dns / need_mp4_align）。
+    let policy = ModelRequestPolicy::default();
+    let (path, payload) = crate::params::player_model_request(
+        &[(content_type, vid.to_string())],
+        PlayerModelScene::Player,
+        policy,
+    );
+    let payload = serde_json::to_vec(&payload).ok()?;
+    let response = crate::client::api_call_playback_response(
+        crate::client::SINFONLINEA_API_ORIGIN,
+        path,
+        payload,
+        env,
+    )
+    .await
+    .ok()?;
+    let value = parse_model_response(&response.bytes).ok()??;
+    let models = batch_models(Some(&value), &[vid.to_string()], cap, response.clock);
+    let model = models.into_iter().find(|(id, _)| id == vid)?.1;
+    let play = select_play(&model.value, definition, cap)?;
+    let stored =
+        batch_cache()
+            .lock()
+            .store_models(request_epoch, [(vid.to_string(), model)], None)?;
+    if stored == 0 {
+        return None;
+    }
+    Some(play)
 }
 
 fn single_model_metadata(
@@ -698,6 +751,30 @@ pub async fn fetch_play_scene(
         log::debug!(
             "[PlayUrl] 批量模型 scene={scene:?} entrance={entrance:?} requested={vids:?} matched={matched_vids:?} stored={stored}"
         );
+    }
+    if stored == 0 && (policy.scoped_batch || policy.grouped_ids) {
+        // 匿名配额在 scoped/分组通道上耗尽后（约 600s 起整批 200+0），无场景批量通道仍发货。
+        let (path, payload) =
+            crate::params::player_model_request(&pending, scene, ModelRequestPolicy::default());
+        let payload =
+            serde_json::to_vec(&payload).map_err(|error| AppError::Media(error.to_string()))?;
+        let response = crate::client::api_call_playback_response(
+            crate::client::SINFONLINEA_API_ORIGIN,
+            path,
+            payload,
+            env,
+        )
+        .await?;
+        let value = parse_model_response(&response.bytes)?;
+        let models = batch_models(value.as_ref(), &vids, cap, response.clock);
+        let fallback_stored = batch_cache()
+            .lock()
+            .store_models(request_epoch, models, None)
+            .unwrap_or_default();
+        if fallback_stored > 0 {
+            log::info!("[PlayUrl] scoped 批量无货，无场景批量通道命中 stored={fallback_stored}");
+        }
+        return Ok(fallback_stored);
     }
     Ok(stored)
 }
