@@ -9,6 +9,14 @@
 - 只写用户可感知的变化：新功能、行为改进、修掉的问题。重构、依赖升级、纯文档不进这里
   （对用户有可感影响才提一句）。
 
+## [0.10.12] - 2027-01-01
+
+### ⚡ 优化
+
+- 对齐官方签名会话节奏：签名令牌按有效期定期向服务端续换，长时间播放和后台预取不再一直沿用同一张旧令牌。
+
+English: Aligned the signing session cadence with the official app: the signing token is now refreshed periodically before it expires, so long playback and background prefetch no longer keep reusing one stale token.
+
 ## [0.10.11] - 2027-01-01
 
 ### 🐛 修复
