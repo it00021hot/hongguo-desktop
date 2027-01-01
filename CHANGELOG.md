@@ -9,6 +9,14 @@
 - 只写用户可感知的变化：新功能、行为改进、修掉的问题。重构、依赖升级、纯文档不进这里
   （对用户有可感影响才提一句）。
 
+## [0.10.11] - 2027-01-01
+
+### 🐛 修复
+
+- 修复连续播放约 10 分钟后下一集取流返回空内容、画面卡住的问题：取流空响应时自动改用仍可用的取流通道，长时间连播不再中断。
+
+English: Fixed playback stalling after about ten minutes of continuous watching, when the next episode's stream request returned an empty response; the client now falls back to the still-available stream endpoint so long binge sessions continue.
+
 ## [0.10.10] - 2026-12-31
 
 ### 🐛 修复
