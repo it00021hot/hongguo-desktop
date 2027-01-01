@@ -35,8 +35,8 @@ struct MetaSec {
 
 #[derive(Default)]
 struct Session {
-    initial: OnceCell<sdi::SdiToken>,
-    refresh: OnceCell<sdi::SdiToken>,
+    token: tokio::sync::RwLock<Option<sdi::SdiToken>>,
+    refresh: tokio::sync::Mutex<()>,
 }
 
 impl MetaSec {

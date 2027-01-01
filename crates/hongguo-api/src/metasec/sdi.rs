@@ -29,6 +29,24 @@ pub struct Entropy {
 pub struct SdiToken {
     pub value: String,
     pub status: i64,
+    /// 签发时间（毫秒）。旧缓存无此字段（serde 默认 0），按已到期处理重新交换。
+    #[serde(default)]
+    pub issued_at_ms: i64,
+}
+
+/// SDI token 有效期：官方 SDK 会周期性重新走 `/sdi/get_token`，这里保守按 10 分钟
+/// 主动刷新（留出余量，不等服务端拒绝）。
+pub const TOKEN_TTL_MS: i64 = 10 * 60 * 1000;
+
+impl SdiToken {
+    pub fn is_fresh(&self) -> bool {
+        matches!(self.status, 200 | 202)
+            && !self.value.is_empty()
+            && self.value.len() <= 256
+            && self.issued_at_ms > 0
+            && hongguo_common::utils::time::now_ms().saturating_sub(self.issued_at_ms)
+                < TOKEN_TTL_MS
+    }
 }
 
 impl Codec<'_> {
@@ -78,6 +96,7 @@ impl Codec<'_> {
         Ok(SdiToken {
             value: value.to_owned(),
             status,
+            issued_at_ms: hongguo_common::utils::time::now_ms(),
         })
     }
 

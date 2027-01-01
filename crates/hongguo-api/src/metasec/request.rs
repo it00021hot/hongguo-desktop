@@ -105,44 +105,7 @@ pub(crate) async fn sign_playback(
 ) -> AppResult<SignedRequest> {
     let metasec = MetaSec::required().await?;
     let (profile_key, session) = metasec.session(&env.device)?;
-    let initial = session
-        .initial
-        .get_or_try_init(|| async {
-            if let Some(app) = APP.get() {
-                let store = app.clone();
-                let key = profile_key.clone();
-                let cached = tokio::task::spawn_blocking(move || store.load(&key))
-                    .await
-                    .map_err(|_| AppError::Internal("MetaSec session read task failed".into()))??;
-                if let Some(cached) = cached
-                    && matches!(cached.status, 200 | 202)
-                    && !cached.value.is_empty()
-                    && cached.value.len() <= 256
-                {
-                    log::debug!("MetaSec restored SDK token with status {}", cached.status);
-                    return Ok(cached);
-                }
-            }
-            exchange_and_save(metasec, client, &env.device, &profile_key, None).await
-        })
-        .await?;
-    let token = if initial.status == 202 {
-        &session
-            .refresh
-            .get_or_try_init(|| {
-                exchange_and_save(
-                    metasec,
-                    client,
-                    &env.device,
-                    &profile_key,
-                    Some(&initial.value),
-                )
-            })
-            .await?
-            .value
-    } else {
-        &initial.value
-    };
+    let token = session_token(metasec, client, &profile_key, &session, &env.device).await?;
     let request = WireRequest {
         origin,
         path,
@@ -150,7 +113,93 @@ pub(crate) async fn sign_playback(
         ticket: now_millis()?,
         sdk: false,
     };
-    sign(metasec, &env.device, request, headers.to_vec(), Some(token))
+    sign(
+        metasec,
+        &env.device,
+        request,
+        headers.to_vec(),
+        Some(token.as_str()),
+    )
+}
+
+/// 取出仍在有效期内的 SDI token。官方 SDK 会周期性重新走 `/sdi/get_token`：
+/// 缓存里只存签发时间，到期（或状态 202）后用同一设备身份重新交换，并发请求
+/// 由 `session.refresh` 串行化，只交换一次。刷新失败保留旧 token 继续签名。
+async fn session_token(
+    metasec: &MetaSec,
+    client: &reqwest::Client,
+    profile_key: &str,
+    session: &super::Session,
+    device: &DeviceProfile,
+) -> AppResult<String> {
+    if let Some(token) = session.token.read().await.as_ref()
+        && token.is_fresh()
+    {
+        return Ok(token.value.clone());
+    }
+    let _refresh = session.refresh.lock().await;
+    if let Some(token) = session.token.read().await.as_ref()
+        && token.is_fresh()
+    {
+        return Ok(token.value.clone());
+    }
+    let mut previous = session.token.read().await.clone();
+    if let Some(app) = APP.get() {
+        let store = app.clone();
+        let key = profile_key.to_owned();
+        let cached = tokio::task::spawn_blocking(move || store.load(&key))
+            .await
+            .map_err(|_| AppError::Internal("MetaSec session read task failed".into()))??;
+        if let Some(cached) = cached {
+            if cached.is_fresh() {
+                log::debug!("MetaSec restored SDK token with status {}", cached.status);
+                *session.token.write().await = Some(cached.clone());
+                return Ok(cached.value);
+            }
+            if previous.is_none() {
+                previous = Some(cached);
+            }
+        }
+    }
+    log::info!(
+        "[MetaSec] SDI token 已到期或缺失，重新交换（有过往 token={}）",
+        previous.is_some()
+    );
+    // 与官方 SDK 一致：交换请求的字段 2 携带上一份 token；旧缓存没有签发时间，
+    // 无法确认是否仍被服务端认可，不作为输入。
+    let presented = previous
+        .as_ref()
+        .filter(|token| token.issued_at_ms > 0)
+        .map(|token| token.value.clone());
+    let refreshed = async {
+        let mut issued =
+            exchange_and_save(metasec, client, device, profile_key, presented.as_deref()).await?;
+        if issued.status == 202 {
+            issued = exchange_and_save(metasec, client, device, profile_key, Some(&issued.value))
+                .await?;
+        }
+        Ok::<_, AppError>(issued)
+    }
+    .await;
+    match refreshed {
+        Ok(issued) => {
+            log::info!(
+                "[MetaSec] SDI 刷新成功 status={} token_len={}",
+                issued.status,
+                issued.value.len()
+            );
+            let value = issued.value.clone();
+            *session.token.write().await = Some(issued);
+            Ok(value)
+        }
+        Err(error) => {
+            if let Some(previous) = previous.filter(|token| token.issued_at_ms > 0) {
+                log::warn!("[MetaSec] SDI token 刷新失败，沿用旧 token: {error}");
+                return Ok(previous.value);
+            }
+            Err(error)
+        }
+    }
 }
 
 async fn exchange_and_save(
