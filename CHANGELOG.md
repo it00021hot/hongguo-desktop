@@ -9,6 +9,15 @@
 - 只写用户可感知的变化：新功能、行为改进、修掉的问题。重构、依赖升级、纯文档不进这里
   （对用户有可感影响才提一句）。
 
+## [0.10.13] - 2027-01-02
+
+### 🐛 修复
+
+- 修复晚间高峰时段独立播放页切集变慢：下一集预取不再被首页候选预算关闭，切集前照常预热下一集。
+- 修复手机独立播放页视频位置偏下：去掉顶部「播放」标题栏，视频全屏居中，左上角补返回按钮。
+
+English: Fixed slow episode switching on the standalone player during evening peak hours (next-episode prefetch is no longer disabled by the home-feed budget), and fixed the on-phone standalone player sitting too low by removing the top title bar and adding a back button at the top-left.
+
 ## [0.10.12] - 2027-01-01
 
 ### ⚡ 优化
