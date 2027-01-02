@@ -343,6 +343,9 @@ pub(crate) fn controls<E: IntoElement>(
                 .pt(move || px(if compact() { 16.0 } else { 0.0 }))
                 .pb(move || px(if compact() { 6.0 } else { 12.0 }))
                 .gap(move || px(if compact() { 2.0 } else { 8.0 }))
+                .style_when(super::landscape::active, |style| {
+                    style.px_0().pt_0().pb_0()
+                })
                 .style_when(
                     move || !is_desktop() && compact() && !super::landscape::active(),
                     |style| style.px_0().pt_0().pb_0().gap_0(),
@@ -364,6 +367,7 @@ pub(crate) fn controls<E: IntoElement>(
                             .flex_row()
                             .justify_between()
                             .style_when(move || !is_desktop() && compact() && !super::landscape::active(), |style| style.px_3())
+                            .style_when(super::landscape::active, |style| style.px_4())
                             .child(crate::features::player::presentation::player_phone_time(move || {
                                 duration(state.position.get().0)
                             }))
@@ -382,7 +386,8 @@ pub(crate) fn controls<E: IntoElement>(
                         card: feed_card,
                     },
                     move |target| action.with(|action| action(ControlAction::Seek(target))),
-                ).style_when(move || !is_desktop() && compact() && !super::landscape::active(), |style| style.px_3()))
+                ).style_when(move || !is_desktop() && compact() && !super::landscape::active(), |style| style.px_3())
+                    .style_when(super::landscape::active, |style| style.px_4()))
                 .child(when(
                     move || {
                         !is_desktop()

@@ -334,12 +334,20 @@ pub(crate) enum PlayerComposerVariant {
 pub(crate) fn player_send_surface(variant: Memo<PlayerComposerVariant>) -> View {
     view()
         .relative()
-        .h(move || px(if is_desktop() { 32.0 } else { 48.0 }))
+        .h(move || {
+            px(if variant.get() == PlayerComposerVariant::Landscape {
+                36.0
+            } else if is_desktop() {
+                32.0
+            } else {
+                48.0
+            })
+        })
         .w(px(208.0))
         .ml_2()
         .style_when(
             move || variant.get() == PlayerComposerVariant::Landscape,
-            |style| style.w_full().max_w(px(240.0)).h_12().ml_0().pl_2(),
+            |style| style.w_full().max_w(px(260.0)).ml_0().pl_3().pr_1(),
         )
         .min_w(move || {
             px(if variant.get() == PlayerComposerVariant::Toolbar {
@@ -362,26 +370,12 @@ pub(crate) fn player_send_surface(variant: Memo<PlayerComposerVariant>) -> View 
                     .color("video-controls")
                     .expect("video controls token")
                     .opacity(if variant.get() == PlayerComposerVariant::Landscape {
-                        0.0
+                        0.12
                     } else {
                         0.15
                     })
             }
         })
-        .child(when(
-            move || variant.get() == PlayerComposerVariant::Landscape,
-            move || {
-                view()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top_2()
-                    .h_8()
-                    .rounded_full()
-                    .bg(move || player_ink().opacity(0.1))
-                    .pointer_events(PointerEvents::None)
-            },
-        ))
 }
 
 pub(crate) fn player_send_action(
@@ -520,6 +514,31 @@ pub(crate) fn player_chrome(shown: impl IntoReactive<bool>) -> View {
                     })
             },
         ))
+}
+
+/// 横屏顶栏右侧的集数胶囊（官方横屏样式）。
+pub(crate) fn player_episode_chip(label: impl IntoReactive<SharedString>) -> View {
+    let label = label.into_reactive();
+    let label = computed(move || label.get());
+    view()
+        .flex_shrink_0()
+        .style_when(move || label.get().is_empty(), |style| style.hidden())
+        .px_2p5()
+        .py_0p5()
+        .rounded_full()
+        .bg(move || {
+            theme()
+                .color("video-controls")
+                .expect("video controls")
+                .opacity(0.14)
+        })
+        .child(
+            text(label)
+                .text_sm()
+                .line_height(px(20.0))
+                .font_weight(FontWeight::MEDIUM)
+                .number_of_lines(1),
+        )
 }
 
 /// 手机独立播放页底部的选集条：官方竖屏样式（深灰圆角条，左侧选集信息、右侧收起箭头）。

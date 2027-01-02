@@ -1,5 +1,5 @@
 use super::{ControlAction, ControlState, menus};
-use crate::{i18n::tr, window_modes::WindowModes};
+use crate::{i18n::tr, ui::Icon, window_modes::WindowModes};
 use nsh_core::prelude::*;
 
 pub(super) fn active() -> bool {
@@ -15,9 +15,17 @@ pub(super) fn row(
     let episodes = element_ref();
     crate::features::player::presentation::player_landscape_row()
         .child(
-            crate::features::player::presentation::player_landscape_label(move || {
-                tr("player.episodesBar").replace("{count}", &state.episode_count.get().to_string())
-            })
+            crate::features::player::presentation::player_landscape_label(
+                Icon::Episodes,
+                move || {
+                    if state.episode_count.get() > 0 {
+                        tr("player.episodesBar")
+                            .replace("{count}", &state.episode_count.get().to_string())
+                    } else {
+                        tr("player.episodes").to_string()
+                    }
+                },
+            )
             .element_ref(&episodes)
             .style_when(state.is_highlight, |style| style.hidden())
             .disabled(state.busy)
@@ -33,9 +41,10 @@ pub(super) fn row(
                 })),
         )
         .child(
-            crate::features::player::presentation::player_landscape_label(move || {
-                state.quality.get()
-            })
+            crate::features::player::presentation::player_landscape_label(
+                Icon::Quality,
+                move || state.quality.get(),
+            )
             .accessibility_label(move || Some(tr("player.definition")))
             .disabled(move || state.busy.get() || state.menus.definitions.with(Vec::is_empty))
             .on_press(move || {
@@ -58,7 +67,7 @@ pub(super) fn row(
             }),
         )
         .child(
-            crate::features::player::presentation::player_landscape_label(move || {
+            crate::features::player::presentation::player_landscape_label(Icon::Speed, move || {
                 format!("{}x", state.rate.get())
             })
             .accessibility_label(move || Some(tr("player.playbackRate")))

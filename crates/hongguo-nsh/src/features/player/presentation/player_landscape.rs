@@ -159,16 +159,15 @@ pub(crate) fn player_landscape_header(
         .z_index(30)
         .flex_row()
         .items_center()
-        .gap_2()
-        .px_3()
-        .pt_2()
-        .pb_6()
+        .gap_3()
+        .h(px(60.0))
+        .px_4()
         .bg_linear_to_b()
         .gradient_from(move || {
             theme()
                 .color("video-surface")
                 .expect("video surface")
-                .opacity(0.55)
+                .opacity(0.72)
         })
         .gradient_to(move || {
             theme()
@@ -178,23 +177,18 @@ pub(crate) fn player_landscape_header(
         })
         .child(
             crate::features::player::presentation::video::player_surface()
-                .size(move || {
-                    px(if matches!(os(), nsh_core::platform::Os::Android) {
-                        48.0
-                    } else {
-                        44.0
-                    })
-                })
-                .min_h(move || {
-                    px(if matches!(os(), nsh_core::platform::Os::Android) {
-                        48.0
-                    } else {
-                        44.0
-                    })
-                })
+                .size(px(44.0))
+                .min_h(px(44.0))
+                .p_0()
                 .rounded_full()
+                .bg(move || {
+                    theme()
+                        .color("video-controls")
+                        .expect("video controls")
+                        .opacity(0.14)
+                })
                 .accessibility_label(move || Some(tr("player.exitWatchFullscreen")))
-                .child(icon(Icon::ChevronLeft).size_7())
+                .child(icon(Icon::ChevronLeft).size(px(22.0)))
                 .on_press(exit),
         )
         .child(
@@ -203,71 +197,104 @@ pub(crate) fn player_landscape_header(
                 if caption.highlight.is_some() {
                     return super::super::info::clip_caption(&caption.title, caption.episode);
                 }
-                format!(
-                    "{} {}",
-                    caption.title,
-                    tr("player.episodeNo").replace("{index}", &caption.episode.to_string())
-                )
+                caption.title
             })
             .flex_1()
             .min_w_0()
             .truncate()
             .text_base()
-            .font_weight(FontWeight::MEDIUM),
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_shadow([nsh_core::TextShadow {
+                color: theme()
+                    .color("video-surface")
+                    .expect("video surface")
+                    .light
+                    .into(),
+                offset_x: px(0.0),
+                offset_y: px(1.0),
+                radius: px(3.0),
+            }]),
+        )
+        .child(
+            crate::features::player::presentation::video::player_episode_chip(move || {
+                let caption = caption.get();
+                if caption.highlight.is_some() || caption.episode == 0 {
+                    return SharedString::default();
+                }
+                tr("player.episodeNo")
+                    .replace("{index}", &caption.episode.to_string())
+                    .into()
+            }),
         )
 }
 
 pub(crate) fn player_landscape_row() -> View {
-    view().flex_row().items_center().min_h_12().gap_2().mt_1()
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .h(px(48.0))
+        .min_h(px(48.0))
+        .px_4()
+        .pb_2()
 }
 
 pub(crate) fn player_landscape_label(
+    glyph: Icon,
     label: impl IntoReactive<SharedString>,
 ) -> nsh_base::ButtonElement {
     crate::features::player::presentation::video::player_surface()
         .flex_shrink_0()
         .flex_row()
         .items_center()
-        .px_1p5()
-        .py_1()
-        .rounded_md()
-        .min_h_8()
-        .h_8()
-        .min_w_8()
-        .hit_slop(EdgeInsets::all(px(8.0)))
+        .gap_1p5()
+        .px_3p5()
+        .py_0()
+        .rounded_full()
+        .h(px(36.0))
+        .min_h(px(36.0))
+        .hit_slop(EdgeInsets::all(px(6.0)))
+        .bg(move || {
+            theme()
+                .color("video-controls")
+                .expect("video controls")
+                .opacity(0.12)
+        })
+        .child(icon(glyph).size_4().flex_shrink_0())
         .child(
             text(label)
                 .text_sm()
                 .line_height(px(20.0))
+                .font_weight(FontWeight::MEDIUM)
                 .number_of_lines(1),
         )
 }
 
 pub(crate) fn player_landscape_danmaku(selected: Signal<bool>) -> nsh_base::ButtonElement {
     crate::features::player::presentation::video::player_surface()
-        .size_8()
-        .min_h_8()
-        .hit_slop(EdgeInsets::all(px(8.0)))
+        .size(px(36.0))
+        .min_h(px(36.0))
+        .hit_slop(EdgeInsets::all(px(6.0)))
         .p_0()
-        .rounded_md()
+        .rounded_full()
         .accessibility_label(move || Some(tr("player.danmaku")))
         .selected(selected)
         .bg(move || {
             theme()
                 .color("video-controls")
                 .expect("video controls")
-                .opacity(if selected.get() { 0.2 } else { 0.1 })
+                .opacity(if selected.get() { 0.24 } else { 0.12 })
         })
         .text_color(move || {
             theme()
                 .color("video-controls")
                 .expect("video controls")
-                .opacity(if selected.get() { 1.0 } else { 0.45 })
+                .opacity(if selected.get() { 1.0 } else { 0.55 })
         })
         .selected_style(|style| {
             style.text_color(move || theme().color("video-controls").expect("video controls"))
         })
-        .child(icon(Icon::Danmaku).size_4())
+        .child(icon(Icon::Danmaku).size_5())
 }
 
 pub(crate) fn player_landscape_footer(footer: View, active: Memo<bool>) -> View {
@@ -275,16 +302,16 @@ pub(crate) fn player_landscape_footer(footer: View, active: Memo<bool>) -> View 
         move || active.get(),
         |style| {
             style
-                .px_3()
-                .pt_8()
-                .pb_2p5()
+                .px_0()
+                .pt_12()
+                .pb_0()
                 .gap_1()
                 .bg_linear_to_t()
                 .gradient_from(move || {
                     theme()
                         .color("video-surface")
                         .expect("video surface")
-                        .opacity(0.7)
+                        .opacity(0.72)
                 })
                 .gradient_to(move || {
                     theme()
