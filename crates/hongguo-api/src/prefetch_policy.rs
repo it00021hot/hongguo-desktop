@@ -23,7 +23,7 @@ const RECENT_VIDEO_KEY: &str = "recent_read_video_opt_v653";
 const COLD_DNS_KEY: &str = "video_ip_direct_v699";
 const MIB: u64 = 1024 * 1024;
 pub const DEFAULT_PREFETCH_COUNT: u32 = 3;
-const DEFAULT_PREFETCH_BYTES: u64 = 5 * MIB;
+pub const DEFAULT_PREFETCH_BYTES: u64 = 5 * MIB;
 const MINUTES_PER_DAY: u32 = 24 * 60;
 
 #[derive(Debug, Clone, Default)]

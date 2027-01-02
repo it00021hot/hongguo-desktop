@@ -10,7 +10,7 @@ mod prefetch;
 pub(crate) mod resolution;
 pub mod resume;
 
-pub use hongguo_api::prefetch_policy::DEFAULT_PREFETCH_COUNT;
+pub use hongguo_api::prefetch_policy::{DEFAULT_PREFETCH_BYTES, DEFAULT_PREFETCH_COUNT};
 pub(crate) use prefetch::PrefetchCache;
 pub use prefetch::{homepage_next_episode_interval, prefetch_budget};
 
@@ -44,15 +44,20 @@ fn request_policy_at(
 }
 
 /// 为独立播放器预取同剧后续集。
+///
+/// 高峰/压制的首页候选预算只压首页候选，同剧下一集由片尾窗口
+/// （video_feed_preload_next_episode_v699）驱动：高峰零候选时仍预热紧接的一集。
 pub fn schedule_following_episodes(state: &AppState, series_id: &str, current_vid_index: u32) {
     let online_state = state.clone();
     let sid = series_id.to_string();
     crate::runtime::spawn(async move {
         let budget = prefetch_budget(&online_state).await;
-        let count = budget.count;
-        if count == 0 {
-            return;
-        }
+        let count = budget.count.max(1);
+        let bytes = if budget.bytes == 0 {
+            DEFAULT_PREFETCH_BYTES
+        } else {
+            budget.bytes
+        };
         local::prefetch_episode_models(
             &online_state,
             &sid,
@@ -65,7 +70,7 @@ pub fn schedule_following_episodes(state: &AppState, series_id: &str, current_vi
                 online_state.clone(),
                 &sid,
                 current_vid_index.saturating_add(offset),
-                budget.bytes,
+                bytes,
             );
             if offset < count {
                 let ns = std::time::SystemTime::now()

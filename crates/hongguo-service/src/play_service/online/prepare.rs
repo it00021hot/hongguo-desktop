@@ -184,9 +184,6 @@ pub(in crate::play_service) async fn prepare(
         )
         .await?;
     }
-    if prefetch_bytes == Some(0) {
-        return Err(AppError::Media("下一集媒体预取已关闭".into()));
-    }
     let source = match (model.scene, prefetch_bytes) {
         (PlayerModelScene::Preload, None) => SingleModelSource::Feed,
         _ => SingleModelSource::Player,

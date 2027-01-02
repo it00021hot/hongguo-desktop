@@ -68,11 +68,15 @@ pub async fn resolve_play(
             (None, origin)
         }
         PlaybackIntent::StageNext(origin) => {
+            // 同剧下一集预取不由首页候选集数（高峰零候选）关闭：
+            // 官方在片尾窗口仍请求下一集模型（multi_video_model/player/v1）。
             let budget = super::prefetch_budget(state).await;
-            if origin == PlaybackOrigin::Player && (budget.count == 0 || budget.bytes == 0) {
-                return Err(AppError::Media("下一集预取已关闭".into()));
-            }
-            (Some(budget.bytes), origin)
+            let bytes = if budget.bytes == 0 {
+                super::DEFAULT_PREFETCH_BYTES
+            } else {
+                budget.bytes
+            };
+            (Some(bytes), origin)
         }
     };
     let mut archive_is_stale = cached_archive;
