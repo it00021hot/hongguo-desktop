@@ -58,6 +58,18 @@ pub(crate) fn surface(
     let feed_rail_bottom = move || {
         geometry.map_or(0.0, |geometry| geometry.toolbar_height.get()) + overlay_inset() + 12.0
     };
+    // 手机独立播放页底部有自带选集条与全屏按钮，信息层与互动栏随之上移。
+    let standalone_bar_inset = move || {
+        if !is_desktop()
+            && compact()
+            && geometry.is_some_and(|geometry| geometry.standalone)
+            && !landscape::active()
+        {
+            58.0
+        } else {
+            0.0
+        }
+    };
     let overlay = crate::features::player::presentation::player_chrome(computed(move || {
         chrome.is_none_or(|chrome| chrome.shown().get())
     }))
@@ -87,7 +99,9 @@ pub(crate) fn surface(
                 move || !is_desktop() && compact(),
                 |style| {
                     style.left_4().right_20().w(auto()).bottom(move || {
-                        px((if show_binge_bar.get() { 64.0 } else { 56.0 }) + overlay_inset())
+                        px((if show_binge_bar.get() { 64.0 } else { 56.0 })
+                            + overlay_inset()
+                            + standalone_bar_inset())
                     })
                 },
             )
@@ -122,7 +136,7 @@ pub(crate) fn surface(
                         px(if geometry.is_some_and(|geometry| geometry.feed_overlay) {
                             feed_rail_bottom()
                         } else {
-                            24.0 + overlay_inset()
+                            24.0 + overlay_inset() + standalone_bar_inset()
                         })
                     })
                 },

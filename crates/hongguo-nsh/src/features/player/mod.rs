@@ -150,6 +150,7 @@ fn content(
         info_expanded,
         info_top: signal(0.0),
         feed_overlay,
+        standalone: feed.is_none() && files.is_none(),
     };
     provide_context(geometry);
     let window_modes = crate::window_modes::WindowModes::current();
@@ -740,7 +741,7 @@ fn content(
         }),
         can_binge: gestures.can_binge(),
         in_binge,
-        standalone: feed.is_none() && files.is_none(),
+        standalone: geometry.standalone,
         advanced: stage::AdvancedState {
             enhancement: computed(renderer::pixel_supported),
             window_modes: computed(move || {

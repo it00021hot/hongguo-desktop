@@ -70,6 +70,7 @@ pub(crate) enum Icon {
     Dropdown,
     Filters,
     Hourglass,
+    ScreenFullscreen,
 }
 
 pub(crate) fn icon(name: Icon) -> Svg {
@@ -79,6 +80,7 @@ pub(crate) fn icon(name: Icon) -> Svg {
         Icon::MonitorPlay => include_str!("icons/monitor-play.svg"),
         Icon::VideoPlay => include_str!("icons/video-play.svg"),
         Icon::Hourglass => include_str!("icons/hourglass.svg"),
+        Icon::ScreenFullscreen => include_str!("icons/screen-fullscreen.svg"),
         Icon::Home => include_str!("icons/flame.svg"),
         Icon::Send => include_str!("icons/send.svg"),
         Icon::Logout => include_str!("icons/log-out.svg"),

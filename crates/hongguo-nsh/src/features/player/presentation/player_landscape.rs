@@ -18,6 +18,8 @@ pub(crate) struct PlayerGeometry {
     pub comment_anchor: ElementRef,
     pub comment_trigger: ElementRef,
     pub feed_overlay: bool,
+    /// 独立播放页（非首页沉浸流、非本地视频）：手机自带选集条与全屏按钮。
+    pub standalone: bool,
 }
 
 impl PlayerGeometry {

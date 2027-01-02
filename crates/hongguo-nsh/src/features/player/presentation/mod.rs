@@ -70,7 +70,8 @@ pub(crate) mod video;
 pub(crate) use video::player_campaign_badge;
 pub(crate) use video::{
     PlayerComposerVariant, player_badge, player_binge, player_chrome, player_control,
-    player_episode_label, player_heat_pill, player_icon_button, player_ink, player_phone_rate,
-    player_phone_time, player_privacy_button, player_rail_item, player_seek, player_send_action,
-    player_send_surface, player_stage, player_surface, player_tag_chip, player_title,
+    player_episode_label, player_heat_pill, player_icon_button, player_ink,
+    player_mobile_episodes_bar, player_mobile_fullscreen, player_phone_rate, player_phone_time,
+    player_privacy_button, player_rail_item, player_seek, player_send_action, player_send_surface,
+    player_stage, player_surface, player_tag_chip, player_title,
 };

@@ -384,6 +384,55 @@ pub(crate) fn controls<E: IntoElement>(
                     move |target| action.with(|action| action(ControlAction::Seek(target))),
                 ).style_when(move || !is_desktop() && compact() && !super::landscape::active(), |style| style.px_3()))
                 .child(when(
+                    move || {
+                        !is_desktop()
+                            && compact()
+                            && state.geometry.standalone
+                            && !state.is_highlight.get()
+                            && !super::landscape::active()
+                    },
+                    move || {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .pb(px(10.0))
+                            .child(
+                                crate::features::player::presentation::player_mobile_episodes_bar(
+                                    move || {
+                                        tr(if state.episode_count.get() > 0 {
+                                            "player.episodesBar"
+                                        } else {
+                                            "player.episodes"
+                                        })
+                                        .replace(
+                                            "{count}",
+                                            &state.episode_count.get().to_string(),
+                                        )
+                                    },
+                                    computed(move || {
+                                        state.menus.open.get() == Some(super::Panel::Episodes)
+                                    }),
+                                )
+                                .disabled(move || {
+                                    state.episode_busy.get()
+                                        || state.episode_count.get() == 0
+                                })
+                                .on_press(move || {
+                                    state.menus.open.set(Some(super::Panel::Episodes))
+                                }),
+                            )
+                            .child(
+                                crate::features::player::presentation::player_mobile_fullscreen()
+                                    .on_press(move || {
+                                        action
+                                            .with(|action| action(ControlAction::Fullscreen))
+                                    }),
+                            )
+                    },
+                ))
+                .child(when(
                     move || (state.local_file || !compact()) && !super::landscape::active(),
                     move || {
                         use super::desktop_transport::{Intent, Sequence, State, row};

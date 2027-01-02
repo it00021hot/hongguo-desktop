@@ -522,6 +522,62 @@ pub(crate) fn player_chrome(shown: impl IntoReactive<bool>) -> View {
         ))
 }
 
+/// 手机独立播放页底部的选集条：官方竖屏样式（深灰圆角条，左侧选集信息、右侧收起箭头）。
+pub(crate) fn player_mobile_episodes_bar(
+    label: impl IntoReactive<SharedString>,
+    expanded: impl IntoReactive<bool>,
+) -> nsh_base::ButtonElement {
+    let label = label.into_reactive();
+    let label = computed(move || label.get());
+    let expanded = expanded.into_reactive();
+    let expanded = computed(move || expanded.get());
+    player_surface()
+        .flex_1()
+        .min_w_0()
+        .h(px(48.0))
+        .min_h(px(48.0))
+        .px_4()
+        .py_0()
+        .rounded(px(12.0))
+        .bg(move || {
+            theme()
+                .color("video-controls")
+                .expect("video controls token")
+                .opacity(0.14)
+        })
+        .flex_row()
+        .items_center()
+        .justify_start()
+        .gap_2()
+        .accessibility_label(move || label.get())
+        .child(
+            text(label)
+                .text_base()
+                .line_height(px(22.0))
+                .font_weight(FontWeight::MEDIUM)
+                .min_w_0()
+                .flex_1()
+                .number_of_lines(1),
+        )
+        .child(
+            icon(Icon::Dropdown)
+                .size_5()
+                .flex_shrink_0()
+                .rotate(move || deg(if expanded.get() { 180.0 } else { 0.0 })),
+        )
+}
+
+/// 手机独立播放页右下角的方框全屏按钮（官方竖屏样式）。
+pub(crate) fn player_mobile_fullscreen() -> nsh_base::ButtonElement {
+    player_surface()
+        .size(px(48.0))
+        .min_h(px(48.0))
+        .p_0()
+        .rounded(px(14.0))
+        .accessibility_label(move || crate::i18n::tr("player.fullscreen"))
+        .child(icon(Icon::ScreenFullscreen).size(px(24.0)))
+}
+
 pub(crate) fn player_icon_button(
     glyph: Icon,
     label: impl IntoReactive<SharedString>,
