@@ -41,6 +41,8 @@ pub(crate) struct ControlState {
 
     pub(crate) can_binge: bool,
     pub(crate) in_binge: Memo<bool>,
+    /// 独立播放页（非首页沉浸流、非本地视频）：手机隐藏导航头后自带返回条。
+    pub(crate) standalone: bool,
     pub(crate) advanced: AdvancedState,
     pub(crate) danmaku_settings: crate::features::player::presentation::DanmakuSettingsState,
     pub(crate) danmaku_enabled: Signal<bool>,
@@ -86,6 +88,7 @@ pub(crate) enum ControlAction {
     EnterBinge,
     OpenRelatedDrama,
     ExitBinge,
+    Back,
 }
 
 pub(crate) fn controls<E: IntoElement>(
@@ -206,7 +209,11 @@ pub(crate) fn controls<E: IntoElement>(
             })
         }))
         .child(when(
-            move || !is_desktop() && state.in_binge.get() && !super::landscape::active(),
+            move || {
+                !is_desktop()
+                    && (state.in_binge.get() || state.standalone)
+                    && !super::landscape::active()
+            },
             move || {
                 view()
                     .absolute()
@@ -233,7 +240,15 @@ pub(crate) fn controls<E: IntoElement>(
                             Icon::Back,
                             move || tr("nav.back"),
                         )
-                        .on_press(move || action.with(|action| action(ControlAction::ExitBinge))),
+                        .on_press(move || {
+                            action.with(|action| {
+                                action(if state.in_binge.get_untracked() {
+                                    ControlAction::ExitBinge
+                                } else {
+                                    ControlAction::Back
+                                })
+                            })
+                        }),
                     )
                     .child(
                         text(move || {

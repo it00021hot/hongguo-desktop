@@ -48,9 +48,8 @@ use nsh_core::prelude::*;
 
 pub(crate) fn page(session: SessionHandle, nav: Navigation, id: String, episode: u32) -> NavPage {
     let owner = Route::Player(id.clone(), episode);
-    let modes = crate::window_modes::WindowModes::current();
     crate::shell::page(nav, move || tr("nav.player.title"))
-        .header_visible(move || is_desktop() || modes.is_none_or(|modes| !modes.state().landscape))
+        .header_visible(is_desktop())
         .child(embedded(
             session,
             nav,
@@ -741,6 +740,7 @@ fn content(
         }),
         can_binge: gestures.can_binge(),
         in_binge,
+        standalone: feed.is_none() && files.is_none(),
         advanced: stage::AdvancedState {
             enhancement: computed(renderer::pixel_supported),
             window_modes: computed(move || {
@@ -823,6 +823,7 @@ fn content(
                 }
             }
             ControlAction::ExitBinge => gestures.exit_binge(),
+            ControlAction::Back => nav.back(),
             ControlAction::RetrySeasons => seasons.retry(),
             ControlAction::ReserveSeason(id) => seasons.reserve(session, nav, id),
             ControlAction::SwitchSeason(id) => {
